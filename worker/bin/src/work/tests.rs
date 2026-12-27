@@ -328,6 +328,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
             sends_again,
             ..
         } = request.into_inner();
+        if machine.contains("stalls-again") && STALLED_AT.lock().unwrap().contains_key(&machine) {
+            // Once its last sent again stalled, it answers no call either.
+            std::future::pending::<()>().await;
+        }
         if machine.contains("cannot-open") {
             CANNOT_RUN_SINCE
                 .lock()

@@ -600,3 +600,35 @@ async fn a_machine_whose_send_again_stalls_is_asked_back_within_its_last_s_bound
         "it runs on here"
     );
 }
+
+/// As above, and the worker it moved to then says nothing of whether it runs
+/// the machine: the machine is not brought back, it is held still here, and
+/// it says so while it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_send_again_stalls_and_whose_other_worker_says_nothing_is_held_still_saying_so()
+ {
+    let name = "prepared-again-lost-each-time-stalls-again-silent";
+    let _handed = hand_over_ending(name, Some(built()), "worker-1").await;
+    let (waiting, held) = super::handover::SILENT
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+        .expect("the machine was looked at while it waits");
+    assert_eq!(
+        asked_back(name),
+        0,
+        "not brought back without the other worker's word"
+    );
+    assert_eq!(
+        held,
+        vec![i32::from(machine::Phase::Paused)],
+        "held still here"
+    );
+    let waiting = waiting.expect("the machine says why it waits");
+    assert!(
+        waiting.starts_with("held still: it moved to worker-1, which has not run it; asked back ")
+            && waiting.contains("(worker-1 cannot say whether it runs the machine)"),
+        "{waiting}"
+    );
+}

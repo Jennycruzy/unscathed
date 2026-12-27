@@ -1008,6 +1008,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut asked_back = false;
         let mut back_tries = 0;
         let mut back_next = since + super::BACK_AFTER;
+        // Past the bound of a sending again the machine is only asked back,
+        // nothing else asked of the other worker first: brought back on its
+        // word that it does not run the machine, held still while it says
+        // nothing.
+        let mut only_asked_back = false;
         loop {
             if self.wanted_stopped(id) {
                 tracing::info!(%id, %to, "the machine is wanted stopped: it is no longer told to run there");
@@ -1016,6 +1021,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if !self.on_there(id, to) {
                 tracing::info!(%id, %to, "the cluster no longer has the machine on the worker it moved to (it was brought back): it is no longer told to run there");
                 return None;
+            }
+            if only_asked_back {
+                let now = Instant::now();
+                if now < back_next {
+                    tokio::time::sleep((back_next - now).min(Duration::from_secs(2))).await;
+                    continue;
+                }
+                let back = self.ask_back(id, to).await;
+                back_tries += 1;
+                match back.again() {
+                    None if back == Back::Brought => return None,
+                    None => {
+                        // It runs there: told to run, as any machine that does.
+                        only_asked_back = false;
+                        asked_back = true;
+                    }
+                    Some(why) => {
+                        let again = back_again(back_tries);
+                        back_next = Instant::now() + again;
+                        crate::waiting::says(
+                            id,
+                            crate::waiting::Source::Moved,
+                            waits_to_ask_back(to, back_tries, why, again),
+                        );
+                    }
+                }
+                continue;
             }
             let Some(mut peer) = self.parts.cluster.peer(to) else {
                 tracing::warn!(%id, %to, "the worker the machine moved to cannot be told to run it");
@@ -1051,6 +1083,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             // sent again: it is never held still without an end.
                             tracing::warn!(%id, %to, "the machine was not sent again within its bound; it is asked back: {error:#}");
                             sent_again = SENT_AGAIN_AT_MOST;
+                            only_asked_back = true;
                             back_next = Instant::now();
                             continue;
                         }
