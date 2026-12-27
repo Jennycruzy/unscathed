@@ -30,6 +30,7 @@ mod seen_kept;
 mod services;
 mod speaker;
 mod state;
+mod taps;
 mod triggers;
 mod vhost_net;
 mod vmm;

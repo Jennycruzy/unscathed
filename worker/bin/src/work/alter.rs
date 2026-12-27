@@ -458,7 +458,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
-        let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+        let prefix = &self.parts.paths.taps;
+        // Its own device, never another net's: the one allotted to it, or
+        // one allotted now. One a build before made for it, under the name
+        // the record lists for this machine, is taken as its own.
+        let adopted = lock(&self.held).0.get(id).is_some_and(|entry| {
+            entry
+                .taps
+                .contains(&crate::taps::first(prefix, &id.0, &net.name.0))
+        });
+        let tap = crate::taps::table().allot(prefix, &id.0, &net.name.0, adopted)?;
         // A tap the record lists is not taken as there: the record outlives
         // a host's restart, which takes every tap with it, and a vmm that
         // opens a tap that is not there makes a bare one, down.
@@ -500,6 +509,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     pub(super) fn untap(&self, tap: &str) {
+        let untapped = self.untap_device(tap);
+        if untapped && let Err(error) = crate::taps::table().release(tap) {
+            tracing::warn!(%tap, "{error:#}");
+        }
+    }
+
+    /// Takes the device `tap` away: whether it is gone.
+    fn untap_device(&self, tap: &str) -> bool {
         match &self.parts.network {
             Some(network) => {
                 let untapped = tap.parse().and_then(|tap| {
@@ -508,11 +525,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .expect("the network is not poisoned")
                         .untap(&tap)
                 });
-                if let Err(error) = untapped {
-                    tracing::warn!(%tap, "the tap stays: {error:#}");
+                match untapped {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                        false
+                    }
                 }
             }
-            None => self.parts.processes.remove_tap(tap),
+            None => {
+                self.parts.processes.remove_tap(tap);
+                true
+            }
         }
     }
 

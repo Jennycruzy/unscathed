@@ -547,6 +547,60 @@ impl Served {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Held(BTreeMap<MachineId, HeldMachine>);
 
+/// Where the names allotted to the nets' devices on this worker are kept,
+/// beside its record of what it holds.
+fn taps_path(held: &Path) -> PathBuf {
+    held.with_file_name("taps.json")
+}
+
+/// The device a build before made for a net of a machine this worker holds,
+/// under the name it gave it then, is that net's own: so a machine running
+/// through an upgrade keeps it. Only a name this worker's record lists for
+/// that very machine is taken so.
+fn adopt_taps(held: &Held, state: &crate::state::State, prefix: &str) {
+    for id in held.0.keys() {
+        if let Some(machine) = state.machines.get(id) {
+            adopt_nets(
+                held,
+                id,
+                machine.shape.nets.iter().map(|net| &net.name.0),
+                prefix,
+            );
+        }
+    }
+}
+
+/// As [`adopt_taps`], for the nets `nets` of machine `id`: as when a vmm
+/// found running at the worker's start says which nets its machine has.
+fn adopt_nets<'a>(
+    held: &Held,
+    id: &MachineId,
+    nets: impl Iterator<Item = &'a String>,
+    prefix: &str,
+) {
+    let Some(entry) = held.0.get(id) else {
+        return;
+    };
+    let mut table = crate::taps::table();
+    for net in nets {
+        let first = crate::taps::first(prefix, &id.0, net);
+        if !entry.taps.contains(&first) {
+            continue;
+        }
+        match table.allot(prefix, &id.0, net, true) {
+            Ok(tap) if tap == first => {}
+            Ok(tap) => {
+                tracing::warn!(%id, %net, %tap, listed = %first, "a net this worker holds was given a device other than the one its record lists: another net holds that one")
+            }
+            Err(error) => tracing::warn!(%id, %net, "{error:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "work/adopt_tests.rs"]
+mod adopt_tests;
+
 /// The nets of `wanted` with their taps under `taps`, addresses and scopes:
 /// what a move, a going back and a redirect carry for each net. A net whose
 /// scope names no routed network is left out, and said: it is never moved
@@ -3645,6 +3699,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held_path = parts.paths.held.clone();
         let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
+        if !cfg!(test) {
+            crate::taps::table().keep_at(&taps_path(&parts.paths.held))?;
+        }
+        adopt_taps(&held, &parts.cluster.state(), &parts.paths.taps);
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
@@ -4649,6 +4707,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.found.insert(id.clone());
                 if let Some(found) = &mut self.found_running {
                     found.push((id.clone(), has.nets.clone()));
+                }
+                {
+                    let held = lock(&self.shared.held);
+                    adopt_nets(
+                        &held,
+                        &id,
+                        has.nets.iter().map(|net| &net.name.0),
+                        &self.shared.parts.paths.taps,
+                    );
                 }
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;

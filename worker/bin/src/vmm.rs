@@ -23,7 +23,6 @@ const _: () = assert!(
 /// How long a vmm whose machine is stopped is given to exit: it has nothing
 /// left to do, and exits at once.
 pub const STOPPED: Duration = Duration::from_secs(1);
-const DEVICE_NAME: usize = 15;
 
 pub type Orders = VmmClient<GrpcClientService<Channel>>;
 
@@ -546,29 +545,28 @@ fn ip(arguments: &[&str]) -> anyhow::Result<()> {
     }
 }
 
+/// The name of the device of net `net` of `machine` on this worker: the
+/// one it was allotted, kept with it ([`crate::taps`]).
 pub fn tap_name(prefix: &str, machine: &str, net: &str) -> String {
-    let hash = format!("{machine}/{net}")
-        .bytes()
-        .fold(0x811c_9dc5_u32, |hash, byte| {
-            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-        });
-    let mut name = format!("{prefix}{hash:08x}");
-    name.truncate(DEVICE_NAME);
-    name
+    crate::taps::name(prefix, machine, net)
 }
 
-fn make_tap(name: &str) -> anyhow::Result<()> {
-    let _ = ip(&["link", "del", name]);
-    ip(&[
-        "tuntap",
-        "add",
-        "dev",
-        name,
-        "mode",
-        "tap",
-        "multi_queue",
-        "vnet_hdr",
-    ])?;
+/// Makes the tap `name`, allotted to a net of this worker: one there is
+/// that net's own, made for it before, and is only set up again; no device
+/// is ever taken away to make another.
+pub(crate) fn make_tap(name: &str) -> anyhow::Result<()> {
+    if !Path::new("/sys/class/net").join(name).exists() {
+        ip(&[
+            "tuntap",
+            "add",
+            "dev",
+            name,
+            "mode",
+            "tap",
+            "multi_queue",
+            "vnet_hdr",
+        ])?;
+    }
     ip(&["link", "set", name, "up"])
 }
 
