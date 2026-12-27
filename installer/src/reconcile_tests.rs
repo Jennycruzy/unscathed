@@ -5,12 +5,12 @@ use virtax_cluster::proto::{
     Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
 };
 
-use crate::control_api::{DrainFor, check_can_drain_worker};
+use crate::control_api::{ARRIVING_RULES, DrainFor, arriving_said, check_can_drain_worker};
 use crate::render::render_all;
 use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
 use crate::up::{
-    Holding, ReconcilePlan, control_probe_script, disks_held_by, ingress_probe_script,
+    Holding, ReconcilePlan, StillHeld, control_probe_script, disks_held_by, ingress_probe_script,
     leave_once_it_holds_nothing, parse_probe_output, plan_reconcile, sha256_hex,
     worker_probe_script,
 };
@@ -1465,7 +1465,12 @@ async fn left_on(said: &'static str) -> (anyhow::Result<bool>, bool) {
         std::time::Instant::now() + std::time::Duration::from_secs(600),
         std::time::Duration::from_secs(600),
         holding_now(),
-        || async { disks_held_by(said, "worker-1") },
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by(said, "worker-1")?,
+                arriving: Vec::new(),
+            })
+        },
         || async {
             left.set(true);
             Ok(true)
@@ -1504,7 +1509,12 @@ async fn a_removed_worker_that_still_holds_a_disk_is_not_left() {
         std::time::Instant::now(),
         std::time::Duration::from_secs(600),
         holding_now(),
-        || async { disks_held_by(LAYERS_SAID, "worker-1") },
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by(LAYERS_SAID, "worker-1")?,
+                arriving: Vec::new(),
+            })
+        },
         || async {
             left.set(true);
             Ok(true)
@@ -1533,8 +1543,15 @@ async fn a_removed_worker_leaves_once_it_holds_nothing_seen_twice() {
         || {
             looks.set(looks.get() + 1);
             let held = match looks.get() {
-                1 => disks_held_by(LAYERS_SAID, "worker-1"),
-                _ => Ok(Vec::new()),
+                1 => disks_held_by(LAYERS_SAID, "worker-1").map(|disks| StillHeld {
+                    disks,
+                    arriving: Vec::new(),
+                }),
+                2 => Ok(StillHeld {
+                    disks: Vec::new(),
+                    arriving: vec![String::from("m-1")],
+                }),
+                _ => Ok(StillHeld::default()),
             };
             async move { held }
         },
@@ -1546,5 +1563,110 @@ async fn a_removed_worker_leaves_once_it_holds_nothing_seen_twice() {
     .await
     .expect("a worker that holds nothing leaves");
     assert!(answered && left.get());
-    assert_eq!(looks.get(), 3, "held once, then nothing seen twice");
+    assert_eq!(
+        looks.get(),
+        4,
+        "a disk held, then a machine arriving, then nothing seen twice"
+    );
+}
+
+fn placed(id: &str, on: &str, arriving_from: Option<&str>) -> virtax_cluster::proto::Placed {
+    virtax_cluster::proto::Placed {
+        id: id.to_owned(),
+        on: Some(on.to_owned()),
+        arriving: arriving_from.map(|from| virtax_cluster::proto::Arriving {
+            from: from.to_owned(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_machines_arriving_from_a_worker_are_those_whose_arriving_names_it_wherever_they_are_on() {
+    let machines = [
+        placed("m-3", "worker-0", Some("worker-1")),
+        placed("m-1", "worker-2", Some("worker-1")),
+        placed("m-2", "worker-1", None),
+        placed("m-4", "worker-1", Some("worker-0")),
+    ];
+    assert_eq!(
+        arriving_said(ARRIVING_RULES, "worker-1", &machines).expect("the second rules say it"),
+        ["m-1", "m-3"]
+    );
+    assert!(
+        arriving_said(13, "worker-2", &machines)
+            .expect("newer rules say it")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_cluster_older_than_the_second_rules_is_never_read_as_none_arriving() {
+    for rules in [0, 1] {
+        let refused = format!(
+            "{:#}",
+            arriving_said(rules, "worker-1", &[placed("m-1", "worker-1", None)])
+                .expect_err("no arriving is recorded under older rules")
+        );
+        assert!(
+            refused.contains(&format!(
+                "agreed rules {rules}, older than the second rules"
+            )) && refused.contains("the run stops before it leaves"),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_removed_worker_a_machine_still_arrives_from_is_not_left() {
+    let left = std::cell::Cell::new(false);
+    let machines = [placed("m-1", "worker-0", Some("worker-1"))];
+    let said = leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by("", "worker-1")?,
+                arriving: arriving_said(ARRIVING_RULES, "worker-1", &machines)?,
+            })
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect_err("a worker a machine still arrives from is not made to leave");
+    assert!(!left.get());
+    let said = format!("{said:#}");
+    assert!(
+        said.contains("it still holds the machines m-1, still arriving where they moved from it; it was not made to leave"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_cluster_older_than_the_second_rules_stops_the_run_before_the_worker_leaves() {
+    let left = std::cell::Cell::new(false);
+    leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now() + std::time::Duration::from_secs(600),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async {
+            Ok(StillHeld {
+                disks: disks_held_by("", "worker-1")?,
+                arriving: arriving_said(1, "worker-1", &[])?,
+            })
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect_err("an answer that cannot say what arrives stops the run");
+    assert!(!left.get());
 }

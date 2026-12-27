@@ -2647,7 +2647,12 @@ async fn reconcile_workers(
                 apart: HOLDS_APART,
                 poll: HOLDS_POLL,
             },
-            || disks_held_on(control, name),
+            || async {
+                Ok(StillHeld {
+                    disks: disks_held_on(control, name).await?,
+                    arriving: session.arriving_from(name).await?,
+                })
+            },
             || session.leave(name),
         )
         .await?;
@@ -2907,12 +2912,46 @@ pub(crate) fn disks_held_by(said: &str, name: &str) -> Result<Vec<String>> {
     }
 }
 
+/// What the cluster records a worker taken out of the cluster file as still
+/// holding: the disks it has open or holds, and the machines arriving from
+/// it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StillHeld {
+    pub(crate) disks: Vec<String>,
+    pub(crate) arriving: Vec<String>,
+}
+
+impl StillHeld {
+    fn is_nothing(&self) -> bool {
+        self.disks.is_empty() && self.arriving.is_empty()
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.disks.is_empty() {
+            parts.push(format!("the disks {}", self.disks.join(", ")));
+        }
+        if !self.arriving.is_empty() {
+            parts.push(format!(
+                "the machines {}, still arriving where they moved from it",
+                self.arriving.join(", ")
+            ));
+        }
+        parts.join(", and ")
+    }
+}
+
 /// Makes worker `name`, drained and taken out of the cluster file, leave only
-/// once the cluster records it holding no disk, seen twice `holding.apart`
-/// apart: a machine that stopped leaves its disks held until the worker says
-/// it let them go, and `leave` would clear those holds without asking. Not reached by `deadline`, as when the worker
-/// is dead, the run stops there, says which disks it still holds, and the
-/// worker is not made to leave. Whether it left, as `leave` says.
+/// once the cluster records it holding nothing, seen twice `holding.apart`
+/// apart, and `leave` would clear what it holds without asking. A machine
+/// that stopped leaves its disks held until the worker says it let them go.
+/// A machine that moved is the worker it went to's from the switch on, its
+/// disks open and held there, while the worker it came from still holds it
+/// still and whole until it runs where it went: so it is waited for as
+/// arriving, not as a disk. Not reached by `deadline`, as when the worker is
+/// dead, the run stops there, says what it still holds, and the worker is
+/// not made to leave; nor is it when `look` cannot say. Whether it left, as
+/// `leave` says.
 pub(crate) async fn leave_once_it_holds_nothing<Look, Looked, Leave, Left>(
     name: &str,
     deadline: Instant,
@@ -2923,18 +2962,18 @@ pub(crate) async fn leave_once_it_holds_nothing<Look, Looked, Leave, Left>(
 ) -> Result<bool>
 where
     Look: FnMut() -> Looked,
-    Looked: Future<Output = Result<Vec<String>>>,
+    Looked: Future<Output = Result<StillHeld>>,
     Leave: FnOnce() -> Left,
     Left: Future<Output = Result<bool>>,
 {
     let mut nothing_since: Option<Instant> = None;
-    let mut said: Option<Vec<String>> = None;
+    let mut said: Option<StillHeld> = None;
     loop {
         let held = look().await?;
-        if held.is_empty() {
+        if held.is_nothing() {
             match nothing_since {
                 Some(since) if since.elapsed() >= holding.apart => {
-                    println!("  worker '{name}' holds no disk");
+                    println!("  worker '{name}' holds no disk, and no machine arrives from it");
                     return leave().await;
                 }
                 Some(_) => {}
@@ -2944,8 +2983,8 @@ where
             nothing_since = None;
             if said.as_ref() != Some(&held) {
                 println!(
-                    "  worker '{name}' is drained and still holds the disks {}; waiting for it to let them go",
-                    held.join(", ")
+                    "  worker '{name}' is drained and still holds {}; waiting for it to let go",
+                    held.summary()
                 );
                 said = Some(held.clone());
             }
@@ -2954,9 +2993,9 @@ where
             bail!(
                 "timed out after {}s waiting for worker '{name}' to let go of what it holds before it leaves: the cluster calls it drained, and it still holds {}; it was not made to leave and remains drained (a worker that is dead never lets go: bring it back, or run 'vx node undrain {name}' to keep it)",
                 timeout.as_secs(),
-                match held.is_empty() {
+                match held.is_nothing() {
                     true => String::from("nothing only since a moment ago, not yet seen twice"),
-                    false => format!("the disks {}", held.join(", ")),
+                    false => held.summary(),
                 }
             );
         }
