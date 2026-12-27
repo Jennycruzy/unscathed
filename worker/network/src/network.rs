@@ -31,7 +31,7 @@ pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 36] = [
+const MAPS: [&str; 37] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -65,6 +65,7 @@ const MAPS: [&str; 36] = [
     names::TRACE,
     names::ANSWERS,
     names::POINTED,
+    names::PUBLISHED,
     names::ANSWERED_FROM,
     names::FROM_WORKER,
     names::SEGMENTS,
@@ -243,6 +244,9 @@ pub struct Network {
     /// The public ports and what each pointed at, as the last apply wrote
     /// them to [`names::POINTED`]; none before the first.
     pointed: Option<HashSet<maps::Pointed>>,
+    /// The machines' ports public ports point at, as the last apply wrote
+    /// them to [`names::PUBLISHED`]; none before the first.
+    published: Option<HashSet<maps::Published>>,
     /// Whether the next apply walks the answers kept though no port stopped
     /// pointing where it did: the last one removed one.
     walk_again: bool,
@@ -447,6 +451,7 @@ impl Network {
             written: Vec::new(),
             dropped: Vec::new(),
             pointed: None,
+            published: None,
             walk_again: false,
             nodes,
             translated: None,
@@ -1001,6 +1006,47 @@ impl Network {
         Ok(())
     }
 
+    /// Keeps where the programs read it ([`names::PUBLISHED`]) which ports of
+    /// machines the public ports point at, whatever their public address: a
+    /// TCP segment a machine sends from one that opens nothing, on a flow it
+    /// did not open and the worker does not know, is an answer to a caller
+    /// of that port, and is dropped rather than sent out under the worker's
+    /// own address. Until the first write nothing is so dropped.
+    fn keep_published(&mut self, replies: &[ReplyRoute]) -> Result<(), Error> {
+        let now: HashSet<maps::Published> = replies.iter().map(published).collect();
+        if self.published.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let failed = |source| Error::Map {
+            name: names::PUBLISHED,
+            source,
+        };
+        let mut view = table::<maps::Published, u8>(&mut self.ebpf, names::PUBLISHED)?;
+        let held: Vec<maps::Published> = view.keys().collect::<Result<_, _>>().map_err(failed)?;
+        for gone in held.iter().filter(|held| !now.contains(*held)) {
+            match view.remove(gone) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(source) => return Err(failed(source)),
+            }
+        }
+        let held: HashSet<maps::Published> = held.into_iter().collect();
+        let mut left_out = 0usize;
+        for new in now.iter().filter(|new| !held.contains(*new)) {
+            if view.insert(new, &1, 0).is_err() {
+                left_out += 1;
+            }
+        }
+        if left_out > 0 {
+            warn!(
+                left_out,
+                most = maps::most::POINTED,
+                "ports public ports point at do not fit where the worker's programs read them: what a machine sends from one on a flow the worker forgot leaves as before"
+            );
+        }
+        self.published = Some(now);
+        Ok(())
+    }
+
     /// Forgets every flow's answers kept under a public address outside this
     /// worker's ranges whose answers leave from it, and says how many: the
     /// map outlives the program, and the ranges may have shrunk since.
@@ -1455,7 +1501,8 @@ impl Network {
         let started = std::time::Instant::now();
         // First, and its failure told only once the rest is applied: it
         // depends on nothing else here, and no failure elsewhere skips it.
-        let pointed = self.keep_pointed(&routes.replies);
+        let published = self.keep_published(&routes.replies);
+        let pointed = self.keep_pointed(&routes.replies).and(published);
         self.links_unwritten = match self.keep_the_links() {
             Ok(()) => false,
             Err(error) => {
@@ -2300,6 +2347,16 @@ fn pinned_meanwhile(error: &MapError) -> bool {
             ..
         } if syscall.io_error.raw_os_error() == Some(libc::EEXIST)
     )
+}
+
+/// The machine's port `reply`'s public port points at.
+fn published(reply: &ReplyRoute) -> maps::Published {
+    maps::Published {
+        machine: reply.address.octets(),
+        machine_port: reply.port.to_be_bytes(),
+        protocol: entries::protocol(reply.protocol),
+        _pad: 0,
+    }
 }
 
 /// What `reply` says its public port points at, when it is an IPv4 port.

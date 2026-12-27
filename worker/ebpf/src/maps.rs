@@ -8,8 +8,8 @@ use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_fabric_maps::{Reached, Ways};
 use virtax_network_maps::{
     Address, Back, Block, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
-    Pointed, Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, host, most, protocol,
-    reason, scope, single_node_port,
+    Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, host, most,
+    protocol, reason, scope, single_node_port,
 };
 
 use crate::packet::tcp;
@@ -130,6 +130,11 @@ static ANSWERS: LruHashMap<FlowKey, Back> = LruHashMap::pinned(most::FLOWS, 0);
 
 #[map(name = "VIRTAX_POINTED")]
 static POINTED: HashMap<Pointed, u8> = HashMap::pinned(most::POINTED, 0);
+
+/// The ports of machines that public ports point at, whatever the public
+/// address and port, as the worker's view of the ports has them.
+#[map(name = "VIRTAX_PUBLISHED")]
+static PUBLISHED: HashMap<Published, u8> = HashMap::pinned(most::POINTED, 0);
 
 /// The blocks of this worker's own ranges whose answers leave from the
 /// worker: the only public addresses it sends answers out under.
@@ -418,16 +423,38 @@ pub fn through(key: &FlowKey) -> Option<Address> {
     unsafe { FLOWS.get(key).map(|through| through.ingress) }
 }
 
+/// Notes that the machine sent on a flow it opened, when one is noted for
+/// it already: whether one was.
+pub fn sent_on_opened(key: &FlowKey) -> bool {
+    match OPENED.get_ptr_mut(key) {
+        Some(at) => {
+            // SAFETY: bpf_ktime_get_ns has no preconditions.
+            let now = unsafe { bpf_ktime_get_ns() };
+            // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte store cannot tear.
+            unsafe { at.write_volatile(now) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Notes a flow the machine opened, from now.
 pub fn opened(key: &FlowKey) {
     // SAFETY: bpf_ktime_get_ns has no preconditions.
     let now = unsafe { bpf_ktime_get_ns() };
-    match OPENED.get_ptr_mut(key) {
-        // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte store cannot tear.
-        Some(at) => unsafe { at.write_volatile(now) },
-        None => {
-            let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
-        }
-    }
+    let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
+}
+
+/// Whether some public port points at the port the machine sends `key` from.
+pub fn published(key: &FlowKey) -> bool {
+    let port = Published {
+        machine: key.machine,
+        machine_port: key.machine_port,
+        protocol: key.protocol,
+        _pad: 0,
+    };
+    // SAFETY: only the value's presence is read.
+    unsafe { PUBLISHED.get(&port) }.is_some()
 }
 
 const FIN: u8 = 0x01;

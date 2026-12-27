@@ -11,8 +11,8 @@ use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
     Address, Block, Config, Egress, Fabric, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS,
-    MOST_RULES, MOST_SPANS, Net, PortSpan, Range, Rule, Scoped, SingleNodeConfig, Tap, Trace,
-    flags, hardware, host, names, node, place, protocol, reason, scope, verdict, wrapped,
+    MOST_RULES, MOST_SPANS, Net, PortSpan, Published, Range, Rule, Scoped, SingleNodeConfig, Tap,
+    Trace, flags, hardware, host, names, node, place, protocol, reason, scope, verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -4362,4 +4362,232 @@ fn what_a_packet_costs_by_where_it_goes_and_its_nets_rules() {
             run.action, run.trace.reason
         );
     }
+}
+
+impl Kernel {
+    /// Has a public port point at `port` of `machine`, as the worker's view
+    /// of the ports writes it.
+    fn publish(&mut self, machine: Address, port: u16, protocol: u8) {
+        self.hash::<Published, u8>(names::PUBLISHED)
+            .insert(
+                &Published {
+                    machine,
+                    machine_port: port.to_be_bytes(),
+                    protocol,
+                    _pad: 0,
+                },
+                &1,
+                0,
+            )
+            .expect("published");
+    }
+
+    /// Forgets every connection kept of the machines, as a hibernation does.
+    fn forget_connections(&mut self) {
+        let mut flows = self.hash::<FlowKey, [u8; 4]>(names::FLOWS);
+        let keys: Vec<FlowKey> = flows.keys().collect::<Result<_, _>>().expect("keys");
+        for key in keys {
+            flows.remove(&key).expect("forgotten");
+        }
+        let mut opened = self.hash::<FlowKey, u64>(names::OPENED);
+        let keys: Vec<FlowKey> = opened.keys().collect::<Result<_, _>>().expect("keys");
+        for key in keys {
+            opened.remove(&key).expect("forgotten");
+        }
+    }
+
+    fn opened_flow(&mut self, key: &FlowKey) -> bool {
+        self.hash::<FlowKey, u64>(names::OPENED).get(key, 0).is_ok()
+    }
+}
+
+/// The flow `machine` sends on, from `port` to `caller`'s `caller_port`.
+fn sent_flow(
+    machine: Address,
+    port: u16,
+    caller: Address,
+    caller_port: u16,
+    protocol: u8,
+) -> FlowKey {
+    FlowKey {
+        machine,
+        caller,
+        machine_port: port.to_be_bytes(),
+        caller_port: caller_port.to_be_bytes(),
+        protocol,
+        _pad: [0; 3],
+    }
+}
+
+/// What a machine sends on a connection through a public port that the
+/// worker forgot, as a hibernation forgets it, before its caller sends again:
+/// dropped, never out under the worker's own address, and nothing noted of
+/// it; the caller's next segment through the port finds the connection again.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_segment_a_machine_sends_first_on_a_public_connection_the_worker_forgot_is_dropped() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    kernel.forget_connections();
+    let flow = sent_flow(SENDER, PUBLISHED_PORT, OUTSIDE, 51000, protocol::TCP);
+    for flags in [ACK, ACK | 0x08, ACK | FIN, RST] {
+        let segment = from_machine(
+            SENDER,
+            OUTSIDE,
+            protocol::TCP,
+            &tcp_flagged(PUBLISHED_PORT, 51000, flags),
+        );
+        dropped(&kernel.sent_by_the_machine(&segment), reason::NOT_OPENED);
+        assert!(!kernel.opened_flow(&flow), "nothing is noted of it");
+    }
+    let run =
+        kernel.sent_by_another_host(&segment_in(OUTSIDE, 51000, ACK), INGRESS, wrapped::PUBLIC);
+    redirected(&run, LOOPBACK);
+    let segment = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 51000, ACK),
+    );
+    wrapped_to(
+        &kernel.sent_by_the_machine(&segment),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+}
+
+/// A connection a machine opened itself goes on whatever the worker lost of
+/// it, its record of the opening put out of a full record or forgotten: from
+/// a port no public port points at, its next segment leaves as before, and
+/// is noted again.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_a_machine_opened_goes_on_though_the_worker_lost_its_opening() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    let flow = sent_flow(SENDER, 40000, OUTSIDE, 443, protocol::TCP);
+    assert!(kernel.opened_flow(&flow));
+    kernel.forget_connections();
+    let segment = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(40000, 443, ACK),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&segment));
+    assert!(kernel.opened_flow(&flow), "noted again");
+}
+
+/// A machine may open a connection from a port a public port points at: its
+/// opening leaves, and so does all of it after, the opening noted.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_a_machine_opens_from_a_published_port_goes_out() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let opening = from_machine(SENDER, OUTSIDE, protocol::TCP, &tcp(PUBLISHED_PORT, 443));
+    into_the_host(&kernel.sent_by_the_machine(&opening));
+    let segment = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 443, ACK),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&segment));
+}
+
+/// What is not TCP has no opening to tell a caller's flow by: a datagram a
+/// machine sends from a published port on a flow the worker forgot leaves as
+/// before, and a port's UDP flows are not judged as its TCP ones.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_datagram_from_a_published_port_on_a_forgotten_flow_leaves_as_before() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::UDP);
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::UDP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    kernel.forget_connections();
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::UDP)));
+}
+
+/// Until the worker's view of the ports is written, as in the first moments
+/// of a program put in place again, nothing is dropped so: what a machine
+/// sends on a forgotten flow leaves as it did before this guard.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn nothing_is_dropped_so_before_the_ports_are_known() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    kernel.forget_connections();
+    let segment = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 51000, ACK),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&segment));
+}
+
+/// What the guard costs a machine's segment on its way out: on a flow it
+/// opened, noted (every segment of its own connections), and on one not
+/// noted, from a published port (the lookup it adds) or not.
+#[test]
+#[ignore = "a measure, run by hand"]
+fn what_the_guard_costs_a_segment_out() {
+    const RUNS: u32 = 1_000_000;
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let machine = SkBuff {
+        ifindex: LOOPBACK,
+        ..SkBuff::default()
+    };
+    let own = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(40000, 443, ACK),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&own));
+    let noted = kernel.timed(Program::AtTheMachine, &own, &machine, RUNS);
+    eprintln!("COSTS out, own connection noted: {noted} ns");
+    let forgotten = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 51000, ACK),
+    );
+    let dropped_so = kernel.timed(Program::AtTheMachine, &forgotten, &machine, RUNS);
+    eprintln!("COSTS out, forgotten public flow, dropped: {dropped_so} ns");
+}
+
+/// A caller's segment for the published port, flagged `flags`, as `call` is.
+fn segment_in(caller: Address, port: u16, flags: u8) -> Vec<u8> {
+    frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(
+            caller,
+            SENDER,
+            protocol::TCP,
+            &tcp_flagged(port, PUBLISHED_PORT, flags),
+        ),
+    )
 }

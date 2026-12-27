@@ -2397,6 +2397,70 @@ pub(super) fn in_the_view(
         .expect("a port in the view");
 }
 
+/// The ports of machines that public ports point at are written where the
+/// programs read them, whatever the port's public address, IPv6 too, and
+/// follow the ports: a port taken away takes its machine's port out.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_ports_public_ports_point_at_are_kept_where_the_programs_read_them() {
+    isolated("published", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-publish-a");
+        let a = Ipv4Addr::new(10, 1, 2, 3);
+        let b = Ipv4Addr::new(10, 1, 2, 5);
+        network
+            .tap(&first, crate::Scope::Cluster, a)
+            .expect("the tap");
+        let mut given = routes(&first);
+        given.nets[0].owner = "mch_a".to_owned();
+        let reply = |machine: Ipv4Addr, port: u16, protocol: Transport, v4: bool| ReplyRoute {
+            address: machine,
+            protocol,
+            port,
+            ingress: INGRESS,
+            public: v4.then(|| std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443)),
+        };
+        let published = |network: &mut Network| {
+            let mut kept: Vec<(Address, u16, u8)> =
+                table::<maps::Published, u8>(&mut network.ebpf, names::PUBLISHED)
+                    .expect("the published ports")
+                    .keys()
+                    .map(|key| {
+                        let key = key.expect("a key");
+                        (
+                            key.machine,
+                            u16::from_be_bytes(key.machine_port),
+                            key.protocol,
+                        )
+                    })
+                    .collect();
+            kept.sort_unstable();
+            kept
+        };
+        given.replies = vec![
+            reply(a, 8080, Transport::Tcp, true),
+            reply(a, 53, Transport::Udp, true),
+            reply(b, 22, Transport::Tcp, false),
+        ];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            published(&mut network),
+            [
+                (a.octets(), 53, maps::protocol::UDP),
+                (a.octets(), 8080, maps::protocol::TCP),
+                (b.octets(), 22, maps::protocol::TCP),
+            ]
+        );
+        given.replies = vec![reply(b, 22, Transport::Tcp, false)];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            published(&mut network),
+            [(b.octets(), 22, maps::protocol::TCP)],
+            "a port taken away takes its machine's port out"
+        );
+    });
+}
+
 /// The answers kept under a public port go once the port no longer points
 /// at their machine's port: the port moved to another machine here, or
 /// taken away. Those of a machine it points at stay, and so do none of

@@ -249,6 +249,18 @@ pub struct Pointed {
     pub _pad: [u8; 3],
 }
 
+/// A port of a machine some public port points at, whatever the public
+/// address and port: what a machine sends from it on a flow it did not open
+/// is an answer to a caller of that port.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Published {
+    pub machine: Address,
+    pub machine_port: [u8; 2],
+    pub protocol: u8,
+    pub _pad: u8,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FlowKey {
@@ -453,6 +465,7 @@ pub mod names {
     /// points at, as the worker's view has them once it follows the
     /// cluster; an answer is kept in [`ANSWERS`] only under one of them.
     pub const POINTED: &str = "VIRTAX_POINTED";
+    pub const PUBLISHED: &str = "VIRTAX_PUBLISHED";
     /// On a worker: the blocks of the ranges of its own configuration whose
     /// answers leave from the workers; no answer leaves under another.
     pub const ANSWERED_FROM: &str = "VIRTAX_ANSWERED_FROM";
@@ -554,6 +567,11 @@ pub mod reason {
     /// A machine's packet for a single node's public address its egress
     /// rules do not let out.
     pub const NOT_HANDED_ACROSS: u32 = 30;
+    /// A machine's TCP segment that opens nothing, sent from a port a public
+    /// port points at, on a flow the machine did not open and the worker
+    /// does not know, as after a hibernation: dropped, so that it does not
+    /// leave under the worker's own address and its caller resets nothing.
+    pub const NOT_OPENED: u32 = 31;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
 
@@ -599,6 +617,7 @@ pub mod reason {
             NOT_AN_ENDPOINT => "not-a-far-endpoint",
             NO_NAMES => "no-names-for-the-routed-network",
             NOT_AN_ANSWER => "not-an-answer-of-names",
+            NOT_OPENED => "public-flow-not-known",
             HANDED_ACROSS => "handed-across",
             NOT_HANDED_ACROSS => "not-handed-across",
             _ => "other",
@@ -622,7 +641,7 @@ pub struct Trace {
 mod user {
     use super::{
         Back, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, Net, Pointed, PortKey, Public,
-        Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
+        Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
     };
 
     macro_rules! pod {
@@ -643,6 +662,7 @@ mod user {
         Public,
         Back,
         Pointed,
+        Published,
         Egress,
         Config,
         Trace,

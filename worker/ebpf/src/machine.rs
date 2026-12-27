@@ -223,7 +223,18 @@ fn route(
                 wrapped: wrapped::LEFT,
             };
         }
-        maps::opened(flow);
+        if !maps::sent_on_opened(flow) {
+            // A segment that opens nothing, from a port a public port points
+            // at, on a flow the machine did not open and that is not known
+            // here, as after a hibernation forgot its connections: an answer
+            // to a caller of that port, never the machine's own to send out
+            // under the worker's address. The caller's next segment through
+            // the port finds the connection again.
+            if packet.ip.protocol == protocol::TCP && !packet.opens() && maps::published(flow) {
+                return Decision::Drop(Reason::NotOpened);
+            }
+            maps::opened(flow);
+        }
     }
     deliver::to_the_host(frame, config)
 }
