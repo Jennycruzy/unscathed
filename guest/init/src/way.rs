@@ -18,9 +18,10 @@ const MADE: u32 = 0o755;
 
 /// Whether only root can change what is in the directory: it is root's,
 /// neither its group nor anyone else may write to it, and the kernel itself
-/// says so, not a file system whose owner and mode are whatever a server
-/// answers: FUSE (fuseblk among it), which a user can serve, and NFS and
-/// SMB, which root mounts from a server that a user may run.
+/// says so: the directory is on a file system the kernel keeps
+/// ([`KEPT_BY_THE_KERNEL`]), never one whose owner and mode are whatever a
+/// server answers (FUSE, which a user can serve, and NFS, SMB, 9p and their
+/// like, which root mounts from a server a user may run).
 fn only_root_changes(directory: &OwnedFd) -> io::Result<bool> {
     let seen = fstat(directory)?;
     Ok(seen.st_uid == 0 && seen.st_mode & 0o022 == 0 && kept_by_the_kernel(directory)?)
@@ -38,18 +39,36 @@ fn kept_by_the_kernel(directory: &OwnedFd) -> io::Result<bool> {
     Ok(of_the_kernel(seen.f_type))
 }
 
+/// The file systems the kernel keeps, by statfs's f_type: the machine's own
+/// disks (ext4, xfs, btrfs, erofs), what init mounts for it (tmpfs, which
+/// devtmpfs reports too, ramfs, proc, sysfs, devpts, mqueue, cgroup2), and
+/// the local kinds a machine mounts of its own (overlay, vfat, exfat,
+/// iso9660, squashfs, f2fs). Any other, one a server answers for (FUSE, NFS,
+/// SMB, 9p, Ceph, AFS and their like) or one not named yet, is not trusted.
+const KEPT_BY_THE_KERNEL: [i64; 17] = [
+    libc::EXT4_SUPER_MAGIC,
+    libc::XFS_SUPER_MAGIC,
+    libc::BTRFS_SUPER_MAGIC,
+    0xE0F5_E1E2, // EROFS_SUPER_MAGIC_V1
+    libc::TMPFS_MAGIC,
+    0x8584_58F6, // RAMFS_MAGIC
+    libc::PROC_SUPER_MAGIC,
+    libc::SYSFS_MAGIC,
+    libc::DEVPTS_SUPER_MAGIC,
+    0x1980_0202, // MQUEUE_MAGIC
+    libc::CGROUP2_SUPER_MAGIC,
+    libc::OVERLAYFS_SUPER_MAGIC,
+    libc::MSDOS_SUPER_MAGIC,
+    0x2011_BAB0, // EXFAT_SUPER_MAGIC
+    libc::ISOFS_SUPER_MAGIC,
+    0x7371_7368, // SQUASHFS_MAGIC
+    libc::F2FS_SUPER_MAGIC,
+];
+
 /// Whether a file system of the type `kind` (statfs's f_type) is kept by the
-/// kernel: every type but those a server answers for (FUSE, NFS, SMB and
-/// CIFS).
+/// kernel: one of [`KEPT_BY_THE_KERNEL`], never one a server answers for.
 pub(crate) fn of_the_kernel(kind: i64) -> bool {
-    const SERVED: [i64; 5] = [
-        libc::FUSE_SUPER_MAGIC,
-        libc::NFS_SUPER_MAGIC,
-        libc::SMB_SUPER_MAGIC,
-        0xFE53_4D42, // SMB2_MAGIC_NUMBER
-        0xFF53_4D42, // CIFS_MAGIC_NUMBER
-    ];
-    !SERVED.contains(&kind)
+    KEPT_BY_THE_KERNEL.contains(&kind)
 }
 
 fn parts(path: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
