@@ -1416,14 +1416,77 @@ fn an_ingress_node_that_kept_its_table_for_the_boot_without_the_unit_enabled_is_
         == "[ ! -e /var/lib/virtax/ingress/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'"));
 }
 
-const LAYERS_SAID: &str = "DISK\tdisk-a\nOPEN\t-\nHELD\tworker-1\nLAYER\tIS\tWHOLE\tSEGMENTS\nl1\tlive\t-\t0\n\nDISK\tdisk-b\nOPEN\tworker-0\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nl2\tlive\t-\t0\n\nDISK\tdisk-c\nOPEN\tworker-1\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\n";
+const LAYERS_SAID: &str = "DISK\tdisk-a\nOPEN\t-\nHELD\tworker-1\nLAYER\tIS\tWHOLE\tSEGMENTS\nl0\tfrozen\tyes\t3\nl1\tlive\t-\t0\n\nDISK\tdisk-b\nOPEN\tworker-0\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nl2\tlive\t-\t0\n\nDISK\tdisk-c\nOPEN\tworker-1\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\n";
 
 #[test]
 fn the_disks_a_worker_holds_are_those_it_has_open_or_still_holds() {
-    assert_eq!(disks_held_by(LAYERS_SAID, "worker-1"), ["disk-a", "disk-c"]);
-    assert_eq!(disks_held_by(LAYERS_SAID, "worker-0"), ["disk-b"]);
-    assert!(disks_held_by(LAYERS_SAID, "worker-2").is_empty());
-    assert!(disks_held_by("", "worker-1").is_empty());
+    let held = |name| disks_held_by(LAYERS_SAID, name).expect("layers' own words are read");
+    assert_eq!(held("worker-1"), ["disk-a", "disk-c"]);
+    assert_eq!(held("worker-0"), ["disk-b"]);
+    assert!(held("worker-2").is_empty());
+    assert!(
+        disks_held_by("", "worker-1")
+            .expect("no words is no disk")
+            .is_empty()
+    );
+}
+
+const NOT_WHOLE_SAID: &str = "DISK\tLAYER\tOPEN\tHELD\ndisk-a\tl0\t-\tworker-1\n";
+
+#[test]
+fn words_that_are_not_layers_own_are_never_read_as_holding_nothing() {
+    for (said, why) in [
+        (NOT_WHOLE_SAID, "line 1"),
+        ("error: no such command\n", "line 1"),
+        ("DISK\tdisk-a\nHELD\tworker-1\n", "not the OPEN line"),
+        ("DISK\tdisk-a\nOPEN\t-\nHELD\t-\n", "ends in the middle"),
+        (
+            "DISK\tdisk-a\nOPEN\t-\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\nl1\tlive\tyes\t0\n",
+            "not a layer's line",
+        ),
+        (
+            "DISK\tdisk-a\nOPEN\t-\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\n\n",
+            "ends in the middle",
+        ),
+    ] {
+        let refused = format!(
+            "{:#}",
+            disks_held_by(said, "worker-2").expect_err("an answer that cannot be read is refused")
+        );
+        assert!(refused.contains(why), "{said:?}: {refused}");
+        assert!(refused.contains(said.trim_end()), "{refused}");
+    }
+}
+
+async fn left_on(said: &'static str) -> (anyhow::Result<bool>, bool) {
+    let left = std::cell::Cell::new(false);
+    let answered = leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now() + std::time::Duration::from_secs(600),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async { disks_held_by(said, "worker-1") },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await;
+    (answered, left.get())
+}
+
+#[tokio::test]
+async fn a_garbled_answer_stops_the_run_before_the_worker_leaves() {
+    let (answered, left) = left_on("DISK\tdisk-a\nOPEN\t-\nsomething else\n").await;
+    answered.expect_err("a garbled answer stops the run");
+    assert!(!left);
+}
+
+#[tokio::test]
+async fn the_not_whole_table_stops_the_run_before_the_worker_leaves() {
+    let (answered, left) = left_on(NOT_WHOLE_SAID).await;
+    answered.expect_err("the --not-whole table is not layers' answer");
+    assert!(!left);
 }
 
 fn holding_now() -> Holding {
@@ -1441,7 +1504,7 @@ async fn a_removed_worker_that_still_holds_a_disk_is_not_left() {
         std::time::Instant::now(),
         std::time::Duration::from_secs(600),
         holding_now(),
-        || async { Ok(disks_held_by(LAYERS_SAID, "worker-1")) },
+        || async { disks_held_by(LAYERS_SAID, "worker-1") },
         || async {
             left.set(true);
             Ok(true)
@@ -1471,9 +1534,9 @@ async fn a_removed_worker_leaves_once_it_holds_nothing_seen_twice() {
             looks.set(looks.get() + 1);
             let held = match looks.get() {
                 1 => disks_held_by(LAYERS_SAID, "worker-1"),
-                _ => Vec::new(),
+                _ => Ok(Vec::new()),
             };
-            async move { Ok(held) }
+            async move { held }
         },
         || async {
             left.set(true);

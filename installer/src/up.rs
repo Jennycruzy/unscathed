@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use virtax_cluster::proto::{Member, Membership};
@@ -2798,7 +2798,9 @@ pub(crate) struct Holding {
 
 /// The disks the cluster records worker `name` as having open or still
 /// holding, as `virtax-control layers` on control node `control` says them:
-/// what `leave` would clear without asking.
+/// what `leave` would clear without asking. Asking a control node that does
+/// not lead is safe: its state may be a few entries behind the leader's, and
+/// the two looks [`HOLDS_APART`] apart that the wait needs cover that.
 async fn disks_held_on(control: &crate::spec::ControlNode, name: &str) -> Result<Vec<String>> {
     let output = ssh::run(
         &control.ssh,
@@ -2811,37 +2813,104 @@ async fn disks_held_on(control: &crate::spec::ControlNode, name: &str) -> Result
             control.name
         )
     })?;
-    Ok(disks_held_by(&output.stdout, name))
+    disks_held_by(&output.stdout, name)
 }
 
 /// The disks of `virtax-control layers`'s words that worker `name` has open
-/// or still holds, each once, in the order said.
-pub(crate) fn disks_held_by(said: &str, name: &str) -> Vec<String> {
-    let mut disk: Option<&str> = None;
+/// or still holds, each once, in the order said. The words are read as
+/// operator.rs's `shown` prints them, and nothing else: for each disk a
+/// `DISK`, an `OPEN` and a `HELD` line, the `LAYER\tIS\tWHOLE\tSEGMENTS`
+/// header and its layers' lines, a blank line between two disks; no words
+/// at all is no disk. Anything else is refused, so that an answer that
+/// cannot be read is never read as holding nothing.
+pub(crate) fn disks_held_by(said: &str, name: &str) -> Result<Vec<String>> {
+    enum Next {
+        Disk,
+        Open,
+        Held,
+        Header,
+        Layers,
+    }
+    let unread = |number: usize, line: &str, why: &str| {
+        anyhow!(
+            "cannot read what virtax-control layers said: line {number}, {line:?}, {why}; the answer was:\n{said}"
+        )
+    };
+    let worker_of = |number: usize, line: &str, field: &str| -> Result<Option<String>> {
+        match line
+            .strip_prefix(field)
+            .and_then(|rest| rest.strip_prefix('\t'))
+        {
+            Some("") => Err(unread(number, line, "it names no worker")),
+            Some(worker) if worker.contains('\t') => {
+                Err(unread(number, line, "it has more than two fields"))
+            }
+            Some("-") => Ok(None),
+            Some(worker) => Ok(Some(worker.to_owned())),
+            None => Err(unread(number, line, &format!("it is not the {field} line"))),
+        }
+    };
+    let mut next = Next::Disk;
+    let mut disk = String::new();
     let mut held: Vec<String> = Vec::new();
-    for line in said.lines() {
-        match line.split_once('\t') {
-            Some(("DISK", named)) => disk = Some(named.trim()),
-            Some(("OPEN" | "HELD", worker)) if worker.trim() == name => {
-                if let Some(disk) = disk
-                    && !held.iter().any(|known| known == disk)
+    for (at, line) in said.lines().enumerate() {
+        let number = at + 1;
+        next = match next {
+            Next::Disk => match line.strip_prefix("DISK\t") {
+                Some(named) if !named.is_empty() && !named.contains('\t') => {
+                    disk = named.to_owned();
+                    Next::Open
+                }
+                _ => {
+                    return Err(unread(
+                        number,
+                        line,
+                        "a disk's words begin with its DISK line",
+                    ));
+                }
+            },
+            Next::Open | Next::Held => {
+                let field = match next {
+                    Next::Open => "OPEN",
+                    _ => "HELD",
+                };
+                if worker_of(number, line, field)?.as_deref() == Some(name) && !held.contains(&disk)
                 {
-                    held.push(disk.to_owned());
+                    held.push(disk.clone());
+                }
+                match next {
+                    Next::Open => Next::Held,
+                    _ => Next::Header,
                 }
             }
-            _ => {}
-        }
+            Next::Header => match line {
+                "LAYER\tIS\tWHOLE\tSEGMENTS" => Next::Layers,
+                _ => return Err(unread(number, line, "it is not the layers' header")),
+            },
+            Next::Layers if line.is_empty() => Next::Disk,
+            Next::Layers => match line.split('\t').collect::<Vec<_>>().as_slice() {
+                [layer, "live", "-", segments] | [layer, "frozen", "yes" | "no", segments]
+                    if !layer.is_empty() && segments.parse::<u64>().is_ok() =>
+                {
+                    Next::Layers
+                }
+                _ => return Err(unread(number, line, "it is not a layer's line")),
+            },
+        };
     }
-    held
+    match next {
+        Next::Disk if said.is_empty() => Ok(held),
+        Next::Layers => Ok(held),
+        _ => Err(anyhow!(
+            "cannot read what virtax-control layers said: it ends in the middle of a disk's words; the answer was:\n{said}"
+        )),
+    }
 }
 
 /// Makes worker `name`, drained and taken out of the cluster file, leave only
 /// once the cluster records it holding no disk, seen twice `holding.apart`
-/// apart: the cluster calls a worker drained from the moment its last
-/// machine's move is agreed, while the worker holds that machine's disks
-/// until the worker it moved to runs it, and a machine that stopped leaves
-/// its disks held until the worker says it let them go; `leave` would clear
-/// those holds without asking. Not reached by `deadline`, as when the worker
+/// apart: a machine that stopped leaves its disks held until the worker says
+/// it let them go, and `leave` would clear those holds without asking. Not reached by `deadline`, as when the worker
 /// is dead, the run stops there, says which disks it still holds, and the
 /// worker is not made to leave. Whether it left, as `leave` says.
 pub(crate) async fn leave_once_it_holds_nothing<Look, Looked, Leave, Left>(
