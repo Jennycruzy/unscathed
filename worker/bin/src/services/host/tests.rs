@@ -4,15 +4,16 @@ use std::sync::Mutex;
 use super::*;
 
 const SERVE: &str = r#"#!/bin/sh
+if [ -n "$STUBBORN" ]; then trap '' TERM; fi
 env > "$OUT/env.$$"
 pwd > "$OUT/pwd.$$"
 cat /proc/self/oom_score_adj > "$OUT/oom.$$"
 id -u > "$OUT/uid.$$"
 id -G > "$OUT/groups.$$"
+if [ -n "$KEEP" ]; then echo "$$" >> "$VIRTAX_DATA/kept"; fi
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
 if [ -n "$END" ]; then exit 3; fi
-if [ -n "$STUBBORN" ]; then trap '' TERM; fi
 exec sleep 600
 "#;
 
@@ -921,7 +922,212 @@ fn laid_out(directory: &Path) {
     assert!(of("hosted").is_dir());
     assert_eq!(owned(&of("hosted")), (0, NOBODY, 0o750));
     assert_eq!(std::os::unix::fs::MetadataExt::uid(&of("files")), NOBODY);
+    assert!(of("data").is_dir());
+    assert_eq!(owned(&of("data")), (NOBODY, NOBODY, 0o700));
     assert!(!directory.join("worker.sock").exists());
+}
+
+/// What a service keeps in the directory it is told of, `VIRTAX_DATA`, is
+/// there after it ends and is started again, after its image changes and
+/// after a worker's restart, and is gone with the service.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_what_a_service_keeps_outlives_its_restart_and_its_image_and_goes_with_it() {
+    let trial = as_root_trial();
+    let service = trial.service(r#", KEEP = "1""#);
+    let directory = trial.place.path().join("host/echo");
+    let data = directory.join("data");
+    let first = CancellationToken::new();
+    trial
+        .hosts_as(Arc::new(Nobody))
+        .keep(std::slice::from_ref(&service), &first);
+    trial.until_started(1).await;
+    assert!(
+        trial.started("env")[0]
+            .lines()
+            .any(|line| line == format!("VIRTAX_DATA={}", data.display())),
+        "the service is told where it keeps things"
+    );
+    let below = data.clone();
+    as_the_services_user(move || {
+        fs::create_dir(below.join("db")).unwrap();
+        fs::write(below.join("db/state"), "kept").unwrap();
+    })
+    .join()
+    .unwrap();
+    kill(trial.pid().unwrap());
+    trial.until_started(2).await;
+    first.cancel();
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+    let again = CancellationToken::new();
+    trial
+        .hosts_as(Arc::new(Nobody))
+        .keep(std::slice::from_ref(&service), &again);
+    trial.until_started(3).await;
+    assert_eq!(
+        trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "its image changed"
+    );
+    let kept: Vec<String> = fs::read_to_string(data.join("kept"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(kept.len(), 3, "each start wrote beside the one before");
+    assert_eq!(fs::read_to_string(data.join("db/state")).unwrap(), "kept");
+    laid_out(&directory);
+    again.cancel();
+    let without = CancellationToken::new();
+    trial.hosts_as(Arc::new(Nobody)).keep(&[], &without);
+    for _ in 0..500 {
+        if !directory.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!directory.exists(), "it is gone with the service");
+    without.cancel();
+}
+
+/// Nothing a service puts in the directory it keeps things in leads the
+/// worker anywhere: links under every name the worker keeps beside it, and
+/// to outside, a set-id file and FIFOs, which would hold up any worker that
+/// opened one. Across its restart, a new image and a worker's restart, the
+/// worker opens, gives and sets nothing under it, and touches nothing
+/// outside.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_nothing_a_service_keeps_leads_the_worker() {
+    let trial = as_root_trial();
+    let outside = Outside::new();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let data = directory.join("data");
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let (below, to) = (data.clone(), outside.directory.clone());
+    let put = as_the_services_user(move || {
+        let link =
+            |name: &str, to: &Path| std::os::unix::fs::symlink(to, below.join(name)).unwrap();
+        for name in ["config.json", "log", "says.json", "digest", "worker.sock"] {
+            link(name, &to.join("file"));
+        }
+        for name in ["files", "hosted", ".files.making", "outside"] {
+            link(name, &to);
+        }
+        for name in ["fifo", "x"] {
+            nix::unistd::mkfifo(
+                &below.join(name),
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+            )
+            .unwrap();
+        }
+        fs::write(below.join("set-id"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(below.join("set-id"), fs::Permissions::from_mode(0o6755)).unwrap();
+        let swapped = fs::rename(&below, below.with_file_name("data.aside")).is_ok();
+        let linked = std::os::unix::fs::symlink(&to, below.with_file_name("data.link")).is_ok();
+        (swapped, linked)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        put,
+        (false, false),
+        "the service's user cannot replace the directory itself"
+    );
+    let before = shown(&data);
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+    let (hosts_again, service_again) = (trial.hosts_as(Arc::new(Nobody)), service.clone());
+    let started = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || hosts_again.prepare(&service_again)),
+    )
+    .await
+    .expect("the worker is held up by nothing in the service's data")
+    .unwrap()
+    .unwrap();
+    let pid = started.process.pid();
+    assert_eq!(handed(pid, 2), directory.join("log"));
+    kill(pid);
+    assert_eq!(
+        trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "its image changed"
+    );
+    outside.untouched();
+    assert_eq!(shown(&data), before, "nothing under it was changed");
+    laid_out(&directory);
+}
+
+/// Each name in `directory`, itself and never what a link names: its kind,
+/// owner and mode, and where a link leads.
+fn shown(directory: &Path) -> BTreeMap<String, (u32, u32, Option<PathBuf>)> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let found = fs::symlink_metadata(entry.path()).unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                (
+                    std::os::unix::fs::MetadataExt::uid(&found),
+                    std::os::unix::fs::MetadataExt::mode(&found),
+                    fs::read_link(entry.path()).ok(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The name of the directory a service keeps things in, as a layout before
+/// may leave it: one the service made there is its own and kept with what
+/// it holds; one of the worker's not yet given, as a power loss leaves it,
+/// is given; anything else of the service's, a link above all, is left as
+/// it is and never followed.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_data_name_found_at_the_start_is_kept_given_or_left_but_never_followed() {
+    let trial = as_root_trial();
+    let outside = Outside::new();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let data = directory.join("data");
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let start = || {
+        let started = hosts.prepare(&service).unwrap();
+        kill(started.process.pid());
+        let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    };
+    start();
+
+    fs::write(data.join("state"), "the service's").unwrap();
+    std::os::unix::fs::chown(data.join("state"), Some(NOBODY), Some(NOBODY)).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o750)).unwrap();
+    start();
+    assert_eq!(
+        fs::read_to_string(data.join("state")).unwrap(),
+        "the service's"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&data).unwrap().permissions().mode() & 0o7777,
+        0o750,
+        "the service's own is left as it is"
+    );
+
+    fs::remove_dir_all(&data).unwrap();
+    fs::create_dir(&data).unwrap();
+    start();
+    laid_out(&directory);
+
+    fs::remove_dir_all(&data).unwrap();
+    std::os::unix::fs::symlink(&outside.directory, &data).unwrap();
+    std::os::unix::fs::lchown(&data, Some(NOBODY), Some(NOBODY)).unwrap();
+    start();
+    assert_eq!(fs::read_link(&data).unwrap(), outside.directory);
+    outside.untouched();
 }
 
 /// A service whose user puts links where the worker writes its config and

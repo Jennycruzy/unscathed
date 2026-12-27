@@ -213,6 +213,48 @@ impl Held {
         Ok(held)
     }
 
+    /// The directory `entry`, the service's own to keep things in: made once,
+    /// `uid`:`gid` and 0700, when the name is free. One that is already the
+    /// service's is left as it is, and nothing in it is opened, looked at or
+    /// given: whatever the service keeps there, the worker never goes below
+    /// the name. One the worker made and had not yet given, as a power loss
+    /// may leave it, is given now, itself alone. Anything else under the
+    /// name, made by the service's user under a layout before, is the
+    /// service's and is left as it is: it is never removed or followed.
+    pub fn users_directory(&self, entry: &str, uid: u32, gid: u32) -> anyhow::Result<()> {
+        let found = match self.found_at(entry.as_ref())? {
+            Some(found) => found,
+            None => {
+                let at = name(entry.as_ref())?;
+                checked(
+                    // SAFETY: the name is NUL-terminated and lives across the call.
+                    unsafe { libc::mkdirat(self.fd(), at.as_ptr(), 0o700) },
+                    || format!("{entry} cannot be made"),
+                )?;
+                return self.give_made(entry, uid, gid);
+            }
+        };
+        if found.is_dir() && found.uid == uid {
+            return Ok(());
+        }
+        if found.is_dir() && found.uid == own().0 {
+            return self.give_made(entry, uid, gid);
+        }
+        tracing::warn!(
+            entry = %self.path.join(entry).display(),
+            "the name of a host service's directory to keep things in holds something else of its user's: it is left as it is"
+        );
+        Ok(())
+    }
+
+    /// The directory `entry` the worker made here, given to `uid`:`gid` by
+    /// its descriptor: only the worker changes the names here.
+    fn give_made(&self, entry: &str, uid: u32, gid: u32) -> anyhow::Result<()> {
+        let made = self.sub(entry)?;
+        made.mode(0o700)?;
+        made.give(uid, gid)
+    }
+
     /// Keeps the file `entry` as the worker's own: a file the worker wrote
     /// and the service's user was given (a layout before) is taken back by
     /// the file itself; anything else under the name, a link above all, is

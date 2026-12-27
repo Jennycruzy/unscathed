@@ -28,6 +28,12 @@ pub const WORKER_SOCKET: &str = "worker.sock";
 /// The directory, the worker's own and of the service's group, that holds the
 /// socket the worker answers the service on.
 const HOSTED: &str = "hosted";
+/// The service's own directory to keep things in, beside its files: made
+/// once, never filled, replaced or gone into by the worker, removed only
+/// with the service.
+const DATA: &str = "data";
+/// The variable in which the worker tells a host service where `DATA` is.
+const DATA_VARIABLE: &str = "VIRTAX_DATA";
 /// The worker's own directory, 0700 from the moment it is made, in which a
 /// new image's files are unpacked (as `MAKING/files`) and given to the
 /// service's user before they are renamed into place: no one else can reach
@@ -48,7 +54,8 @@ const RECHECK: Duration = Duration::from_secs(5);
 const STARTED: &str = ".started";
 const KEY: &str = ".key";
 
-/// The user a host service runs as, which owns the service's files alone.
+/// The user a host service runs as, which owns the service's files and its
+/// directory to keep things in alone.
 pub trait Users: Send + Sync + 'static {
     /// The user and group of `service`, made when they are not there yet;
     /// `None` runs it as the worker's own user.
@@ -134,6 +141,10 @@ impl Place {
         self.directory.join(FILES)
     }
 
+    fn data(&self) -> PathBuf {
+        self.directory.join(DATA)
+    }
+
     fn socket(&self) -> PathBuf {
         self.directory.join(HOSTED).join(WORKER_SOCKET)
     }
@@ -142,12 +153,14 @@ impl Place {
 /// The service's directory brought to what only the worker may change: the
 /// directory itself, its config, its log, its socket's directory and what
 /// the worker keeps there are the worker's own; the service's user owns its
-/// files alone. A directory of a layout before, given whole to that user, is
+/// files and its directory to keep things in alone, the latter made once and
+/// never gone into. A directory of a layout before, given whole to that user, is
 /// taken back by the directory itself first, so that from then on no name
 /// in it can change but by the worker, whatever that user's process does;
 /// then each name the worker keeps there is taken back by the file itself,
 /// or removed when it is anything else.
-fn layout(place: &Place, group: u32) -> anyhow::Result<Held> {
+fn layout(place: &Place, user: Option<(u32, u32)>) -> anyhow::Result<Held> {
+    let group = group_of(user);
     match fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
@@ -181,6 +194,8 @@ fn layout(place: &Place, group: u32) -> anyhow::Result<Held> {
         directory.remove(MAKING)?;
     }
     directory.own_directory(HOSTED, 0o750, group)?;
+    let (uid, gid) = user.unwrap_or((uid, gid));
+    directory.users_directory(DATA, uid, gid)?;
     Ok(directory)
 }
 
@@ -505,7 +520,7 @@ impl Hosts {
                 let (hosts, service) = (Arc::clone(&self), service.clone());
                 tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     let user = hosts.users.user(service.name.as_str())?;
-                    layout(&hosts.place(&service), group_of(user)).map(drop)
+                    layout(&hosts.place(&service), user).map(drop)
                 })
                 .await
             };
@@ -620,7 +635,7 @@ impl Hosts {
         let place = self.place(service);
         let user = self.users.user(name)?;
         let group = group_of(user);
-        let directory = layout(&place, group)?;
+        let directory = layout(&place, user)?;
         private_directory(&self.pids)?;
         private_directory(&self.pids.join(STARTED))?;
         let mut replacing = None;
@@ -711,6 +726,7 @@ impl Hosts {
             .env("PATH", PATH)
             .envs(variables)
             .env(virtax_cluster::configuration::NODE_VARIABLE, &self.node)
+            .env(DATA_VARIABLE, place.data())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
