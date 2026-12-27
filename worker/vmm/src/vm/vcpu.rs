@@ -125,11 +125,11 @@ extern "C" fn kicked(_: libc::c_int) {
     });
 }
 
-fn kick_signal() -> libc::c_int {
+pub(crate) fn kick_signal() -> libc::c_int {
     libc::SIGRTMIN() + 4
 }
 
-fn install() {
+pub(crate) fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // SAFETY: a zeroed sigaction is valid, and the handler only writes through a thread-local pointer.

@@ -411,6 +411,36 @@ fn tsc_and_deadline(vcpu: &VcpuFd) -> anyhow::Result<(u64, u64)> {
     Ok((entries[0].data, entries[1].data))
 }
 
+/// Sets the helper processor (one the machine is never told of, and that
+/// never runs, which puts its memory back in sight: `vm::refill`) to count
+/// time as `first`, the machine's processor 0, does: its CPUID (which sets
+/// how deep KVM's tables for it are), its TSC's rate and its TSC offset.
+/// KVM keeps the clock it gives a machine (kvm-clock's masterclock) only
+/// while every processor it has counts the TSC alike, the helper among
+/// them: after each write of the processors' TSCs (a start, a restore, a
+/// resume), the helper is set as processor 0 is.
+pub fn follow(helper: &VcpuFd, first: &VcpuFd) -> anyhow::Result<()> {
+    let cpuid = first
+        .get_cpuid2(KVM_MAX_CPUID_ENTRIES)
+        .context("cannot read processor 0's CPUID")?;
+    helper
+        .set_cpuid2(&cpuid)
+        .context("the helper does not take processor 0's CPUID")?;
+    if let Ok(khz) = first.get_tsc_khz()
+        && helper.get_tsc_khz().ok() != Some(khz)
+    {
+        helper
+            .set_tsc_khz(khz)
+            .context("the helper does not take processor 0's TSC rate")?;
+    }
+    let mut offset = 0;
+    tsc_offset(first, GET_DEVICE_ATTR, &mut offset)
+        .context("cannot read processor 0's TSC offset")?;
+    tsc_offset(helper, SET_DEVICE_ATTR, &mut offset)
+        .context("the helper does not take processor 0's TSC offset")?;
+    Ok(())
+}
+
 pub fn still(vm: &VmFd, vcpus: &[&VcpuFd]) -> anyhow::Result<Still> {
     let clock = vm.get_clock().context("cannot read the machine's clock")?;
     let processors = vcpus
@@ -893,6 +923,106 @@ mod tests {
             assert!(
                 now >= was && now - was < khz * 10,
                 "each TSC goes on from where it was held, not 300 ms later: {was} then {now} at {khz} kHz"
+            );
+        }
+    }
+
+    /// On KVM: the helper of a machine's refill (`vm::refill`), set as
+    /// processor 0 after each write of the processors' TSCs (a start, a
+    /// restore, a resume), leaves the clock KVM gives the machine (kvm-clock's
+    /// masterclock, KVM_CLOCK_TSC_STABLE) as a machine without it has it; a
+    /// helper left out of a write turns it off.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_the_refill_s_helper_keeps_the_machine_s_clock_at_a_start_a_restore_and_a_resume() {
+        let kvm = Kvm::new().expect("KVM");
+        let host = Host::new(&kvm).expect("the host");
+        let machine = |helper: bool| {
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 2)
+                .expect("its interrupt controllers");
+            let vcpus: Vec<VcpuFd> = (0..2u8)
+                .map(|id| {
+                    let vcpu = vm.create_vcpu(u64::from(id)).expect("a processor");
+                    vcpu.set_cpuid2(
+                        &cpu::cpuid(&kvm, u32::from(id), 2).expect("this host's CPUID"),
+                    )
+                    .expect("KVM takes it");
+                    cpu::msrs(&vcpu).expect("its MSRs");
+                    vcpu
+                })
+                .collect();
+            let helper = helper.then(|| vm.create_vcpu(2).expect("the helper"));
+            (vm, vcpus, helper)
+        };
+        // KVM works its masterclock out again when its clock is set.
+        let stable = |vm: &VmFd| {
+            let mut clock = vm.get_clock().expect("the clock reads");
+            clock.flags = 0;
+            vm.set_clock(&clock).expect("the clock is set");
+            vm.get_clock().expect("the clock reads").flags & kvm_bindings::KVM_CLOCK_TSC_STABLE != 0
+        };
+        let (without, _, _) = machine(false);
+        if !stable(&without) {
+            eprintln!(
+                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare"
+            );
+            return;
+        }
+
+        // A start: made, and set as processor 0.
+        let (vm, vcpus, helper) = machine(true);
+        let helper = helper.expect("a helper");
+        follow(&helper, &vcpus[0]).expect("set as processor 0");
+        assert!(stable(&vm), "at a start, with the helper made");
+
+        // A restore of processors that counted a long while: their TSCs are
+        // far from what KVM gave the helper as it was made.
+        let saved: Vec<saved::Processor> = vcpus
+            .iter()
+            .map(|vcpu| {
+                let mut saved = save_processor(vcpu, &host).expect("saved");
+                for msr in &mut saved.msrs {
+                    if msr.index == TSC {
+                        msr.data = 9_000_000_000_000_000;
+                    }
+                }
+                saved
+            })
+            .collect();
+        for follows in [false, true] {
+            let (vm, restored, helper) = machine(true);
+            let helper = helper.expect("a helper");
+            for (vcpu, saved) in restored.iter().zip(&saved) {
+                restore_processor(vcpu, saved, &host).expect("restored");
+            }
+            if follows {
+                follow(&helper, &restored[0]).expect("set as processor 0");
+            }
+            assert_eq!(
+                stable(&vm),
+                follows,
+                "at a restore, the helper set as processor 0: {follows}"
+            );
+        }
+
+        // A resume: the clocks read at the hold and set back, the helper among
+        // the processors or not.
+        for among in [false, true] {
+            let (vm, vcpus, helper) = machine(true);
+            let helper = helper.expect("a helper");
+            follow(&helper, &vcpus[0]).expect("set as processor 0");
+            let mut clocked: Vec<&VcpuFd> = vcpus.iter().collect();
+            if among {
+                clocked.push(&helper);
+            }
+            let held = still(&vm, &clocked).expect("read");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            run_on(&vm, &clocked, &held).expect("set back");
+            assert_eq!(
+                stable(&vm),
+                among,
+                "at a resume, the helper among the processors: {among}"
             );
         }
     }

@@ -6222,6 +6222,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-vmm-try-prefault"
+version = "0.0.0"
+dependencies = [
+ "kvm-bindings",
+ "kvm-ioctls",
+ "libc",
+]
+
+[[package]]
 name = "virtax-worker"
 version = "0.0.0"
 dependencies = [
