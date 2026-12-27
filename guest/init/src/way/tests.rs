@@ -37,6 +37,12 @@ fn a_directory_on_a_file_system_a_process_serves_is_not_trusted() {
     for kept in super::KEPT_BY_THE_KERNEL {
         assert!(super::of_the_kernel(kept), "{kept:#x}");
     }
+    let named: std::collections::BTreeSet<i64> = super::KEPT_BY_THE_KERNEL.into_iter().collect();
+    assert_eq!(
+        named.len(),
+        super::KEPT_BY_THE_KERNEL.len(),
+        "each kind is named once"
+    );
     let here = tempfile::tempdir().expect("a directory");
     assert!(super::kept_by_the_kernel(&opened(here.path())).expect("fstatfs answers"));
 }

@@ -39,30 +39,65 @@ fn kept_by_the_kernel(directory: &OwnedFd) -> io::Result<bool> {
     Ok(of_the_kernel(seen.f_type))
 }
 
-/// The file systems the kernel keeps, by statfs's f_type: the machine's own
-/// disks (ext4, xfs, btrfs, erofs), what init mounts for it (tmpfs, which
-/// devtmpfs reports too, ramfs, proc, sysfs, devpts, mqueue, cgroup2), and
-/// the local kinds a machine mounts of its own (overlay, vfat, exfat,
-/// iso9660, squashfs, f2fs). Any other, one a server answers for (FUSE, NFS,
-/// SMB, 9p, Ceph, AFS and their like) or one not named yet, is not trusted.
-const KEPT_BY_THE_KERNEL: [i64; 17] = [
-    libc::EXT4_SUPER_MAGIC,
+/// The file systems the kernel keeps, by statfs's f_type: those whose
+/// owner and mode the kernel itself holds or reads from a local disk. They
+/// are the machine's own disks, what init mounts for it, every local disk
+/// kind a person may mount inside it, and the kernel's own file systems that
+/// an init like systemd mounts. Any other, one a server answers for (FUSE,
+/// NFS, SMB, 9p, Ceph, AFS and their like) or one not named yet, is not
+/// trusted. Which kinds the kernel keeps is all this says: a disk image a
+/// person made and root mounts carries whatever owner and mode its maker
+/// wrote on it.
+pub(crate) const KEPT_BY_THE_KERNEL: [i64; 45] = [
+    // The machine's own disks.
+    libc::EXT4_SUPER_MAGIC, // ext2, ext3 and ext4
     libc::XFS_SUPER_MAGIC,
     libc::BTRFS_SUPER_MAGIC,
     0xE0F5_E1E2, // EROFS_SUPER_MAGIC_V1
-    libc::TMPFS_MAGIC,
-    0x8584_58F6, // RAMFS_MAGIC
+    // What init mounts for the machine.
+    libc::TMPFS_MAGIC, // devtmpfs too
+    0x8584_58F6,       // RAMFS_MAGIC: the first root, whose tree is the assets
     libc::PROC_SUPER_MAGIC,
     libc::SYSFS_MAGIC,
     libc::DEVPTS_SUPER_MAGIC,
     0x1980_0202, // MQUEUE_MAGIC
     libc::CGROUP2_SUPER_MAGIC,
+    // The local disk kinds a person may mount inside the machine.
     libc::OVERLAYFS_SUPER_MAGIC,
-    libc::MSDOS_SUPER_MAGIC,
-    0x2011_BAB0, // EXFAT_SUPER_MAGIC
+    libc::MSDOS_SUPER_MAGIC, // vfat
+    0x2011_BAB0,             // EXFAT_SUPER_MAGIC
     libc::ISOFS_SUPER_MAGIC,
+    0x1501_3346, // UDF_SUPER_MAGIC
     0x7371_7368, // SQUASHFS_MAGIC
     libc::F2FS_SUPER_MAGIC,
+    0x2FC1_2FC1, // ZFS
+    0xCA45_1A4E, // BCACHEFS_SUPER_MAGIC
+    0x7366_746E, // NTFS (ntfs3)
+    0x3434,      // NILFS_SUPER_MAGIC
+    0x3153_464A, // JFS_SUPER_MAGIC
+    0x482B,      // HFSPLUS_SUPER_MAGIC
+    0x5265_4973, // REISERFS_SUPER_MAGIC
+    0x137F,      // MINIX_SUPER_MAGIC
+    0x138F,      // MINIX_SUPER_MAGIC2
+    0x2468,      // MINIX2_SUPER_MAGIC
+    0x2478,      // MINIX2_SUPER_MAGIC2
+    0x4D5A,      // MINIX3_SUPER_MAGIC
+    0x28CD_3D45, // CRAMFS_MAGIC
+    0x7275,      // ROMFS_MAGIC
+    // The kernel's own file systems an init like systemd mounts.
+    0x6462_6720, // DEBUGFS_MAGIC
+    0xCAFE_4A11, // BPF_FS_MAGIC
+    0x9584_58F6, // HUGETLBFS_MAGIC
+    0x4249_4E4D, // BINFMTFS_MAGIC
+    0x7472_6163, // TRACEFS_MAGIC
+    0x7363_6673, // SECURITYFS_MAGIC
+    0x6265_6570, // CONFIGFS_MAGIC
+    0x6165_676C, // PSTOREFS_MAGIC
+    0xDE5E_81E4, // EFIVARFS_MAGIC
+    0x0027_E0EB, // CGROUP_SUPER_MAGIC (v1)
+    0x0187,      // AUTOFS_SUPER_MAGIC
+    0x6573_5543, // FUSE_CTL_SUPER_MAGIC: the kernel's own, no server's
+    0x6E73_6673, // NSFS_MAGIC
 ];
 
 /// Whether a file system of the type `kind` (statfs's f_type) is kept by the
