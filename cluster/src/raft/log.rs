@@ -189,7 +189,12 @@ impl Log {
         self.waiting.load(Ordering::Relaxed)
     }
 
+    /// The log's store, opened again here while it is not open: a reopen
+    /// that failed, its disk still full, left none, and nothing else opens
+    /// it. Each attempt that fails waits twice as long as the one before, up
+    /// to [`LONGEST_PAUSE`].
     async fn current(&self) -> Opened {
+        let mut pause = REOPENING;
         loop {
             let opened = self
                 .opened
@@ -199,8 +204,25 @@ impl Log {
             if let Some(opened) = opened {
                 return opened;
             }
-            tokio::time::sleep(REOPENING).await;
+            if let Err(error) = self.opened_again() {
+                tracing::warn!(at = %self.at.display(), %error, seconds = pause.as_secs_f64(), "the cluster's log does not open yet: it is opened again once it can be");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
         }
+    }
+
+    /// Opens the log's store if it is not open.
+    fn opened_again(&self) -> Result<(), String> {
+        let mut opened = self
+            .opened
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if opened.is_none() {
+            *opened = Some(Opened::open(&self.at).map_err(|error| error.to_string())?);
+            tracing::info!(at = %self.at.display(), "the cluster's log is open again");
+        }
+        Ok(())
     }
 
     fn reopen(&self) -> Result<(), String> {
@@ -514,6 +536,9 @@ mod kept_tests;
 
 #[cfg(test)]
 mod journal_tests;
+
+#[cfg(test)]
+mod reopen_tests;
 
 #[cfg(test)]
 mod tests {
