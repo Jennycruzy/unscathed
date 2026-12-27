@@ -811,6 +811,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             format!("it is sent again to {to}, which lost what was sent ({why})"),
         );
         let started = Instant::now();
+        // Sent again within the bound its last was sent within, whatever the
+        // other worker does: past it, the machine is asked back.
+        let at_most = self
+            .parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .and_then(|machine| machine.held_still_at_most)
+            .unwrap_or(self.still_at_most);
+        let deadline = started + at_most;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let out_of_bound = |what: &str| {
+            anyhow::Error::new(SentAgainOutOfBound(format!(
+                "{what} did not reach {to} within the {} s its last may take",
+                at_most.as_secs_f64()
+            )))
+        };
         // The switch let go of the machine's regions in the cluster's state;
         // the worker it moved to makes its regions for the pages from them.
         // That worker, the one the machine is on, tells them to the cluster:
@@ -838,7 +856,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .peer(to)
             .ok_or_else(|| anyhow!("no client reaches {to}"))?;
         let answer = tokio::time::timeout(
-            EXPECTING,
+            EXPECTING.min(left()),
             peer.expect(crate::proto::ExpectRequest {
                 assets: false,
                 machine: id.0.clone(),
@@ -898,19 +916,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await?;
         let units = straight::units(&runs);
         let bytes: u64 = units.iter().map(|unit| unit.len).sum();
-        let sent = straight::send_round(
-            &peers,
-            reader.share(),
-            units,
-            &id.0,
-            0,
-            &over.join(","),
-            self.takes(to).runs,
-            &self.attempt,
-            0,
+        let sent = tokio::time::timeout(
+            left(),
+            straight::send_round(
+                &peers,
+                reader.share(),
+                units,
+                &id.0,
+                0,
+                &over.join(","),
+                self.takes(to).runs,
+                &self.attempt,
+                0,
+            ),
         )
-        .await
-        .context("its pages did not reach the worker it moved to again")?;
+        .await;
+        let sent = match sent {
+            Ok(sent) => sent.context("its pages did not reach the worker it moved to again"),
+            Err(_) => Err(out_of_bound("its pages")),
+        };
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(error) => {
+                module_calls::let_go(reader).await;
+                return Err(error);
+            }
+        };
         if self.wanted_stopped(id) {
             anyhow::bail!("it is wanted stopped: its state is not sent again");
         }
@@ -923,25 +954,39 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .running
             .as_mut()
             .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
-        let saved = running
-            .orders
-            .save(vmm::SaveRequest {})
-            .await
-            .map_err(refused("save"))?
-            .into_inner();
-        let sent_last = straight::send_last(
-            &peers,
-            reader.share(),
-            Vec::new(),
-            &id.0,
-            saved.bytes,
-            self.takes(to),
-            &self.attempt,
-            0,
+        let saved =
+            match tokio::time::timeout(left(), running.orders.save(vmm::SaveRequest {})).await {
+                Ok(saved) => saved.map_err(refused("save")),
+                Err(_) => Err(out_of_bound("its state")),
+            };
+        let saved = match saved {
+            Ok(saved) => saved.into_inner(),
+            Err(error) => {
+                module_calls::let_go(reader).await;
+                return Err(error);
+            }
+        };
+        let sent_last = tokio::time::timeout(
+            left(),
+            straight::send_last(
+                &peers,
+                reader.share(),
+                Vec::new(),
+                &id.0,
+                saved.bytes,
+                self.takes(to),
+                &self.attempt,
+                0,
+            ),
         )
         .await;
         module_calls::let_go(reader).await;
-        sent_last.context("its state did not reach the worker it moved to again")?;
+        match sent_last {
+            Ok(sent_last) => {
+                sent_last.context("its state did not reach the worker it moved to again")?;
+            }
+            Err(_) => return Err(out_of_bound("its last")),
+        }
         tracing::info!(%id, %to, bytes, sent_bytes = sent.data, took_ms = started.elapsed().as_millis(), "the machine was sent again, whole, to the worker it moved to, which lost what was sent");
         crate::waiting::says(
             id,
@@ -1001,6 +1046,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     sent_again += 1;
                     match self.send_again(id, to, status.message()).await {
                         Ok(()) => continue,
+                        Err(error) if error.downcast_ref::<SentAgainOutOfBound>().is_some() => {
+                            // Past the bound it is asked back at once, and not
+                            // sent again: it is never held still without an end.
+                            tracing::warn!(%id, %to, "the machine was not sent again within its bound; it is asked back: {error:#}");
+                            sent_again = SENT_AGAIN_AT_MOST;
+                            back_next = Instant::now();
+                            continue;
+                        }
                         Err(error) => {
                             tracing::warn!(%id, %to, "the machine is not sent again; it is kept held still here: {error:#}");
                         }
@@ -1048,6 +1101,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 }
+
+/// A machine sent again to the worker it moved to that did not get there
+/// within the bound its last was sent within: it is asked back.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SentAgainOutOfBound(String);
 
 /// What came of asking the cluster to have a machine back.
 #[derive(Debug, Clone, PartialEq, Eq)]

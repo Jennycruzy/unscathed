@@ -560,3 +560,43 @@ async fn a_switch_undone_gives_back_no_place_of_the_live_layer_it_writes_again()
     assert_eq!(asked_back(name), 1, "the machine is brought back");
     assert!(!handed.gave_back, "a place of the live layer is given back");
 }
+
+/// The worker a machine moved to lost what was sent of it, takes it again,
+/// and then reads nothing of its last, while its connection answers its
+/// pings: the machine is asked back within the bound its last was sent
+/// within, never held still here without an end, and runs on here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_send_again_stalls_is_asked_back_within_its_last_s_bound() {
+    let name = "prepared-again-lost-each-time-stalls-again-back";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    let back = super::handover::BROUGHT_BACK_AT
+        .lock()
+        .unwrap()
+        .get(name)
+        .copied()
+        .expect("the machine is brought back");
+    let stalled = STALLED_AT
+        .lock()
+        .unwrap()
+        .get(name)
+        .copied()
+        .expect("the last sent again stalled there");
+    assert!(
+        back.duration_since(stalled) < Duration::from_secs(3),
+        "brought back within the 1 s bound and the ask's own round trip: {:?} after the stall",
+        back.duration_since(stalled)
+    );
+    assert_eq!(asked_back(name), 1, "asked back once");
+    let sent = LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == name && *part == 0)
+        .count();
+    assert_eq!(sent, 2, "its first last and the one sent again, no more");
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+}
