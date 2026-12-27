@@ -12,8 +12,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
 use virtax_init_proto::init::{
-    ExecNameTaken, ExecRequest, Exited, JoinRequest, Joined, NoSuchExec, NoSuchUser, Signal, Taken,
-    Terminal, Typed, Written, exited, typed, written,
+    ExecNameTaken, ExecRequest, Exited, ForgetAnswer, JoinRequest, Joined, NoSuchExec, NoSuchUser,
+    Signal, Taken, Terminal, Typed, Written, exited, typed, written,
 };
 
 use crate::channel;
@@ -32,6 +32,32 @@ const KEPT_MOST: usize = 4 << 20;
 const UNSAID_MOST: u64 = 1 << 20;
 /// How long a kept command that ended while nobody had it is remembered.
 const FORGOTTEN_AFTER: Duration = Duration::from_secs(60 * 60);
+/// The most init keeps of what kept commands wrote, all of them together.
+const KEPT_ALL_MOST: usize = 64 << 20;
+
+/// The most init keeps of what kept commands wrote, all together on this
+/// machine: [`KEPT_ALL_MOST`], or an eighth of its memory where that is less.
+static KEPT_BOUND: LazyLock<usize> =
+    LazyLock::new(|| memory().map_or(KEPT_ALL_MOST, |total| KEPT_ALL_MOST.min(total / 8)));
+
+/// How many bytes of what kept commands wrote init keeps now.
+static KEPT_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The order things happen in to kept commands: each piece kept of what they
+/// wrote, and each end, is given the next.
+static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_in_order() -> u64 {
+    ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The machine's memory, as the kernel says it.
+fn memory() -> Option<usize> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
 
 type Answers = mpsc::Sender<Result<Written, Status>>;
 type Typing = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Option<Typed>> + Send>>;
@@ -63,6 +89,8 @@ struct Held {
     /// The last [`KEPT_MOST`] of what a kept command wrote, output and
     /// errors as they came, beginning at byte `tail_from` of all of it.
     tail: VecDeque<Written>,
+    /// When each piece of `tail` was kept, in [`ORDER`].
+    tail_order: VecDeque<u64>,
     tail_bytes: usize,
     tail_from: u64,
     /// How many bytes of output and errors the command wrote.
@@ -95,6 +123,11 @@ struct Command {
     /// counts them once queued, and comes down to this at a hand-off, where
     /// what was queued and not written is let go and typed again.
     typed_in: std::sync::atomic::AtomicU64,
+    /// Whether the command has ended: from the moment its end is known, before
+    /// it is handed to whoever has it.
+    exited: std::sync::atomic::AtomicBool,
+    /// When it ended, in [`ORDER`]; `u64::MAX` while it runs.
+    ended_order: std::sync::atomic::AtomicU64,
 }
 
 /// What a session of a kept command gives back at a hand-off: its own copies
@@ -112,8 +145,16 @@ struct HandedIo {
 impl Command {
     fn new(name: Option<String>, input: mpsc::Sender<Input>, held: Held) -> Self {
         let typed_in = std::sync::atomic::AtomicU64::new(held.read);
+        let exited = std::sync::atomic::AtomicBool::new(held.ended.is_some());
+        let ended_order = std::sync::atomic::AtomicU64::new(match held.ended {
+            Some(_) => next_in_order(),
+            None => u64::MAX,
+        });
+        KEPT_ALL.fetch_add(held.tail_bytes, std::sync::atomic::Ordering::Relaxed);
         Self {
             typed_in,
+            exited,
+            ended_order,
             name,
             held: Mutex::new(held),
             changed: Notify::new(),
@@ -155,29 +196,53 @@ impl Command {
             return (start, held.wrote);
         }
         held.tail_bytes += size_of(said);
+        KEPT_ALL.fetch_add(size_of(said), std::sync::atomic::Ordering::Relaxed);
         held.tail.push_back(said.clone());
+        held.tail_order.push_back(next_in_order());
         while held.tail_bytes > KEPT_MOST {
             let over = held.tail_bytes - KEPT_MOST;
-            let Some(front) = held.tail.front_mut() else {
+            if !Self::let_go_of_front(held, over) {
                 break;
-            };
-            match &mut front.written {
-                Some(written::Written::Output(bytes) | written::Written::Errors(bytes))
-                    if bytes.len() > over =>
-                {
-                    bytes.drain(..over);
-                    held.tail_bytes -= over;
-                    held.tail_from += over as u64;
-                }
-                _ => {
-                    let size = size_of(front);
-                    held.tail_bytes -= size;
-                    held.tail_from += size as u64;
-                    held.tail.pop_front();
-                }
             }
         }
         (start, held.wrote)
+    }
+
+    /// Lets go of at most `over` bytes of the oldest piece kept of what the
+    /// command wrote, the whole piece when it is no larger; false when
+    /// nothing is kept.
+    fn let_go_of_front(held: &mut Held, over: usize) -> bool {
+        let Some(front) = held.tail.front_mut() else {
+            return false;
+        };
+        let gone = match &mut front.written {
+            Some(written::Written::Output(bytes) | written::Written::Errors(bytes))
+                if bytes.len() > over =>
+            {
+                bytes.drain(..over);
+                over
+            }
+            _ => {
+                let size = size_of(front);
+                held.tail.pop_front();
+                held.tail_order.pop_front();
+                size
+            }
+        };
+        held.tail_bytes -= gone;
+        held.tail_from += gone as u64;
+        KEPT_ALL.fetch_sub(gone, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Lets go of all that is kept of what the command wrote.
+    fn let_go(&self) {
+        let mut held = self.held();
+        KEPT_ALL.fetch_sub(held.tail_bytes, std::sync::atomic::Ordering::Relaxed);
+        held.tail_from += held.tail_bytes as u64;
+        held.tail.clear();
+        held.tail_order.clear();
+        held.tail_bytes = 0;
     }
 
     /// What a join is given of what the command wrote: from byte `from` on
@@ -295,6 +360,7 @@ impl Command {
     /// [`Command::keep`] does; false when nobody had it.
     async fn deliver(&self, said: Written) -> bool {
         let (_, end) = self.keep(&mut self.held(), &said);
+        bound();
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -355,6 +421,10 @@ impl Command {
     /// Says how the command ended to whoever has it; with nobody to tell, a
     /// kept command remembers it for the first join, or for an hour.
     async fn finish(self: &Arc<Self>, ending: Written) {
+        self.ended_order
+            .store(next_in_order(), std::sync::atomic::Ordering::Relaxed);
+        self.exited
+            .store(true, std::sync::atomic::Ordering::Release);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -412,10 +482,76 @@ impl Command {
         let Some(name) = &self.name else {
             return;
         };
-        let mut kept = kept();
-        if kept.get(name).is_some_and(|found| Arc::ptr_eq(found, self)) {
-            kept.remove(name);
+        {
+            let mut kept = kept();
+            if kept.get(name).is_some_and(|found| Arc::ptr_eq(found, self)) {
+                kept.remove(name);
+            }
         }
+        self.let_go();
+    }
+}
+
+impl Drop for Command {
+    fn drop(&mut self) {
+        let held = self.held.get_mut().unwrap_or_else(PoisonError::into_inner);
+        KEPT_ALL.fetch_sub(held.tail_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Holds what init keeps of what kept commands wrote to [`KEPT_BOUND`]:
+/// past it, the commands that ended are forgotten, the one that ended
+/// longest ago first, and after them the oldest of what the running ones
+/// wrote is let go, which their join is told as bytes gone.
+fn bound() {
+    bound_to(*KEPT_BOUND);
+}
+
+fn bound_to(most: usize) {
+    use std::sync::atomic::Ordering;
+    let over = || KEPT_ALL.load(Ordering::Relaxed) > most;
+    if !over() {
+        return;
+    }
+    let commands: Vec<Arc<Command>> = kept().values().cloned().collect();
+    let mut ended: Vec<(u64, &Arc<Command>)> = commands
+        .iter()
+        .map(|command| (command.ended_order.load(Ordering::Relaxed), command))
+        .filter(|(order, _)| *order != u64::MAX)
+        .collect();
+    ended.sort_by_key(|(order, _)| *order);
+    for (_, command) in ended {
+        if !over() {
+            return;
+        }
+        tracing::info!(
+            exec = command.name.as_deref(),
+            "a kept command that ended is forgotten: all that kept commands wrote is at its bound"
+        );
+        command.forget();
+    }
+    let mut told = false;
+    while over() {
+        let oldest = commands
+            .iter()
+            .filter(|command| command.ended_order.load(Ordering::Relaxed) == u64::MAX)
+            .filter_map(|command| {
+                let order = command.held().tail_order.front().copied()?;
+                Some((order, command))
+            })
+            .min_by_key(|(order, _)| *order);
+        let Some((_, command)) = oldest else {
+            return;
+        };
+        if !told {
+            told = true;
+            tracing::info!(
+                exec = command.name.as_deref(),
+                "the oldest of what running kept commands wrote is let go: all that kept commands wrote is at its bound"
+            );
+        }
+        let over = KEPT_ALL.load(Ordering::Relaxed).saturating_sub(most);
+        Command::let_go_of_front(&mut command.held(), over.max(1));
     }
 }
 
@@ -447,6 +583,26 @@ fn no_such_exec(exec: String) -> Status {
         "virtax.init.NoSuchExec",
         &NoSuchExec { exec },
     )
+}
+
+/// Forgets the kept command `name` once its caller has had its end: nothing
+/// of what it wrote is kept from then on, and a join of it is NoSuchExec.
+/// One that still runs is left as it is (false).
+pub fn forget(name: String) -> Result<ForgetAnswer, Status> {
+    let forgotten = {
+        let mut kept = kept();
+        let Some(command) = kept.get(&name) else {
+            return Err(no_such_exec(name));
+        };
+        if !command.exited.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(ForgetAnswer { forgotten: false });
+        }
+        kept.remove(&name)
+    };
+    if let Some(command) = forgotten {
+        command.let_go();
+    }
+    Ok(ForgetAnswer { forgotten: true })
 }
 
 fn typing_of_exec(requests: Streaming<ExecRequest>) -> Typing {
@@ -597,7 +753,9 @@ pub async fn exec(
         if runs {
             return Err(exec_name_taken(name.clone()));
         }
-        kept.insert(name.clone(), Arc::clone(&command));
+        if let Some(ended) = kept.insert(name.clone(), Arc::clone(&command)) {
+            ended.let_go();
+        }
     }
     let mut unheld = Unheld(Some(Arc::clone(&command)));
     let plan = match machine::plan(&first.command, &variables, &cwd, user, stdio) {
@@ -944,12 +1102,18 @@ pub async fn hand_off() -> Vec<crate::handoff::Exec> {
             pids,
             // Come down to `read` by the session before it handed.
             typed_in: _,
+            // The next library has it from `ended`.
+            exited: _,
+            // The next library orders what was handed before all it keeps.
+            ended_order: _,
         } = &*command;
         let held = held.lock().unwrap_or_else(PoisonError::into_inner);
         let Held {
             holder: _,
             tail,
             tail_bytes: _,
+            // Each piece is older than all the next library keeps.
+            tail_order: _,
             tail_from,
             wrote,
             unheld_from,
@@ -1058,9 +1222,12 @@ pub fn take_up(execs: Vec<crate::handoff::Exec>) {
         };
         let lost = exec.ended.is_none() && followed.is_none();
         let tail_bytes = exec.tail.iter().map(size_of).sum();
+        // What came before this library is older than all it keeps.
+        let tail_order = exec.tail.iter().map(|_| 0).collect();
         let held = Held {
             holder: None,
             tail: exec.tail.into_iter().collect(),
+            tail_order,
             tail_bytes,
             tail_from: exec.tail_from,
             wrote: exec.wrote,
@@ -1072,7 +1239,10 @@ pub fn take_up(execs: Vec<crate::handoff::Exec>) {
         };
         let (input, typed) = mpsc::channel(64);
         let command = Arc::new(Command::new(Some(exec.name.clone()), input, held));
-        kept().insert(exec.name.clone(), Arc::clone(&command));
+        let before = kept().insert(exec.name.clone(), Arc::clone(&command));
+        if let Some(before) = before {
+            before.let_go();
+        }
         let Some((io, report)) = followed else {
             let forgetting = Arc::clone(&command);
             tokio::spawn(async move {

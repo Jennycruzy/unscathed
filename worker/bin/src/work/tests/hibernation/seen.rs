@@ -84,7 +84,7 @@ fn captures_said(machine: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capture_agreed_while_the_worker_was_away_and_seen_only_after_the_start_again_is_never_taken()
  {
-    let mut staged = Staged::up(64).await;
+    let mut staged = Staged::up_applying(64, cluster::Applies { from: 5, to: 12 }).await;
     let machine = "mch-seen-late";
     staged.machine(machine, SMALL).await;
     staged.stop_worker().await;
@@ -145,7 +145,7 @@ async fn a_capture_agreed_while_the_worker_was_away_and_seen_only_after_the_star
 /// there, and the capture agreed while it was away is still never taken.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_stops_while_a_machine_s_captures_are_held_holds_them_again_when_it_starts() {
-    let mut staged = Staged::up(65).await;
+    let mut staged = Staged::up_applying(65, cluster::Applies { from: 5, to: 12 }).await;
     let machine = "mch-seen-again";
     staged.machine(machine, SMALL).await;
     staged.stop_worker().await;
@@ -182,7 +182,7 @@ async fn a_worker_that_stops_while_a_machine_s_captures_are_held_holds_them_agai
 /// side, and the capture agreed while the worker was away is never taken.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_whose_held_machines_do_not_read_holds_every_machine_s_captures() {
-    let mut staged = Staged::up(68).await;
+    let mut staged = Staged::up_applying(68, cluster::Applies { from: 5, to: 12 }).await;
     let machine = "mch-seen-unread";
     staged.machine(machine, SMALL).await;
     staged.stop_worker().await;

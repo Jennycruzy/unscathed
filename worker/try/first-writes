@@ -1,8 +1,9 @@
 #!/bin/bash
 # How fast a machine started from a point writes its memory for the first time, on one worker of a live cluster,
 # through the control API with vx: the figure of issue 2412, taken on the host module the worker has loaded. For each
-# processor count, a machine of that many processors fills FILL MiB of its memory (a file in /dev/shm) with what is
-# not zeros, is captured, and is removed; then machines are started from the point on the same worker, and each
+# processor count, a machine of that many processors fills FILL MiB of its memory (one file a processor, in a tmpfs
+# of its own, /fw, of FILL and 64 MiB: the machine's /dev/shm takes half its memory, less than FILL) with what is not
+# zeros, is captured, and is removed; then machines are started from the point on the same worker, and each
 # writes every page of that file once, one writer to each processor over its own slice: one writes at once ("write
 # only"), one reads its slice first and then writes it ("read then write", the copy-up that unmaps the page it read).
 # Each prints the pages a second its writers made together; the line names the worker's module (its srcversion and
@@ -58,7 +59,12 @@ fi
 export VIRTAX_API VIRTAX_API_KEY
 vx() { timeout "$patience" "$VX" "$@"; }
 json() { timeout "$patience" "$VX" --json "$@"; }
-phase() { json machine get "$1" 2>/dev/null | jq -r '.phase // "gone"'; }
+# A machine that is not there answers nothing, which jq turns into nothing: that is "gone" too.
+phase() {
+    local now
+    now=$(json machine get "$1" 2>/dev/null | jq -r '.phase // empty' 2>/dev/null)
+    echo "${now:-gone}"
+}
 until_phase() {
     local machine=$1 wanted=$2 now="" deadline=$((SECONDS + patience))
     while [ $SECONDS -lt $deadline ]; do
@@ -84,7 +90,11 @@ remove_machine() {
         sleep 0.2
     done
     vx machine remove "$1" >/dev/null 2>&1
-    gone machine "$1"
+    gone machine "$1" || return 1
+    # Removed: the clean-up at the end has nothing of it left to wait for.
+    local kept=() machine
+    for machine in "${machines[@]}"; do [ "$machine" = "$1" ] || kept+=("$machine"); done
+    machines=("${kept[@]}")
 }
 cleanup() {
     local left=() machine point disk
@@ -116,19 +126,20 @@ trap 'fail "interrupted"; exit 1' INT TERM
 say "worker $worker, module $module; $fill MiB a machine, processors $counts, $rounds rounds; image $image"
 network=$(json network create --name "$tag" | jq -r .id) || { fail "no network"; exit 1; }
 
-# The writer inside, one argument: "write" or "read". Each of the machine's processors has a slice of the file; with
-# read, every slice is read in full first, then the writing is timed. dd writes in place (conv=notrunc), so each page
-# of the file the point holds is written once.
+# The writer inside, one argument: "write" or "read". Each of the machine's processors has a file of its own, its
+# slice of the fill: a tmpfs write holds its file's inode lock while it copies, page faults and all, so writers of one
+# file would write one at a time whatever the host does. With read, every slice is read in full first, then the
+# writing is timed. dd writes in place (conv=notrunc), so each page of the files the point holds is written once.
 writer='
 way=$1
 n=$(grep -c ^processor /proc/cpuinfo)
 slice=$(($2 / n))
 if [ "$way" = read ]; then
-    for k in $(seq 0 $((n - 1))); do dd if=/dev/shm/fill of=/dev/null bs=1M skip=$((k * slice)) count=$slice 2>/dev/null & done
+    for k in $(seq 0 $((n - 1))); do dd if=/fw/fill.$k of=/dev/null bs=1M count=$slice 2>/dev/null & done
     wait
 fi
 began=$(cut -d" " -f1 /proc/uptime)
-for k in $(seq 0 $((n - 1))); do dd if=/dev/zero of=/dev/shm/fill bs=1M seek=$((k * slice)) count=$slice conv=notrunc 2>/dev/null & done
+for k in $(seq 0 $((n - 1))); do dd if=/dev/zero of=/fw/fill.$k bs=1M count=$slice conv=notrunc 2>/dev/null & done
 wait
 ended=$(cut -d" " -f1 /proc/uptime)
 echo "$n $((n * slice)) $(awk -v a="$began" -v b="$ended" '"'"'BEGIN { printf "%.0f", (b - a) * 1e9 }'"'"')"
@@ -143,7 +154,7 @@ for cpus in $counts; do
         { fail "no machine of $cpus processors on $worker"; continue; }
     machines+=("$source")
     until_phase "$source" running || continue
-    vx machine exec "$source" -- sh -c "yes virtax-first-writes | head -c $((fill << 20)) > /dev/shm/fill && sync" ||
+    vx machine exec "$source" -- sh -c "mkdir -p /fw && mount -t tmpfs -o size=$((fill + 64))m tmpfs /fw && for k in \$(seq 0 $((cpus - 1))); do yes virtax-first-writes | head -c $(((fill / cpus) << 20)) > /fw/fill.\$k || exit 1; done && sync" ||
         { fail "$source does not fill its memory"; continue; }
     point=$(json machine capture "$source" --name "$tag-$cpus-point" | jq -r .id) || { fail "no capture of $source"; continue; }
     points+=("$point")

@@ -1958,6 +1958,13 @@ impl Init for Service {
             self.0.told.answer(request.get_ref().after).await,
         ))
     }
+
+    async fn forget(
+        &self,
+        request: Request<virtax_init_proto::init::ForgetRequest>,
+    ) -> Result<Response<virtax_init_proto::init::ForgetAnswer>, Status> {
+        crate::exec::forget(request.into_inner().exec).map(Response::new)
+    }
 }
 
 #[cfg(test)]

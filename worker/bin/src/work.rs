@@ -1205,6 +1205,11 @@ struct Shared<C, P> {
     /// the end was first found, and a capture asked while the start is tried
     /// again is of the run to come.
     ended_unseen: Mutex<BTreeSet<MachineId>>,
+    /// The points of `untaken` this run of the program named to the cluster,
+    /// from the thirteenth rules, as asked of a run that ended unseen: each
+    /// is named once, and dropped from `untaken` once the cluster has it
+    /// failed.
+    named_untaken: Mutex<BTreeSet<PointId>>,
     /// The machines started again here after their process was found gone,
     /// whose captures wait until this worker's view holds a marker proposed
     /// after that start; and the points put in `untaken` at a machine's cut
@@ -2685,6 +2690,10 @@ fn kept_untaken(path: &std::path::Path) -> anyhow::Result<BTreeSet<PointId>> {
     )
 }
 
+/// What the worker says, from the thirteenth rules, of a machine whose
+/// process it found gone while the cluster had it running or paused.
+const RUN_ENDED_UNSEEN: &str = "the machine's process was gone when its worker came to it: that run ended, and the machine is started again";
+
 /// Why a capture asked of a run that ended before this worker saw it end is
 /// never taken.
 const RUN_ENDED: &str =
@@ -2808,6 +2817,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     fn prune_arriving(&self, state: &State) {
         self.untaken(std::iter::empty(), state);
+        self.name_untaken(state);
         let node = self.node();
         let holding: BTreeSet<MachineId> = lock(&self.held)
             .0
@@ -3063,6 +3073,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .held
             .insert(id.clone(), open.into_iter().collect());
         lock(&self.markers).covers.remove(id);
+        // From the thirteenth rules the run's end is said, so that the cluster
+        // fails those points; it changes neither the machine's phase nor its
+        // wanted one. Said before the pass's marker, in the same reports.
+        if virtax_cluster::rules::thirteenth_number(self.parts.cluster.rules()) {
+            self.parts.cluster.register(Change::Stayed {
+                machine: id.clone(),
+                why: String::from(RUN_ENDED_UNSEEN),
+                doing: crate::state::Doing::Run,
+                point: None,
+            });
+        }
         true
     }
 
@@ -3233,7 +3254,34 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let mut kept = lock(&self.untaken);
         let before = kept.clone();
         kept.extend(points);
-        kept.retain(|point| state.points.contains_key(point));
+        // A point whose machine is on another worker now is not this
+        // worker's to keep or to name: whatever becomes of it is that
+        // worker's and the cluster's.
+        let node = self.node();
+        let elsewhere = |point: &Point| {
+            state
+                .machines
+                .get(&point.of)
+                .and_then(|machine| machine.on.as_ref())
+                .is_some_and(|on| *on != node)
+        };
+        kept.retain(|id| match state.points.get(id) {
+            Some(point) if elsewhere(point) => {
+                tracing::info!(point = %id, machine = %point.of, "a point kept as never to be taken here is let go: its machine is on another worker now");
+                false
+            }
+            // A point failed or ready since is settled: nothing is kept or
+            // named of it any more.
+            Some(point) => !point.failed && !point.ready,
+            // Gone from the view is gone from the record: a view is never
+            // behind one handed before, a restart's neither. A node opens on
+            // its kept state and applies the log to the committed entry,
+            // which openraft keeps before it applies one, before its first
+            // view is handed (`Machine::open` in virtax-cluster's
+            // raft/machine.rs; its keeping_tests show it of a keeper that
+            // lags).
+            None => false,
+        });
         let late_before = {
             let mut held = lock(&self.held_captures);
             let before = held.late.len();
@@ -3256,6 +3304,39 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             });
         if let Err(error) = written {
             tracing::warn!(path = %path.display(), "the points never to be taken are not kept: {error}");
+        }
+    }
+
+    /// From the thirteenth rules, names to the cluster each point kept as
+    /// never to be taken, once: a point left untaken below them, its run
+    /// ended unseen, is failed by its own word, and its waits end.
+    fn name_untaken(&self, state: &State) {
+        if !virtax_cluster::rules::thirteenth_number(self.parts.cluster.rules()) {
+            return;
+        }
+        let untaken: Vec<PointId> = lock(&self.untaken).iter().cloned().collect();
+        let mut named = lock(&self.named_untaken);
+        let node = self.node();
+        for point in untaken {
+            let Some(of) = state.points.get(&point).map(|found| found.of.clone()) else {
+                continue;
+            };
+            // Named only while its machine is on this worker, or on none.
+            let here = state
+                .machines
+                .get(&of)
+                .and_then(|machine| machine.on.as_ref())
+                .is_none_or(|on| *on == node);
+            if !here || !named.insert(point.clone()) {
+                continue;
+            }
+            tracing::info!(%point, machine = %of, "a point asked of a run that ended unseen is named to the cluster, which fails it");
+            self.parts.cluster.register(Change::Stayed {
+                machine: of,
+                why: String::from(RUN_ENDED_UNSEEN),
+                doing: crate::state::Doing::Run,
+                point: Some(point),
+            });
         }
     }
 
@@ -3764,6 +3845,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 arriving: Mutex::new(arriving),
                 untaken: Mutex::new(untaken),
                 ended_unseen: Mutex::default(),
+                named_untaken: Mutex::default(),
                 held_captures: Mutex::new(held_captures),
                 markers: Mutex::default(),
                 brought_back: Mutex::default(),

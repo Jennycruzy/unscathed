@@ -22,6 +22,7 @@ func (w *withheld) Error() string { return w.why }
 var (
 	errNotTheRegistrys    = &withheld{"the registry's credential is kept from a host that is neither the registry nor a token endpoint the registry's own answer named: nothing is sent"}
 	errOverHTTP           = &withheld{"the registry's credential is kept from a token endpoint reached over http, which only the registry itself, at the address it was given, may be: nothing is sent"}
+	errRegistryOverHTTP   = &withheld{"the registry's credential is kept from the registry reached over http, where it is asked over https: nothing is sent"}
 	errChallengeElsewhere = &withheld{"a challenge came from another host than the registry, where a redirect led: the registry's credential is not sent"}
 	errTokenElsewhere     = &withheld{`the registry's token service is on another domain than the registry: it is not sent the registry's credential (registry_token_hosts = "any" in the cluster's configuration allows it)`}
 )
@@ -100,6 +101,9 @@ func (k *keeping) RoundTrip(request *http.Request) (*http.Response, error) {
 			return nil, errNotTheRegistrys
 		}
 		if request.URL.Scheme != "https" && !(own && k.insecure) {
+			if own {
+				return nil, errRegistryOverHTTP
+			}
 			return nil, errOverHTTP
 		}
 	}

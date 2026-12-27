@@ -1920,6 +1920,11 @@ impl Vm {
             String::from("pause"),
             u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
         )];
+        // The serial port raises nothing while the state is read, as the PCI
+        // devices are quiesced: what is typed in meanwhile waits for the
+        // port, and raises once the state is taken, so that the interrupt
+        // controllers' state and the port's agree.
+        let serial = lock(&self.serial);
         // A state taken while the machine is held still carries its clocks as
         // they were at the hold, not as they ran on since: so a machine paused
         // a while and then captured, hibernated or moved counts the pause no
@@ -1982,7 +1987,7 @@ impl Vm {
             processors,
             chips: Some(chips),
             legacy: Some(saved::Legacy {
-                serial: Some(lock(&self.serial).save()),
+                serial: Some(serial.save()),
                 clock_index: u32::from(lock(&self.clock).index()),
                 pci_address,
                 clock_setting: lock(&self.clock).setting(),
@@ -1992,6 +1997,7 @@ impl Vm {
             assets: String::new(),
             owed,
         };
+        drop(serial);
         Ok((state, steps))
     }
 

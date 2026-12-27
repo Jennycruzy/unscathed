@@ -1029,3 +1029,206 @@ async fn a_replace_by_a_library_without_the_mark_ends_the_kept_commands_as_befor
     );
     assert!(running.stop().await.success());
 }
+
+async fn forget(channel: &Channel, name: &str) -> Result<bool, Code> {
+    InitClient::new(channel.clone())
+        .forget(virtax_init_proto::init::ForgetRequest {
+            exec: name.to_owned(),
+        })
+        .await
+        .map(|answer| answer.into_inner().forgotten)
+        .map_err(|status| status.code())
+}
+
+/// A kept command whose caller has had its end is forgotten when the caller
+/// says so: nothing of what it wrote is kept, and a join of it finds none. One
+/// that still runs is left as it is.
+#[tokio::test]
+async fn a_kept_command_is_forgotten_once_its_caller_has_had_its_end() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for n in 0..3 {
+        let name = format!("ended-{n}");
+        let (_send, mut answers) = exec(
+            &channel,
+            kept(
+                &name,
+                "head -c 5000000 /dev/zero | tr '\\0' a; exit 0",
+                false,
+            ),
+        )
+        .await
+        .expect("the command starts");
+        let mut seen = Seen::default();
+        to_the_end(&mut answers, &mut seen).await;
+        assert_eq!(seen.exited, Some(exited::Exited::Code(0)), "{seen:?}");
+        assert_eq!(seen.had, 5_000_000);
+    }
+    let (_typing, mut answers) = join_having(&channel, "ended-0", Some(0))
+        .await
+        .expect("kept until its caller says it had its end");
+    let mut seen = Seen::default();
+    to_the_end(&mut answers, &mut seen).await;
+    assert_eq!(seen.had, 4 << 20, "its last 4 MiB are kept");
+    for n in 0..3 {
+        let name = format!("ended-{n}");
+        assert_eq!(forget(&channel, &name).await, Ok(true), "{name}");
+        assert_eq!(
+            join(&channel, &name)
+                .await
+                .map(|_| ())
+                .map_err(|status| status.code()),
+            Err(Code::NotFound),
+            "{name} is forgotten at once"
+        );
+        assert_eq!(forget(&channel, &name).await, Err(Code::NotFound));
+    }
+
+    let (_send, mut answers) = exec(&channel, kept("runs", "echo started; sleep 30", false))
+        .await
+        .expect("the command starts");
+    let mut seen = Seen::default();
+    until(&mut answers, &mut seen, "started").await;
+    assert_eq!(forget(&channel, "runs").await, Ok(false), "a running one");
+    drop(answers);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_typing, mut answers) = join_having(&channel, "runs", Some(0))
+        .await
+        .expect("still kept, as it was");
+    let mut joined = Seen::default();
+    until(&mut answers, &mut joined, "started").await;
+    assert_eq!(forget(&channel, "nothing").await, Err(Code::NotFound));
+    assert!(running.stop().await.success());
+}
+
+/// What init keeps of what kept commands wrote, all together: 64 MiB, or an
+/// eighth of the machine's memory where that is less.
+fn kept_bound() -> u64 {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("the kernel says its memory");
+    let kib: u64 = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemTotal:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|kib| kib.parse().ok())
+        .expect("its total");
+    (64 << 20).min(kib * 1024 / 8)
+}
+
+/// What a join that has had nothing is given of `name`: how many bytes are
+/// gone, and how many are given; none when it is not kept.
+async fn kept_of(channel: &Channel, name: &str) -> Option<(u64, u64)> {
+    let (_typing, mut answers) = join_having(channel, name, Some(0)).await.ok()?;
+    let mut seen = Seen::default();
+    let reading = async {
+        loop {
+            // A running one says nothing more after what is kept of it.
+            let Ok(said) = tokio::time::timeout(Duration::from_secs(1), answers.message()).await
+            else {
+                return;
+            };
+            match said {
+                Ok(Some(Written {
+                    written: Some(said),
+                })) => match said {
+                    written::Written::Output(bytes) | written::Written::Errors(bytes) => {
+                        seen.had += bytes.len() as u64;
+                        if bytes.ends_with(b"written\n") {
+                            return;
+                        }
+                    }
+                    written::Written::Missed(missed) => seen.missed += missed,
+                    written::Written::Exited(_) => return,
+                    _ => {}
+                },
+                Ok(Some(Written { written: None })) => {}
+                Ok(None) | Err(_) => return,
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, reading)
+        .await
+        .expect("a join is given what is kept");
+    Some((seen.missed, seen.had))
+}
+
+/// All that init keeps of what kept commands wrote is bounded together: past
+/// the bound, the commands that ended are forgotten, the one that ended
+/// longest ago first, before anything of a running one; then the oldest of
+/// what the running ones wrote is let go, which a join is told as missed.
+#[tokio::test]
+async fn what_kept_commands_wrote_is_bounded_together_ended_ones_going_first() {
+    const EACH: u64 = 4 << 20;
+    // What each running one writes past the 4 MiB it keeps.
+    const PAST: u64 = "\nwritten\n".len() as u64;
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let room = usize::try_from(kept_bound() / EACH).expect("a count");
+    assert!(room >= 4, "the machine keeps room for some commands");
+    let mut holding = Vec::new();
+    let run = |name: String| {
+        let channel = channel.clone();
+        async move {
+            let (send, mut answers) = exec(
+                &channel,
+                kept(
+                    &name,
+                    "head -c 4194304 /dev/zero | tr '\\0' a; echo; echo written; sleep 60",
+                    false,
+                ),
+            )
+            .await
+            .expect("the command starts");
+            let mut seen = Seen::default();
+            until(&mut answers, &mut seen, "written\n").await;
+            (send, answers)
+        }
+    };
+    for n in 0..room - 2 {
+        holding.push(run(format!("running-{n}")).await);
+    }
+    for n in 0..2 {
+        let name = format!("ended-{n}");
+        let (_send, mut answers) = exec(
+            &channel,
+            kept(&name, "head -c 4194304 /dev/zero | tr '\\0' a", false),
+        )
+        .await
+        .expect("the command starts");
+        let mut seen = Seen::default();
+        to_the_end(&mut answers, &mut seen).await;
+        assert_eq!(seen.had, EACH);
+    }
+    assert_eq!(kept_of(&channel, "ended-0").await, Some((0, EACH)));
+    assert_eq!(kept_of(&channel, "running-0").await, Some((PAST, EACH)));
+
+    holding.push(run("past-0".to_owned()).await);
+    assert_eq!(
+        kept_of(&channel, "ended-0").await,
+        None,
+        "the one that ended first goes first"
+    );
+    assert_eq!(kept_of(&channel, "ended-1").await, Some((0, EACH)));
+    assert_eq!(
+        kept_of(&channel, "running-0").await,
+        Some((PAST, EACH)),
+        "nothing of a running one while one that ended is kept"
+    );
+
+    holding.push(run("past-1".to_owned()).await);
+    assert_eq!(kept_of(&channel, "ended-1").await, None);
+    assert_eq!(kept_of(&channel, "running-0").await, Some((PAST, EACH)));
+
+    holding.push(run("past-2".to_owned()).await);
+    let (missed, had) = kept_of(&channel, "running-0")
+        .await
+        .expect("a running one is kept");
+    assert_eq!(
+        (missed, had),
+        (EACH + PAST, 0),
+        "the oldest of what the running ones wrote is let go, and said gone"
+    );
+    assert_eq!(kept_of(&channel, "running-1").await, Some((PAST, EACH)));
+    assert_eq!(kept_of(&channel, "past-2").await, Some((PAST, EACH)));
+    drop(holding);
+    assert!(running.stop().await.success());
+}

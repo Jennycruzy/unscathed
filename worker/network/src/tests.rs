@@ -2540,6 +2540,17 @@ fn a_public_port_no_longer_a_machines_keeps_none_of_its_answers() {
         given.replies = Vec::new();
         let _ = network.apply(&given);
         assert_eq!(kept(&mut network), [], "a port taken away keeps none");
+        answer(&mut network, &flow(b, 40012, tcp));
+        assert!(
+            network.again.load(std::sync::atomic::Ordering::SeqCst),
+            "a removal has the next pass apply again"
+        );
+        let _ = network.apply(&given);
+        assert_eq!(
+            kept(&mut network),
+            [],
+            "what a program wrote under an entry the last apply removed goes at the next"
+        );
         network
             .carry(&carried(b, 40011), Duration::from_secs(3600))
             .expect("carried");

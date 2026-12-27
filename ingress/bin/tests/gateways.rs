@@ -22,6 +22,9 @@ mod moving;
 #[path = "gateways/bench.rs"]
 mod bench;
 
+#[path = "gateways/ending.rs"]
+mod ending;
+
 fn key(seed: u8) -> PrivateKey {
     PrivateKey::new(
         KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),

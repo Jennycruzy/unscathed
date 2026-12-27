@@ -262,6 +262,23 @@ impl Fake {
         });
     }
 
+    /// Forgets a kept command that ended, as init does: one that still runs
+    /// is left as it is.
+    pub fn forget(&self, machine: &MachineId, name: &str) -> super::Forgot {
+        let mut kept = self
+            .kept
+            .lock()
+            .expect("the kept commands are not poisoned");
+        match kept.get(name).filter(|command| &command.machine == machine) {
+            None => super::Forgot::NoSuchExec,
+            Some(command) if command.ended.is_none() => super::Forgot::Runs,
+            Some(_) => {
+                kept.remove(name);
+                super::Forgot::Forgotten
+            }
+        }
+    }
+
     /// Takes up again a kept command: what it wrote meanwhile, then what it
     /// writes; whoever had it is told it was taken.
     pub async fn join(

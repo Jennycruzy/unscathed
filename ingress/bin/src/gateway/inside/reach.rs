@@ -18,8 +18,8 @@ use virtax_machine::MachineId;
 
 use super::{
     AcceptFailed, Arrived, Connection, ConnectionId, Contents, Entry, EntryType, Exec, ExecFailed,
-    Exited, FileFailed, FilePath, JoinFailed, ListenFailed, Place, Signal, TunnelFailed, Typed,
-    Unreachable, Written,
+    Exited, FileFailed, FilePath, Forgot, JoinFailed, ListenFailed, Place, Signal, TunnelFailed,
+    Typed, Unreachable, Written,
 };
 use crate::state::Learned;
 
@@ -37,6 +37,7 @@ const PIPE: usize = 64 * 1024;
 enum Method {
     Exec,
     Join,
+    Forget,
     Tunnel,
     Listen,
     Accept,
@@ -58,6 +59,7 @@ impl Method {
         match self {
             Self::Exec => "/virtax.init.Init/Exec",
             Self::Join => "/virtax.init.Init/Join",
+            Self::Forget => "/virtax.init.Init/Forget",
             Self::Tunnel => "/virtax.init.Init/Tunnel",
             Self::Listen => "/virtax.init.Init/Listen",
             Self::Accept => "/virtax.init.Init/Accept",
@@ -81,6 +83,9 @@ pub struct Reach {
     learned: Learned,
     proof: NodeProof,
     machine: MachineId,
+    /// Whether the machine's init may know forget: until it says it does not,
+    /// once.
+    forgets: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn unreachable(status: &Status) -> Unreachable {
@@ -242,6 +247,7 @@ impl Reach {
             learned,
             proof,
             machine,
+            forgets: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -394,6 +400,36 @@ impl Reach {
                     _ => JoinFailed::Unreachable(unreachable(&status)),
                 })?;
         Ok(relayed(answers.0, self.machine.clone(), answers.1))
+    }
+
+    /// Tells init its caller has had the end of the kept command `name`. An
+    /// init from before forget is asked it once: then the gateway takes it
+    /// as nothing to do, and asks it no more.
+    pub async fn forget(&self, name: &str) -> Forgot {
+        use std::sync::atomic::Ordering;
+        if !self.forgets.load(Ordering::Relaxed) {
+            return Forgot::Unknown;
+        }
+        let request = wire::ForgetRequest {
+            exec: name.to_owned(),
+        };
+        match self
+            .once::<wire::ForgetAnswer>(Method::Forget, request)
+            .await
+        {
+            Ok(wire::ForgetAnswer { forgotten: true }) => Forgot::Forgotten,
+            Ok(wire::ForgetAnswer { forgotten: false }) => Forgot::Runs,
+            Err(status) => match status.code() {
+                Code::NotFound => Forgot::NoSuchExec,
+                Code::Unimplemented => {
+                    if self.forgets.swap(false, Ordering::Relaxed) {
+                        tracing::debug!(machine = %self.machine, "the machine's init does not know forget: what it keeps, it keeps its hour");
+                    }
+                    Forgot::Unknown
+                }
+                _ => Forgot::Unreachable(unreachable(&status)),
+            },
+        }
     }
 
     async fn piped<M: Message + 'static>(

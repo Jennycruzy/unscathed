@@ -133,6 +133,18 @@ pub enum JoinFailed {
     Unreachable(#[from] Unreachable),
 }
 
+/// What came of telling init a kept command's end was had.
+#[derive(Debug, Clone)]
+pub enum Forgot {
+    Forgotten,
+    /// The command still runs: it is left as it is.
+    Runs,
+    NoSuchExec,
+    /// The machine's init is of a build before forget.
+    Unknown,
+    Unreachable(Unreachable),
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TunnelFailed {
     #[error("nothing listens there inside the machine")]
@@ -414,6 +426,15 @@ impl Init {
         match self {
             Self::Fake(fake, machine) => fake.join(machine, name, had, typed).await,
             Self::Reach(reach) => reach.join(name, had, typed).await,
+        }
+    }
+
+    /// Tells init the caller has had the end of the kept command `name`, so
+    /// that init forgets it at once.
+    pub async fn forget(&self, name: &str) -> Forgot {
+        match self {
+            Self::Fake(fake, machine) => fake.forget(machine, name),
+            Self::Reach(reach) => reach.forget(name).await,
         }
     }
 

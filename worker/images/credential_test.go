@@ -246,3 +246,28 @@ func TestATokenServiceOnAnotherDomainIsNotSentTheCredentialUnlessAnyIsTaken(t *t
 		t.Errorf("with any, http is still refused: %v, %s", err, fake.asked("auth.other.com"))
 	}
 }
+
+// Over http a credential goes only to the registry itself, asked over http
+// at the address it was given; the refusal says which it was kept from.
+func TestOverHTTPTheRefusalSaysWhatTheCredentialWasKeptFrom(t *testing.T) {
+	reference, err := name.ParseReference("registry.example.com/app:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &served{realm: "http://registry.example.com/token"}
+	kept := keptFor(fake, reference, true, false).(*keeping)
+	kept.realms["http://auth.example.com"] = true
+	for url, refused := range map[string]*withheld{
+		"http://registry.example.com/v2/app/manifests/1": errRegistryOverHTTP,
+		"http://auth.example.com/token":                  errOverHTTP,
+	} {
+		request, _ := http.NewRequest(http.MethodGet, url, nil)
+		request.Header.Set("Authorization", "Basic dGhlLXVzZXI6dGhlLXBhc3N3b3Jk")
+		if _, err := kept.RoundTrip(request); err != refused {
+			t.Errorf("%s: %v", url, err)
+		}
+	}
+	if asked := fake.asked("registry.example.com") + fake.asked("auth.example.com"); asked != "" {
+		t.Errorf("asked: %s", asked)
+	}
+}

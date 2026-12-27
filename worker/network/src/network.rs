@@ -226,9 +226,10 @@ pub struct Network {
     /// taps are made without taking the network's lock.
     taps_here: Arc<Mutex<BTreeSet<TapName>>>,
     /// Whether the next pass must apply though the routes are the same but
-    /// for their positions: the links' rules were not written, or a move's
-    /// entry waits for the state to catch up. Read without the lock.
-    again: Arc<std::sync::atomic::AtomicBool>,
+    /// for their positions: the links' rules were not written, a move's
+    /// entry waits for the state to catch up, or the answers kept are to be
+    /// walked once more. Read without the lock.
+    pub(crate) again: Arc<std::sync::atomic::AtomicBool>,
     /// What the connected networks' part of the last apply wrote, with
     /// positions set aside: an apply that would write the same skips it.
     connected_applied: Option<ConnectedApplied>,
@@ -242,6 +243,9 @@ pub struct Network {
     /// The public ports and what each pointed at, as the last apply wrote
     /// them to [`names::POINTED`]; none before the first.
     pointed: Option<HashSet<maps::Pointed>>,
+    /// Whether the next apply walks the answers kept though no port stopped
+    /// pointing where it did: the last one removed one.
+    walk_again: bool,
     /// The nodes' and this host's own addresses, as the programs see them.
     nodes: Arc<Mutex<Nodes>>,
     /// The addresses the outside card's translation was last written for:
@@ -443,6 +447,7 @@ impl Network {
             written: Vec::new(),
             dropped: Vec::new(),
             pointed: None,
+            walk_again: false,
             nodes,
             translated: None,
             unanswered: false,
@@ -920,14 +925,19 @@ impl Network {
     /// already are walked at the first look, for what the map kept from
     /// before, and then whenever a port stopped pointing where it did: a
     /// port taken away, or given to another machine, here or elsewhere,
-    /// leaves nothing of the first machine's under it. Nothing is written
-    /// before the worker's view names every port, once the sweep may run.
+    /// leaves nothing of the first machine's under it, and the next apply
+    /// walks once more, for a record a program wrote after it looked at an
+    /// entry this one removed. Nothing is written before the worker's view
+    /// names every port, once the sweep may run: after an upgrade from a
+    /// build without the view, every public flow answers through the
+    /// ingress node until the worker follows the cluster.
     fn keep_pointed(&mut self, replies: &[ReplyRoute]) -> Result<(), Error> {
         if self.pointed.is_none() && !self.may_sweep {
             return Ok(());
         }
         let now: HashSet<maps::Pointed> = replies.iter().filter_map(pointed).collect();
-        if self.pointed.as_ref() == Some(&now) {
+        let walk_again = self.walk_again;
+        if self.pointed.as_ref() == Some(&now) && !walk_again {
             return Ok(());
         }
         let failed = |name| move |source| Error::Map { name, source };
@@ -936,13 +946,19 @@ impl Network {
             .keys()
             .collect::<Result<_, _>>()
             .map_err(failed(names::POINTED))?;
-        let mut walk = self.pointed.is_none();
+        let mut walk = walk_again
+            || self
+                .pointed
+                .as_ref()
+                .is_none_or(|before| before.difference(&now).next().is_some());
+        let mut removed = false;
         for gone in held.iter().filter(|held| !now.contains(*held)) {
             match view.remove(gone) {
-                Ok(()) | Err(MapError::KeyNotFound) => walk = true,
+                Ok(()) | Err(MapError::KeyNotFound) => removed = true,
                 Err(source) => return Err(failed(names::POINTED)(source)),
             }
         }
+        walk |= removed;
         let held: HashSet<maps::Pointed> = held.into_iter().collect();
         let mut left_out = 0usize;
         for new in now.iter().filter(|new| !held.contains(*new)) {
@@ -981,6 +997,7 @@ impl Network {
             }
         }
         self.pointed = Some(now);
+        self.walk_again = removed;
         Ok(())
     }
 
@@ -1744,7 +1761,7 @@ impl Network {
         // before the stop and given out again later would keep its old
         // owner's connections if the sweep waited for that change.
         self.again.store(
-            self.links_unwritten || pending || !self.swept,
+            self.links_unwritten || pending || !self.swept || self.walk_again,
             std::sync::atomic::Ordering::SeqCst,
         );
         let took = started.elapsed();
