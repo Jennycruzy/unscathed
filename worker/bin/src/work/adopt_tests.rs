@@ -34,20 +34,21 @@ fn a_net_of_a_machine_held_through_an_upgrade_keeps_its_device_and_one_that_coll
             ..HeldMachine::default()
         },
     );
+    let taps = crate::taps::Taps::from(prefix);
+    let there = |tap: &str| tap == made_before;
     adopt_nets(
         &held,
         &MachineId::from(running.as_str()),
         [String::from("eth0")].iter(),
-        prefix,
+        &taps,
+        &there,
     );
     assert_eq!(
-        crate::taps::name(prefix, &running, "eth0"),
+        taps.name(&running, "eth0"),
         made_before,
         "the running machine keeps the device the build before made"
     );
-    let given = crate::taps::table()
-        .allot(prefix, &coming, "eth0", false)
-        .expect("allotted");
+    let given = taps.allot(&coming, "eth0", &[], &there).expect("allotted");
     assert_ne!(
         given, made_before,
         "a net that collides with it has another"
@@ -56,14 +57,12 @@ fn a_net_of_a_machine_held_through_an_upgrade_keeps_its_device_and_one_that_coll
         &held,
         &MachineId::from(coming.as_str()),
         [String::from("eth0")].iter(),
-        prefix,
+        &taps,
+        &there,
     );
     assert_eq!(
-        crate::taps::name(prefix, &coming, "eth0"),
+        taps.name(&coming, "eth0"),
         given,
         "a machine the record does not list a device for adopts none"
     );
-    let mut table = crate::taps::table();
-    table.release(&made_before).expect("released");
-    table.release(&given).expect("released");
 }

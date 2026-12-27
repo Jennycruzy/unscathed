@@ -1180,7 +1180,7 @@ async fn serve<C: cluster::Cluster>(
         vmms: flags.vmms,
         blocks: flags.blocks,
         held: flags.held,
-        taps: flags.taps,
+        taps: flags.taps.into(),
     };
     let (seen_cache, seen_guest) = (
         flags

@@ -458,16 +458,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
-        let prefix = &self.parts.paths.taps;
         // Its own device, never another net's: the one allotted to it, or
-        // one allotted now. One a build before made for it, under the name
+        // one allotted now. One made for it before, under a name of its own
         // the record lists for this machine, is taken as its own.
-        let adopted = lock(&self.held).0.get(id).is_some_and(|entry| {
-            entry
-                .taps
-                .contains(&crate::taps::first(prefix, &id.0, &net.name.0))
-        });
-        let tap = crate::taps::table().allot(prefix, &id.0, &net.name.0, adopted)?;
+        let listed = lock(&self.held)
+            .0
+            .get(id)
+            .map(|entry| entry.taps.clone())
+            .unwrap_or_default();
+        let tap = self
+            .parts
+            .paths
+            .taps
+            .allot(&id.0, &net.name.0, &listed, &|tap| {
+                self.parts.processes.has_tap(tap)
+            })?;
         // A tap the record lists is not taken as there: the record outlives
         // a host's restart, which takes every tap with it, and a vmm that
         // opens a tap that is not there makes a bare one, down.
@@ -510,8 +515,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     pub(super) fn untap(&self, tap: &str) {
         let untapped = self.untap_device(tap);
-        if untapped && let Err(error) = crate::taps::table().release(tap) {
-            tracing::warn!(%tap, "{error:#}");
+        if untapped {
+            self.parts.paths.taps.release(tap);
         }
     }
 

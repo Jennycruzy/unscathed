@@ -547,8 +547,8 @@ fn ip(arguments: &[&str]) -> anyhow::Result<()> {
 
 /// The name of the device of net `net` of `machine` on this worker: the
 /// one it was allotted, kept with it ([`crate::taps`]).
-pub fn tap_name(prefix: &str, machine: &str, net: &str) -> String {
-    crate::taps::name(prefix, machine, net)
+pub fn tap_name(taps: &crate::taps::Taps, machine: &str, net: &str) -> String {
+    taps.name(machine, net)
 }
 
 /// Makes the tap `name`, allotted to a net of this worker: one there is
@@ -898,10 +898,14 @@ mod tests {
 
     #[test]
     fn a_tap_is_named_the_same_for_the_same_net_of_the_same_machine() {
-        let one = tap_name("vx", "m1", "eth0");
-        assert_eq!(one, tap_name("vx", "m1", "eth0"));
-        assert_ne!(one, tap_name("vx", "m2", "eth0"));
+        let (vx, long) = (
+            crate::taps::Taps::from("vx"),
+            crate::taps::Taps::from("virtax-x"),
+        );
+        let one = tap_name(&vx, "m1", "eth0");
+        assert_eq!(one, tap_name(&vx, "m1", "eth0"));
+        assert_ne!(one, tap_name(&vx, "m2", "eth0"));
         assert_eq!(one.len(), 10);
-        assert_eq!(tap_name("virtax-x", "m1", "eth0").len(), 15);
+        assert_eq!(tap_name(&long, "m1", "eth0").len(), 15);
     }
 }
