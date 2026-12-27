@@ -5,6 +5,13 @@
 //! and that never runs (KVM_PRE_FAULT_MEMORY, Linux's api.rst 4.143), so that
 //! the machine's first touch of each page costs it no fault in KVM. Only
 //! while the machine runs: held before it is held, and ended with it.
+//!
+//! What the host has is read from /proc/self/pagemap for each slice just
+//! before it is put back: a hole of the machine's memory, or a page put
+//! away, is not faulted in, as of that read. A page put away between the
+//! read and its call (one slice, at most 2 MiB, later) is faulted back by
+//! the call as by any touch, which brings back a page the machine may not
+//! be using.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -118,15 +125,42 @@ pub struct Refill {
 
 impl Refill {
     /// Drives `helper` over `memory`, the machine's regions: due at once
-    /// when `due` (the machine comes from a state), let go when `runs`.
-    pub fn start(
-        helper: VcpuFd,
-        memory: GuestMemoryMmap,
-        due: bool,
-        runs: bool,
-    ) -> std::io::Result<Self> {
+    /// when `due` (the machine comes from a state), let go when `runs`. A
+    /// refill whose thread cannot be made puts nothing back, and keeps its
+    /// helper for the machine's clocks ([`Refill::idle`]).
+    pub fn start(helper: VcpuFd, memory: GuestMemoryMmap, due: bool, runs: bool) -> Self {
         super::vcpu::install();
-        let shared = Arc::new(Shared {
+        let shared = Self::shared(helper, due, runs);
+        let driving = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("virtax-refill".into())
+            .spawn(move || drive(&driving, &memory));
+        match thread {
+            Ok(thread) => Self {
+                shared,
+                thread: Some(thread),
+            },
+            Err(error) => {
+                tracing::warn!(%error, "this machine's memory is not put back in sight: the thread that would put it back cannot be made");
+                Self {
+                    shared,
+                    thread: None,
+                }
+            }
+        }
+    }
+
+    /// A refill that puts nothing back: its helper, which KVM counts among
+    /// the machine's processors once made, kept for their clocks alone.
+    pub fn idle(helper: VcpuFd) -> Self {
+        Self {
+            shared: Self::shared(helper, false, false),
+            thread: None,
+        }
+    }
+
+    fn shared(helper: VcpuFd, due: bool, runs: bool) -> Arc<Shared> {
+        Arc::new(Shared {
             helper: Mutex::new(helper),
             cut: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -136,14 +170,6 @@ impl Refill {
             }),
             changed: Condvar::new(),
             thread: OnceLock::new(),
-        });
-        let driving = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
-            .name("virtax-refill".into())
-            .spawn(move || drive(&driving, &memory))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
         })
     }
 
@@ -535,7 +561,7 @@ mod tests {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(8);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let helper = self.vm.create_vcpu(id).expect("the helper");
-            Refill::start(helper, self.memory.clone(), due, runs).expect("the refill")
+            Refill::start(helper, self.memory.clone(), due, runs)
         }
     }
 
@@ -639,5 +665,24 @@ mod tests {
         whole(&held, 1);
         idle.due();
         whole(&idle, 1);
+    }
+
+    /// A refill that puts nothing back (its helper not set, or its thread not
+    /// made) keeps its helper for the machine's clocks, and nothing it is told
+    /// puts anything back.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn an_idle_refill_puts_nothing_back_and_keeps_its_helper() {
+        let Some(machine) = machine(64 * MIB, 64 * MIB) else {
+            return;
+        };
+        machine.out_of_sight(64 * MIB);
+        let idle = Refill::idle(machine.vm.create_vcpu(40).expect("the helper"));
+        idle.due();
+        idle.run();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(idle.filled(), (0, 0), "nothing is put back");
+        let _clocked = idle.helper();
+        idle.hold();
     }
 }

@@ -419,26 +419,32 @@ fn tsc_and_deadline(vcpu: &VcpuFd) -> anyhow::Result<(u64, u64)> {
 /// while every processor it has counts the TSC alike, the helper among
 /// them: after each write of the processors' TSCs (a start, a restore, a
 /// resume), the helper is set as processor 0 is.
+/// Each part is set whatever becomes of the one before, so that a CPUID KVM
+/// refuses still leaves the TSC as the machine's: the first that failed is
+/// answered.
 pub fn follow(helper: &VcpuFd, first: &VcpuFd) -> anyhow::Result<()> {
     let cpuid = first
         .get_cpuid2(KVM_MAX_CPUID_ENTRIES)
-        .context("cannot read processor 0's CPUID")?;
-    helper
-        .set_cpuid2(&cpuid)
-        .context("the helper does not take processor 0's CPUID")?;
-    if let Ok(khz) = first.get_tsc_khz()
-        && helper.get_tsc_khz().ok() != Some(khz)
-    {
-        helper
+        .context("cannot read processor 0's CPUID")
+        .and_then(|cpuid| {
+            helper
+                .set_cpuid2(&cpuid)
+                .context("the helper does not take processor 0's CPUID")
+        });
+    let rate = match first.get_tsc_khz() {
+        Ok(khz) if helper.get_tsc_khz().ok() != Some(khz) => helper
             .set_tsc_khz(khz)
-            .context("the helper does not take processor 0's TSC rate")?;
-    }
+            .context("the helper does not take processor 0's TSC rate"),
+        _ => Ok(()),
+    };
     let mut offset = 0;
-    tsc_offset(first, GET_DEVICE_ATTR, &mut offset)
-        .context("cannot read processor 0's TSC offset")?;
-    tsc_offset(helper, SET_DEVICE_ATTR, &mut offset)
-        .context("the helper does not take processor 0's TSC offset")?;
-    Ok(())
+    let offset = tsc_offset(first, GET_DEVICE_ATTR, &mut offset)
+        .context("cannot read processor 0's TSC offset")
+        .and_then(|()| {
+            tsc_offset(helper, SET_DEVICE_ATTR, &mut offset)
+                .context("the helper does not take processor 0's TSC offset")
+        });
+    cpuid.and(rate).and(offset)
 }
 
 pub fn still(vm: &VmFd, vcpus: &[&VcpuFd]) -> anyhow::Result<Still> {
