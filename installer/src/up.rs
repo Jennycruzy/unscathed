@@ -2629,10 +2629,29 @@ async fn reconcile_workers(
     // 3. Drain and leave workers removed from cluster.toml.
     for name in &plan.workers_to_remove {
         println!("virtax-install: removing worker '{name}' (no longer in cluster.toml)...");
+        let drain_began = Instant::now();
         session
             .drain_and_wait(name, DrainFor::Removal, drain_timeout)
             .await?;
-        if session.leave(name).await? {
+        let control = spec
+            .control
+            .iter()
+            .find(|control| control.name == session.leader_name())
+            .or_else(|| spec.control.first())
+            .context("the cluster file names no control node to ask what a worker holds")?;
+        let left = leave_once_it_holds_nothing(
+            name,
+            drain_began + drain_timeout,
+            drain_timeout,
+            Holding {
+                apart: HOLDS_APART,
+                poll: HOLDS_POLL,
+            },
+            || disks_held_on(control, name),
+            || session.leave(name),
+        )
+        .await?;
+        if left {
             println!("  worker '{name}' left cluster");
         } else {
             println!("  worker '{name}' was already removed from cluster");
@@ -2767,6 +2786,112 @@ async fn wait_until_worker_holds_nothing(
             );
         }
         tokio::time::sleep(HOLDS_POLL).await;
+    }
+}
+
+/// How far apart two looks must both find a worker holding nothing, and how
+/// often to look.
+pub(crate) struct Holding {
+    pub(crate) apart: Duration,
+    pub(crate) poll: Duration,
+}
+
+/// The disks the cluster records worker `name` as having open or still
+/// holding, as `virtax-control layers` on control node `control` says them:
+/// what `leave` would clear without asking.
+async fn disks_held_on(control: &crate::spec::ControlNode, name: &str) -> Result<Vec<String>> {
+    let output = ssh::run(
+        &control.ssh,
+        "sudo /usr/local/bin/virtax-control --config /etc/virtax/control.toml layers",
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "asking control node '{}' which disks worker '{name}' holds",
+            control.name
+        )
+    })?;
+    Ok(disks_held_by(&output.stdout, name))
+}
+
+/// The disks of `virtax-control layers`'s words that worker `name` has open
+/// or still holds, each once, in the order said.
+pub(crate) fn disks_held_by(said: &str, name: &str) -> Vec<String> {
+    let mut disk: Option<&str> = None;
+    let mut held: Vec<String> = Vec::new();
+    for line in said.lines() {
+        match line.split_once('\t') {
+            Some(("DISK", named)) => disk = Some(named.trim()),
+            Some(("OPEN" | "HELD", worker)) if worker.trim() == name => {
+                if let Some(disk) = disk
+                    && !held.iter().any(|known| known == disk)
+                {
+                    held.push(disk.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    held
+}
+
+/// Makes worker `name`, drained and taken out of the cluster file, leave only
+/// once the cluster records it holding no disk, seen twice `holding.apart`
+/// apart: the cluster calls a worker drained from the moment its last
+/// machine's move is agreed, while the worker holds that machine's disks
+/// until the worker it moved to runs it, and a machine that stopped leaves
+/// its disks held until the worker says it let them go; `leave` would clear
+/// those holds without asking. Not reached by `deadline`, as when the worker
+/// is dead, the run stops there, says which disks it still holds, and the
+/// worker is not made to leave. Whether it left, as `leave` says.
+pub(crate) async fn leave_once_it_holds_nothing<Look, Looked, Leave, Left>(
+    name: &str,
+    deadline: Instant,
+    timeout: Duration,
+    holding: Holding,
+    mut look: Look,
+    leave: Leave,
+) -> Result<bool>
+where
+    Look: FnMut() -> Looked,
+    Looked: Future<Output = Result<Vec<String>>>,
+    Leave: FnOnce() -> Left,
+    Left: Future<Output = Result<bool>>,
+{
+    let mut nothing_since: Option<Instant> = None;
+    let mut said: Option<Vec<String>> = None;
+    loop {
+        let held = look().await?;
+        if held.is_empty() {
+            match nothing_since {
+                Some(since) if since.elapsed() >= holding.apart => {
+                    println!("  worker '{name}' holds no disk");
+                    return leave().await;
+                }
+                Some(_) => {}
+                None => nothing_since = Some(Instant::now()),
+            }
+        } else {
+            nothing_since = None;
+            if said.as_ref() != Some(&held) {
+                println!(
+                    "  worker '{name}' is drained and still holds the disks {}; waiting for it to let them go",
+                    held.join(", ")
+                );
+                said = Some(held.clone());
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {}s waiting for worker '{name}' to let go of what it holds before it leaves: the cluster calls it drained, and it still holds {}; it was not made to leave and remains drained (a worker that is dead never lets go: bring it back, or run 'vx node undrain {name}' to keep it)",
+                timeout.as_secs(),
+                match held.is_empty() {
+                    true => String::from("nothing only since a moment ago, not yet seen twice"),
+                    false => format!("the disks {}", held.join(", ")),
+                }
+            );
+        }
+        tokio::time::sleep(holding.poll).await;
     }
 }
 

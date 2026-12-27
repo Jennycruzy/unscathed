@@ -10,8 +10,9 @@ use crate::render::render_all;
 use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
 use crate::up::{
-    ReconcilePlan, control_probe_script, ingress_probe_script, parse_probe_output, plan_reconcile,
-    sha256_hex, worker_probe_script,
+    Holding, ReconcilePlan, control_probe_script, disks_held_by, ingress_probe_script,
+    leave_once_it_holds_nothing, parse_probe_output, plan_reconcile, sha256_hex,
+    worker_probe_script,
 };
 
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
@@ -1413,4 +1414,74 @@ fn an_ingress_node_that_kept_its_table_for_the_boot_without_the_unit_enabled_is_
     let script = ingress_probe_script("0.2.0", &rendered.ingress[0]);
     assert!(script.lines().any(|line| line
         == "[ ! -e /var/lib/virtax/ingress/unanswered.nft ] || systemctl is-enabled --quiet virtax-unanswered.service 2>/dev/null || echo 'start:virtax-unanswered.service not enabled'"));
+}
+
+const LAYERS_SAID: &str = "DISK\tdisk-a\nOPEN\t-\nHELD\tworker-1\nLAYER\tIS\tWHOLE\tSEGMENTS\nl1\tlive\t-\t0\n\nDISK\tdisk-b\nOPEN\tworker-0\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nl2\tlive\t-\t0\n\nDISK\tdisk-c\nOPEN\tworker-1\nHELD\t-\nLAYER\tIS\tWHOLE\tSEGMENTS\n";
+
+#[test]
+fn the_disks_a_worker_holds_are_those_it_has_open_or_still_holds() {
+    assert_eq!(disks_held_by(LAYERS_SAID, "worker-1"), ["disk-a", "disk-c"]);
+    assert_eq!(disks_held_by(LAYERS_SAID, "worker-0"), ["disk-b"]);
+    assert!(disks_held_by(LAYERS_SAID, "worker-2").is_empty());
+    assert!(disks_held_by("", "worker-1").is_empty());
+}
+
+fn holding_now() -> Holding {
+    Holding {
+        apart: std::time::Duration::ZERO,
+        poll: std::time::Duration::from_millis(1),
+    }
+}
+
+#[tokio::test]
+async fn a_removed_worker_that_still_holds_a_disk_is_not_left() {
+    let left = std::cell::Cell::new(false);
+    let said = leave_once_it_holds_nothing(
+        "worker-1",
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || async { Ok(disks_held_by(LAYERS_SAID, "worker-1")) },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect_err("a worker that holds a disk is not made to leave");
+    assert!(!left.get());
+    let said = format!("{said:#}");
+    assert!(
+        said.contains("it still holds the disks disk-a, disk-c; it was not made to leave"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_removed_worker_leaves_once_it_holds_nothing_seen_twice() {
+    let looks = std::cell::Cell::new(0);
+    let left = std::cell::Cell::new(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let answered = leave_once_it_holds_nothing(
+        "worker-1",
+        deadline,
+        std::time::Duration::from_secs(600),
+        holding_now(),
+        || {
+            looks.set(looks.get() + 1);
+            let held = match looks.get() {
+                1 => disks_held_by(LAYERS_SAID, "worker-1"),
+                _ => Vec::new(),
+            };
+            async move { Ok(held) }
+        },
+        || async {
+            left.set(true);
+            Ok(true)
+        },
+    )
+    .await
+    .expect("a worker that holds nothing leaves");
+    assert!(answered && left.get());
+    assert_eq!(looks.get(), 3, "held once, then nothing seen twice");
 }
