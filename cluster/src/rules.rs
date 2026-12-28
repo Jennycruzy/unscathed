@@ -213,8 +213,8 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// certificate of a host on it is not renewed over HTTP. At the raise,
 /// addresses held by a node that is no member are held by none: one that
 /// left before it, or one that never joined (a known control node keeps
-/// what it holds); the hosts' records and the gateways on them are made
-/// again. Nothing else is repaired: a worker drained before it stays
+/// what it holds), and such a node's DNS listener goes; the zones' name
+/// servers, the hosts' records and the gateways on them are made again. Nothing else is repaired: a worker drained before it stays
 /// drained.
 pub const FOURTEENTH: u32 = 14;
 

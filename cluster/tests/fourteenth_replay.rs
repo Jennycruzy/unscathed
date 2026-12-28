@@ -367,8 +367,9 @@ fn at_the_fourteenth_no_worker_leaves_a_disk_nobody_s() {
 
 /// The fourteenth raise's step, on the kept log: it changes the rules, frees
 /// every address held by a node that is neither a member nor a known
-/// control node, and makes the hosts' records and the gateways on those
-/// addresses again; every other field of the state is as it was.
+/// control node, takes such a node's DNS listener, and makes the zones, the
+/// hosts' records and the gateways on those addresses again; every other
+/// field of the state is as it was.
 #[test]
 fn at_the_raise_only_the_addresses_held_by_no_member_are_freed() {
     use prost_reflect::{DynamicMessage, ReflectMessage};
@@ -378,7 +379,7 @@ fn at_the_raise_only_the_addresses_held_by_no_member_are_freed() {
     let state_kind = pool
         .get_message_by_name("virtax.cluster.State")
         .expect("the state's descriptor");
-    let may_differ = ["rules", "ranges", "hosts", "zones", "gateways"];
+    let may_differ = ["rules", "ranges", "hosts", "zones", "gateways", "listeners"];
     let held_pairs = |state: &adapter::Held| -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = state
             .table::<Ranges>()
@@ -422,6 +423,19 @@ fn at_the_raise_only_the_addresses_held_by_no_member_are_freed() {
                 );
                 before = Some((whole, kept, freed));
             } else if at == raised {
+                let listening: Vec<String> = state
+                    .table::<virtax_cluster::state::Listeners>()
+                    .in_order()
+                    .map(|listener| listener.node.clone())
+                    .filter(|node| {
+                        state.table::<Members>().get(node).is_none()
+                            && state.table::<ControlBuilds>().get(node).is_none()
+                    })
+                    .collect();
+                assert!(
+                    listening.is_empty(),
+                    "seed {seed}: no node that is no member answers DNS after the raise: {listening:?}"
+                );
                 after = Some((whole, held_pairs(state)));
             }
         });

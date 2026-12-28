@@ -2388,9 +2388,10 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
 
 /// The fourteenth raise's step: at the raise, an address held by a node that
 /// is no member is held by none (one that left before the raise, or one that
-/// never joined); a known control node keeps what it holds. The hosts'
-/// records and the gateways on those addresses are made again, as a leave
-/// from the fourteenth rules leaves them.
+/// never joined); a known control node keeps what it holds. Such a node's
+/// DNS listener goes too. The zones' name servers, the hosts' records and the
+/// gateways on those addresses are made again, as a leave from the
+/// fourteenth rules leaves them.
 fn held_by_nodes_only(state: &mut State) {
     let known = |node: &String| {
         state.table::<Members>().get(node).is_some()
@@ -2406,7 +2407,13 @@ fn held_by_nodes_only(state: &mut State) {
             range
         })
         .collect();
-    if rows.is_empty() {
+    let silenced: Vec<String> = state
+        .table::<Listeners>()
+        .in_order()
+        .map(|listener| listener.node.clone())
+        .filter(|node| !known(node))
+        .collect();
+    if rows.is_empty() && silenced.is_empty() {
         return;
     }
     let freed: BTreeSet<String> = state
@@ -2419,6 +2426,13 @@ fn held_by_nodes_only(state: &mut State) {
     for row in rows {
         let Ok(_) = state.put::<Ranges>(row);
     }
+    // Nor does it answer DNS: its listener goes, and the zones' name servers
+    // are made again without it.
+    let before = listeners(state);
+    for node in &silenced {
+        state.delete::<Listeners>(node);
+    }
+    public::refresh_name_servers(state, &before, None);
     public::refresh_hosts(state);
     public::gateways_held_again(state, &freed);
 }
