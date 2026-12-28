@@ -33,13 +33,11 @@ pub enum Unanswered {
     Refused(#[source] io::Error),
     #[error("the cluster has no control node")]
     NoControl,
-    #[error("this node cannot connect from the address it is at")]
-    NotFromItsAddress(#[source] io::Error),
 }
 
 /// Connects to `at`, from `from` when given and of the same family, within
-/// `patience`. A `from` the host does not have refuses the connection: a
-/// control node tells an ingress node by the address it connects from.
+/// `patience`. A `from` the host does not have, as a translated address, is
+/// said and let go: the connection is made from whatever the host picks.
 async fn connect(
     at: impl ToSocketAddrs,
     from: Option<std::net::IpAddr>,
@@ -56,10 +54,10 @@ async fn connect(
                 std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
             }
             .map_err(Unanswered::Refused)?;
-            if let Some(from) = from.filter(|from| from.is_ipv4() == to.is_ipv4()) {
-                socket
-                    .bind(std::net::SocketAddr::new(from, 0))
-                    .map_err(Unanswered::NotFromItsAddress)?;
+            if let Some(from) = from.filter(|from| from.is_ipv4() == to.is_ipv4())
+                && let Err(error) = socket.bind(std::net::SocketAddr::new(from, 0))
+            {
+                super::control::not_from_said(&from.to_string(), &error);
             }
             match socket.connect(to).await {
                 Ok(stream) => return Ok(stream),

@@ -70,7 +70,7 @@ impl Source {
 /// When this node last said it cannot connect from its address.
 static SAID_NOT_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn not_from_said(at: &str, error: &Unanswered) {
+pub(super) fn not_from_said(at: &str, error: &dyn std::fmt::Display) {
     use std::sync::atomic::Ordering;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -81,7 +81,7 @@ fn not_from_said(at: &str, error: &Unanswered) {
             .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        tracing::error!(at, %error, "this ingress node cannot connect to the control nodes from the address it is at, which they know it by: its configuration does not fit its host, and nothing is carried to them until it does");
+        tracing::warn!(at, %error, "this ingress node cannot connect to the control nodes from the address it is at, as when that is a translated address: its calls reach them from another, and from the fourteenth rules every caller behind it is counted together, under that address");
     }
 }
 
@@ -161,17 +161,13 @@ impl Controls {
         }
         let from = match &self.from {
             None => None,
-            Some(from) => match from.now() {
-                Some(address) => Some(address),
-                None => {
-                    let unanswered = Unanswered::NotFromItsAddress(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "the name this node is at resolves to no IPv4 address",
-                    ));
-                    not_from_said(&from.at, &unanswered);
-                    return Err(unanswered);
+            Some(from) => {
+                let now = from.now();
+                if now.is_none() {
+                    not_from_said(&from.at, &"the name it is at resolves to no IPv4 address");
                 }
-            },
+                now
+            }
         };
         loop {
             for control in self.in_order() {
@@ -192,13 +188,6 @@ impl Controls {
                 };
                 match dialled {
                     Ok(stream) => return Ok(stream),
-                    Err(unanswered @ Unanswered::NotFromItsAddress(_)) => {
-                        not_from_said(
-                            self.from.as_ref().map_or("", |from| from.at.as_str()),
-                            &unanswered,
-                        );
-                        return Err(unanswered);
-                    }
                     Err(unanswered) => {
                         tracing::debug!(control = %control.name, port, error = %unanswered, "a control node did not answer");
                         last = unanswered;
@@ -359,18 +348,17 @@ mod tests {
         }
     }
 
-    /// An address this host does not have is a configuration that does not
-    /// fit it: nothing is carried, rather than carried from another address.
+    /// An address this host does not have, as a translated one, is said and
+    /// let go: the connection is carried, from whatever the host picks.
     #[tokio::test]
-    async fn an_address_the_host_does_not_have_carries_nothing() {
-        let _listener = tokio::net::TcpListener::bind(("127.0.91.9", CONSOLE))
+    async fn an_address_the_host_does_not_have_is_said_and_the_dial_is_made_unbound() {
+        let listener = tokio::net::TcpListener::bind(("127.0.91.9", CONSOLE))
             .await
             .unwrap();
         let controls = Controls::new(vec![control("ctl-0", "127.0.91.9")], watch::channel(None).1)
             .from(Source::at("192.0.2.1".parse().unwrap()));
-        assert!(matches!(
-            controls.dial(CONSOLE).await,
-            Err(Unanswered::NotFromItsAddress(_))
-        ));
+        let _dialled = controls.dial(CONSOLE).await.expect("carried, unbound");
+        let (_, peer) = listener.accept().await.unwrap();
+        assert!(peer.ip().is_loopback(), "{peer}");
     }
 }
