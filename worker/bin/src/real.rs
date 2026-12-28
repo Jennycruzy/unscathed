@@ -2830,7 +2830,7 @@ impl Cluster for Real {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
         let state = self.cluster.repository().merged();
-        let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
+        let mut routes = crate::net::routes(&state, at.0, &self.node, tap, &self.resolved);
         let common = self.cluster.common();
         routes.services = common
             .host_services
