@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
-use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
+use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind, tag};
 use super::pool::{LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
@@ -507,6 +507,17 @@ impl Pools {
                 }
                 Err(error) => {
                     if held_here.contains(&key) && absent && patience.is_some() {
+                        // What stands behind the header is this layer's (a
+                        // batch, a map's or a checkpoint's head, a state's or
+                        // a memory's): written, and never taken as nothing.
+                        if holds_layer_after_header(&place, tag(layer.as_str()))? {
+                            return Err(EngineError::Corrupt(
+                                layer.clone(),
+                                format!(
+                                    "a segment the cluster holds for it here, at {place:?}, has no header in the pool, though what stands behind it is this layer's: {error}"
+                                ),
+                            ));
+                        }
                         tracing::warn!(%layer, ?place, %error, "a segment the cluster holds for this layer here reads as never written in the pool after the pool's patience: taken as one whose header was never made safe");
                     } else {
                         tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
@@ -801,6 +812,21 @@ fn header_again(place: &PoolPlace, patience: std::time::Duration) -> Result<Vec<
             return Ok(block);
         }
     }
+}
+
+/// Whether the block after `place`'s header holds what `layer_tag`'s layer
+/// writes there first: a batch of its log, a map's or a checkpoint's head,
+/// a state's or a memory's header.
+fn holds_layer_after_header(place: &PoolPlace, layer_tag: u64) -> Result<bool, EngineError> {
+    let mut block = vec![0; BLOCK];
+    place.pool.read(place.at + BLOCK_U64, &mut block)?;
+    Ok(
+        super::format::Descriptor::decode(&block).is_ok_and(|found| found.tag == layer_tag)
+            || super::format::MapHeader::decode(&block).is_ok_and(|found| found.tag == layer_tag)
+            || super::format::StateHeader::decode(&block).is_ok_and(|found| found.tag == layer_tag)
+            || super::format::MemoryIndex::decode_header(&block)
+                .is_ok_and(|found| found.tag == layer_tag),
+    )
 }
 
 /// How long apart a header read as never written is read again.
