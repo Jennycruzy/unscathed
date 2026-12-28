@@ -2471,6 +2471,7 @@ fn the_ports_public_ports_point_at_are_kept_where_the_programs_read_them() {
 fn a_machines_own_openings_from_published_ports_are_kept_apart() {
     use crate::{Connections, Flow, OutsideFlow};
     isolated("own-opened", |settings| {
+        let pins = settings.pins.clone();
         let mut network = Network::open(settings).expect("the network opens");
         let first = tap("vx-own-a");
         let a = Ipv4Addr::new(10, 1, 2, 3);
@@ -2568,8 +2569,11 @@ fn a_machines_own_openings_from_published_ports_are_kept_apart() {
         // past the host's record of it goes, and so does an opening nothing
         // answered and a closing one past the host's wait; an open one the
         // record of openings has lately is refreshed and stays.
-        network.own_idle = Duration::from_secs(600);
-        network.own_closing = Duration::from_secs(5);
+        let bounds = crate::OwnBounds {
+            idle: Duration::from_secs(600),
+            closing: Duration::from_secs(5),
+        };
+
         let ago = |seconds: u64| now.saturating_sub(seconds * 1_000_000_000);
         let state = |at: u64, state: u64| maps::own::value(at, state);
         note(
@@ -2618,8 +2622,8 @@ fn a_machines_own_openings_from_published_ports_are_kept_apart() {
                 .insert(&machine, &at, 0)
                 .expect("refused");
         }
-        network.own_swept = None;
-        network.sweep_own_openings().expect("swept");
+
+        crate::sweep_own_openings(&pins, &bounds).expect("swept");
         assert_eq!(
             own(&mut network),
             [
@@ -2658,6 +2662,7 @@ fn a_machines_own_openings_from_published_ports_are_kept_apart() {
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_share_used_by_dials_closed_with_a_fin_comes_back_after_the_hosts_wait() {
     isolated("own-closed", |settings| {
+        let pins = settings.pins.clone();
         let mut network = Network::open(settings).expect("the network opens");
         let machine = [10, 1, 2, 3];
         let share = maps::most::OWN_SHARE;
@@ -2683,9 +2688,12 @@ fn a_share_used_by_dials_closed_with_a_fin_comes_back_after_the_hosts_wait() {
             .expect("the counts")
             .insert(&machine, &share, 0)
             .expect("its share used");
-        network.own_closing = Duration::from_secs(5);
-        network.own_swept = None;
-        network.sweep_own_openings().expect("swept");
+        let bounds = crate::OwnBounds {
+            idle: Duration::from_secs(600),
+            closing: Duration::from_secs(5),
+        };
+
+        crate::sweep_own_openings(&pins, &bounds).expect("swept");
         assert_eq!(
             table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
                 .expect("the own openings")
@@ -2700,6 +2708,44 @@ fn a_share_used_by_dials_closed_with_a_fin_comes_back_after_the_hosts_wait() {
                 .is_err(),
             "the share is the machine's again: its next opening is noted"
         );
+    });
+}
+
+/// What one sweep of a full record of the machines' own openings costs, in
+/// an apply and under the network's lock: a measure, run by hand.
+#[test]
+#[ignore = "a measure, run by hand: needs CAP_NET_ADMIN and CAP_BPF"]
+fn what_a_sweep_of_a_full_record_of_own_openings_costs() {
+    isolated("own-swept", |settings| {
+        let pins = settings.pins.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let now = u64::try_from(crate::system::monotonic().as_nanos()).expect("nanoseconds");
+        let open = maps::own::value(now, maps::own::OPEN);
+        {
+            let mut own = table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings");
+            for at in 0..maps::most::OWN_OPENED {
+                let [a, b, c, d] = at.to_be_bytes();
+                let key = maps::FlowKey {
+                    machine: [10, 1, a, b],
+                    caller: [203, 0, 113, 7],
+                    machine_port: 4001u16.to_be_bytes(),
+                    caller_port: u16::from_be_bytes([c, d]).to_be_bytes(),
+                    protocol: maps::protocol::TCP,
+                    _pad: [0; 3],
+                };
+                own.insert(&key, &open, 0).expect("room");
+            }
+        }
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            crate::sweep_own_openings(&pins, &crate::OwnBounds::of_this_host()).expect("swept");
+            eprintln!(
+                "COSTS a sweep of {} own openings, none gone: {:?}",
+                maps::most::OWN_OPENED,
+                started.elapsed()
+            );
+        }
     });
 }
 

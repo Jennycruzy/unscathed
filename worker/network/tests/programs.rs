@@ -4786,3 +4786,47 @@ fn a_machine_refused_a_noting_leaves_the_guard_to_the_others() {
     );
     dropped(&kernel.sent_by_the_machine(&segment), reason::NOT_OPENED);
 }
+
+/// One machine that dials 70,000 times from its published port, each dial
+/// closed with its FIN, takes no more than its share of the record: another
+/// machine's opening from its own published port is still noted, and the
+/// first is refused once its share is used, nothing of its own dropped.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn one_machine_dialling_from_its_published_port_takes_only_its_share() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    kernel.publish(NEIGHBOUR, PUBLISHED_PORT, protocol::TCP);
+    for dial in 0..70_000u32 {
+        let [_, a, b, c] = dial.to_be_bytes();
+        let far = [198, 51, a, b];
+        let port = 1000 + u16::from(c);
+        for flags in [SYN, ACK | FIN] {
+            let segment = from_machine(
+                SENDER,
+                far,
+                protocol::TCP,
+                &tcp_flagged(PUBLISHED_PORT, port, flags),
+            );
+            into_the_host(&kernel.sent_by_the_machine(&segment));
+        }
+    }
+    assert_eq!(
+        kernel.own_count(SENDER),
+        virtax_network_maps::most::OWN_SHARE
+    );
+    assert!(kernel.refused(SENDER), "refused once its share is used");
+    let opening = from_machine(NEIGHBOUR, OUTSIDE, protocol::TCP, &tcp(PUBLISHED_PORT, 443));
+    let _ = kernel.sent_by_the_neighbour(&opening);
+    assert!(
+        kernel.own_opened(&sent_flow(
+            NEIGHBOUR,
+            PUBLISHED_PORT,
+            OUTSIDE,
+            443,
+            protocol::TCP
+        )),
+        "another machine's opening is still noted"
+    );
+    assert!(!kernel.refused(NEIGHBOUR));
+}

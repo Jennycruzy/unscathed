@@ -250,15 +250,6 @@ pub struct Network {
     /// The machines' ports public ports point at, as the last apply wrote
     /// them to [`names::PUBLISHED`]; none before the first.
     published: Option<HashSet<maps::Published>>,
-    /// When the connections machines opened from published ports were last
-    /// looked at for those idle past the host's own record of them.
-    pub(crate) own_swept: Option<std::time::Instant>,
-    /// How long such a connection may be idle before it is let go: the
-    /// host's own record of an established connection lasts as long.
-    pub(crate) own_idle: std::time::Duration,
-    /// How long one that is closing may stay: the host's own wait for a
-    /// closed connection.
-    pub(crate) own_closing: std::time::Duration,
     /// Whether the next apply walks the answers kept though no port stopped
     /// pointing where it did: the last one removed one.
     walk_again: bool,
@@ -464,9 +455,6 @@ impl Network {
             dropped: Vec::new(),
             pointed: None,
             published: None,
-            own_swept: None,
-            own_idle: established_lasts(),
-            own_closing: closed_lasts(),
             walk_again: false,
             nodes,
             translated: None,
@@ -1098,123 +1086,6 @@ impl Network {
         Ok(())
     }
 
-    /// Lets go, once a minute at most, of the connections machines opened
-    /// from published ports that are gone by the host's own measure: one
-    /// whose opening nothing answered after [`OPENING_LASTS`], one closing
-    /// (a FIN either way) after the host's own wait for a closed connection,
-    /// one open after its record of an established connection, each from its
-    /// last segment (refreshed from the record of openings). Each machine's
-    /// share is counted again, and a machine refused a noting is let be
-    /// judged again once none of what it could not note can still be open.
-    pub(crate) fn sweep_own_openings(&mut self) -> Result<(), Error> {
-        if self
-            .own_swept
-            .is_some_and(|at| at.elapsed() < OWN_SWEPT_EVERY)
-        {
-            return Ok(());
-        }
-        self.own_swept = Some(std::time::Instant::now());
-        let failed = |name| move |source| Error::Map { name, source };
-        let now = nanos(system::monotonic());
-        let own_entries: Vec<(maps::FlowKey, u64)> =
-            table::<maps::FlowKey, u64>(&mut self.ebpf, names::OWN_OPENED)?
-                .iter()
-                .collect::<Result<_, _>>()
-                .map_err(failed(names::OWN_OPENED))?;
-        let mut refreshed = Vec::new();
-        let mut gone = Vec::new();
-        let mut counts: HashMap<Address, u64> = HashMap::new();
-        {
-            let opened = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OPENED)?;
-            for (key, value) in own_entries {
-                let state = value & maps::own::STATE;
-                let at = value & !maps::own::STATE;
-                let last = match opened.get(&key, 0) {
-                    Ok(noted) => noted.max(at),
-                    Err(MapError::KeyNotFound) => at,
-                    Err(source) => return Err(failed(names::OPENED)(source)),
-                };
-                // An opening the machine sent more after was answered: the
-                // record of openings has a segment later than the opening.
-                let state = match state {
-                    maps::own::OPENING if last > at.saturating_add(nanos(ANSWERED_AFTER)) => {
-                        maps::own::OPEN
-                    }
-                    state => state,
-                };
-                let lasts = match state {
-                    maps::own::OPENING => nanos(OPENING_LASTS),
-                    maps::own::CLOSING => nanos(self.own_closing),
-                    _ => nanos(self.own_idle),
-                };
-                if now.saturating_sub(last) >= lasts {
-                    gone.push(key);
-                    continue;
-                }
-                *counts.entry(key.machine).or_default() += 1;
-                if last > at || state != value & maps::own::STATE {
-                    refreshed.push((key, maps::own::value(last, state)));
-                }
-            }
-        }
-        let mut own = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OWN_OPENED)?;
-        for (key, value) in &refreshed {
-            match own.insert(key, value, BPF_EXIST) {
-                Ok(()) => {}
-                Err(error) if absent(&error) => {}
-                Err(source) => return Err(failed(names::OWN_OPENED)(source)),
-            }
-        }
-        for key in &gone {
-            match own.remove(key) {
-                Ok(()) => {}
-                Err(error) if absent(&error) => {}
-                Err(source) => return Err(failed(names::OWN_OPENED)(source)),
-            }
-        }
-        let mut count = table::<Address, u64>(&mut self.ebpf, names::OWN_COUNT)?;
-        let counted: Vec<Address> = count
-            .keys()
-            .collect::<Result<_, _>>()
-            .map_err(failed(names::OWN_COUNT))?;
-        for machine in counted
-            .iter()
-            .filter(|machine| !counts.contains_key(*machine))
-        {
-            match count.remove(machine) {
-                Ok(()) => {}
-                Err(error) if absent(&error) => {}
-                Err(source) => return Err(failed(names::OWN_COUNT)(source)),
-            }
-        }
-        for (machine, held) in &counts {
-            count
-                .insert(machine, held, 0)
-                .map_err(failed(names::OWN_COUNT))?;
-        }
-        let mut refused = table::<Address, u64>(&mut self.ebpf, names::OWN_REFUSED)?;
-        let lately: Vec<(Address, u64)> = refused
-            .iter()
-            .collect::<Result<_, _>>()
-            .map_err(failed(names::OWN_REFUSED))?;
-        for (machine, at) in lately {
-            if now.saturating_sub(at) >= nanos(self.own_idle) {
-                match refused.remove(&machine) {
-                    Ok(()) => {}
-                    Err(error) if absent(&error) => {}
-                    Err(source) => return Err(failed(names::OWN_REFUSED)(source)),
-                }
-            }
-        }
-        if !gone.is_empty() {
-            info!(
-                gone = gone.len(),
-                "connections machines opened from published ports, gone by the host's own measure, are let go"
-            );
-        }
-        Ok(())
-    }
-
     /// Forgets every flow's answers kept under a public address outside this
     /// worker's ranges whose answers leave from it, and says how many: the
     /// map outlives the program, and the ranges may have shrunk since.
@@ -1670,10 +1541,7 @@ impl Network {
         // First, and its failure told only once the rest is applied: it
         // depends on nothing else here, and no failure elsewhere skips it.
         let published = self.keep_published(&routes.replies);
-        let pointed = self
-            .keep_pointed(&routes.replies)
-            .and(published)
-            .and_then(|()| self.sweep_own_openings());
+        let pointed = self.keep_pointed(&routes.replies).and(published);
         self.links_unwritten = match self.keep_the_links() {
             Ok(()) => false,
             Err(error) => {
@@ -2554,10 +2422,6 @@ fn pinned_meanwhile(error: &MapError) -> bool {
 /// new one.
 const BPF_EXIST: u64 = 2;
 
-/// How often the connections machines opened from published ports are
-/// looked at for those long idle.
-const OWN_SWEPT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// How long the host keeps its own record of an established connection
 /// that passes nothing (the kernel's, 5 days unless its operator said
 /// otherwise): past it a connection a machine opened is gone on the host
@@ -2570,6 +2434,134 @@ fn established_lasts() -> std::time::Duration {
             std::time::Duration::from_secs(5 * 24 * 3600),
             std::time::Duration::from_secs,
         )
+}
+
+/// How long the host keeps what it knows of a connection a machine opened:
+/// an established one that passes nothing, and one closed by a FIN.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnBounds {
+    pub idle: std::time::Duration,
+    pub closing: std::time::Duration,
+}
+
+impl OwnBounds {
+    /// This host's own: its kernel's record of a connection.
+    pub fn of_this_host() -> Self {
+        Self {
+            idle: established_lasts(),
+            closing: closed_lasts(),
+        }
+    }
+}
+
+fn pinned_table<K: Pod, V: Pod>(
+    pins: &Path,
+    name: &'static str,
+) -> Result<Table<MapData, K, V>, Error> {
+    let failed = |source| Error::Map { name, source };
+    let data = MapData::from_pin(pins.join(name)).map_err(failed)?;
+    let map = aya::maps::Map::from_map_data(data).map_err(failed)?;
+    Table::try_from(map).map_err(failed)
+}
+
+/// Lets go of the connections machines opened from published ports that
+/// are gone by the host's own measure, `bounds`: one whose opening nothing
+/// answered after [`OPENING_LASTS`], one closing (the machine's FIN) after
+/// the host's wait for a closed connection, one open after its record of an
+/// established connection, each from its last segment (refreshed from the
+/// record of openings). Each machine's share is counted again, and a
+/// machine refused a noting is judged again once none of what it could not
+/// note can still be open. On the maps where `pins` has them and with no
+/// lock, as the walk of connections is: the programs write them meanwhile,
+/// and so may an apply; each write here is of one entry, an update only of
+/// one there. Says how many went.
+pub fn sweep_own_openings(pins: &Path, bounds: &OwnBounds) -> Result<usize, Error> {
+    let failed = |name| move |source| Error::Map { name, source };
+    let now = nanos(system::monotonic());
+    let mut own: Table<MapData, maps::FlowKey, u64> = pinned_table(pins, names::OWN_OPENED)?;
+    let opened: Table<MapData, maps::FlowKey, u64> = pinned_table(pins, names::OPENED)?;
+    let own_entries: Vec<(maps::FlowKey, u64)> = own
+        .iter()
+        .filter(|entry| !matches!(entry, Err(MapError::KeyNotFound)))
+        .collect::<Result<_, _>>()
+        .map_err(failed(names::OWN_OPENED))?;
+    let mut gone = 0usize;
+    let mut counts: HashMap<Address, u64> = HashMap::new();
+    for (key, value) in own_entries {
+        let state = value & maps::own::STATE;
+        let at = value & !maps::own::STATE;
+        let last = match opened.get(&key, 0) {
+            Ok(noted) => noted.max(at),
+            Err(error) if absent(&error) => at,
+            Err(source) => return Err(failed(names::OPENED)(source)),
+        };
+        // An opening the machine sent more after was answered: the record
+        // of openings has a segment later than the opening.
+        let now_state = match state {
+            maps::own::OPENING if last > at.saturating_add(nanos(ANSWERED_AFTER)) => {
+                maps::own::OPEN
+            }
+            state => state,
+        };
+        let lasts = match now_state {
+            maps::own::OPENING => nanos(OPENING_LASTS),
+            maps::own::CLOSING => nanos(bounds.closing),
+            _ => nanos(bounds.idle),
+        };
+        if now.saturating_sub(last) >= lasts {
+            match own.remove(&key) {
+                Ok(()) => gone += 1,
+                Err(error) if absent(&error) => {}
+                Err(source) => return Err(failed(names::OWN_OPENED)(source)),
+            }
+            continue;
+        }
+        *counts.entry(key.machine).or_default() += 1;
+        if last > at || now_state != state {
+            match own.insert(&key, &maps::own::value(last, now_state), BPF_EXIST) {
+                Ok(()) => {}
+                Err(error) if absent(&error) => {}
+                Err(source) => return Err(failed(names::OWN_OPENED)(source)),
+            }
+        }
+    }
+    let mut count: Table<MapData, Address, u64> = pinned_table(pins, names::OWN_COUNT)?;
+    let counted: Vec<Address> = count
+        .keys()
+        .filter(|key| !matches!(key, Err(MapError::KeyNotFound)))
+        .collect::<Result<_, _>>()
+        .map_err(failed(names::OWN_COUNT))?;
+    for machine in counted
+        .iter()
+        .filter(|machine| !counts.contains_key(*machine))
+    {
+        match count.remove(machine) {
+            Ok(()) => {}
+            Err(error) if absent(&error) => {}
+            Err(source) => return Err(failed(names::OWN_COUNT)(source)),
+        }
+    }
+    for (machine, held) in &counts {
+        count
+            .insert(machine, held, 0)
+            .map_err(failed(names::OWN_COUNT))?;
+    }
+    let mut refused: Table<MapData, Address, u64> = pinned_table(pins, names::OWN_REFUSED)?;
+    let lately: Vec<(Address, u64)> = refused
+        .iter()
+        .filter(|entry| !matches!(entry, Err(MapError::KeyNotFound)))
+        .collect::<Result<_, _>>()
+        .map_err(failed(names::OWN_REFUSED))?;
+    for (machine, at) in lately {
+        if now.saturating_sub(at) >= nanos(bounds.idle) {
+            match refused.remove(&machine) {
+                Ok(()) => {}
+                Err(error) if absent(&error) => {}
+                Err(source) => return Err(failed(names::OWN_REFUSED)(source)),
+            }
+        }
+    }
+    Ok(gone)
 }
 
 /// Whether a map's answer says the key is not there: aya says it either way.

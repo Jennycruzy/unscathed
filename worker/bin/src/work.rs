@@ -1104,6 +1104,9 @@ struct Shared<C, P> {
     in_background: Mutex<BTreeSet<Background>>,
     /// When the host's outside table was last looked at.
     outside_looked: Mutex<Option<Instant>>,
+    /// When the connections machines opened from published ports were last
+    /// looked at for those gone by the host's own measure.
+    own_swept: Mutex<Option<Instant>>,
     /// Whether the last look could not read the table back: said once,
     /// until a look reads it again.
     outside_unread: AtomicBool,
@@ -2139,6 +2142,35 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// network's lock, the host is asked with no lock held, and the lock is
     /// taken again only to write the table again when something else on
     /// the host wiped it, which it says.
+    /// Lets go, once a minute at most and with no lock on the network, of
+    /// the connections machines opened from published ports that are gone
+    /// by the host's own measure ([`virtax_network::sweep_own_openings`]):
+    /// a full record takes most of a second to walk.
+    fn sweep_own_openings(&self) {
+        let Some((_, pins)) = &self.to_forget else {
+            return;
+        };
+        {
+            let mut swept = lock(&self.own_swept);
+            if swept.is_some_and(|at| at.elapsed() < OWN_SWEPT_EVERY) {
+                return;
+            }
+            *swept = Some(Instant::now());
+        }
+        let began = Instant::now();
+        match virtax_network::sweep_own_openings(pins, &virtax_network::OwnBounds::of_this_host()) {
+            Ok(0) => {}
+            Ok(gone) => tracing::info!(
+                gone,
+                took_ms = began.elapsed().as_millis(),
+                "connections machines opened from published ports, gone by the host's own measure, are let go"
+            ),
+            Err(error) => tracing::warn!(
+                "the connections machines opened from published ports are not looked at: tried again in a minute: {error:#}"
+            ),
+        }
+    }
+
     fn look_at_the_host(&self) {
         let Some(network) = &self.parts.network else {
             return;
@@ -2420,8 +2452,13 @@ enum Background {
     GiveUpUnused,
     SweepLeftOver,
     ForgetConnections,
+    SweepOwnOpenings,
     LookAtTheHost,
 }
+
+/// How often the connections machines opened from published ports are
+/// looked at for those gone: the walk reads every one of them.
+const OWN_SWEPT_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the host's outside table is read back: what something else on
 /// the host wiped is written again within this, at the cost of one nft run.
@@ -3763,6 +3800,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 in_background: Mutex::default(),
                 outside_looked: Mutex::default(),
+                own_swept: Mutex::default(),
                 outside_unread: AtomicBool::new(false),
                 routed: Mutex::default(),
                 speaker: None,
@@ -5424,6 +5462,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.route();
         self.shared
             .in_the_background(Background::ForgetConnections, Shared::forget_connections);
+        self.shared
+            .in_the_background(Background::SweepOwnOpenings, Shared::sweep_own_openings);
         if ticked {
             self.shared
                 .in_the_background(Background::LookAtTheHost, Shared::look_at_the_host);
