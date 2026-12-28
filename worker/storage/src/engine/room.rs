@@ -242,6 +242,29 @@ impl Engine {
         deleted(&[away])
     }
 
+    /// Sets the dir of `layer`, given up here, aside among those dropped,
+    /// to be deleted once nothing of the layer runs: none when it cannot be
+    /// set aside (it is then removed where it is).
+    pub(super) fn set_dir_aside(&self, layer: &Layer) -> Option<PathBuf> {
+        static ASIDE: AtomicU64 = AtomicU64::new(0);
+        let path = layer.store.dir();
+        let away = self.dropped_dir().join(format!(
+            "given-up-{}-{}",
+            ASIDE.fetch_add(1, Ordering::Relaxed),
+            path.file_name()
+                .and_then(|file| file.to_str())
+                .unwrap_or("layer")
+        ));
+        match fs::create_dir_all(self.dropped_dir()).and_then(|()| fs::rename(path, &away)) {
+            Ok(()) => Some(away),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.exists() => None,
+            Err(error) => {
+                tracing::warn!(layer = %layer.name, %error, "a given-up layer's dir was not set aside; it is removed where it is");
+                None
+            }
+        }
+    }
+
     fn drop_open(layer: &Arc<Layer>) -> u64 {
         let Some(to) = layer.droppable_to() else {
             return 0;

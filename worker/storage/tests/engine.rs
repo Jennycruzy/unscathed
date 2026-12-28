@@ -5418,6 +5418,9 @@ mod warm_bench;
 #[path = "engine/claims.rs"]
 mod claims;
 
+#[path = "engine/given_up.rs"]
+mod given_up;
+
 #[path = "engine/seen_named.rs"]
 mod seen_named;
 
