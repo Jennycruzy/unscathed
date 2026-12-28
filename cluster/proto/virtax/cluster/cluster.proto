@@ -97,6 +97,10 @@ message Member {
   // From rules 14, for a worker that is draining: what its drain still
   // waits for, worked out by control when it answers; never in the record.
   optional Holding holding = 24;
+  // From rules 14, of a worker that puts memory away: the bytes of its
+  // memory it lets its machines hold, as it last said. The record's own:
+  // control answers no caller with it.
+  optional uint64 memory_kept = 25;
 }
 
 message Holding {

@@ -142,6 +142,9 @@ fn answered(
     mut member: Member,
 ) -> Member {
     member.held = held;
+    // What a worker lets its machines hold is the record's own, for placing
+    // them: no caller is answered with it.
+    member.memory_kept = None;
     member.holding = virtax_cluster::apply::holding(state, member_name(&member));
     gives_said(&mut member);
     member

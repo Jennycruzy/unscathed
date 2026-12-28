@@ -19,6 +19,7 @@ fn a_worker(membership: cluster::Membership) -> cluster::Member {
     cluster::Member {
         has: None,
         endpoint: None,
+        memory_kept: None,
         holding: Some(cluster::Holding {
             disks: vec!["dsk-a".into()],
             arriving: vec!["mch-1".into()],

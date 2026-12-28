@@ -417,6 +417,28 @@ fn a_small_figure_of_a_large_disk_is_recorded_on_its_own_scale_and_cleared_when_
     );
 }
 
+/// What a worker that puts memory away lets its machines hold is told from
+/// the fourteenth rules, when it moved, and never below them, where the
+/// record could not keep it and would be told it at every report.
+#[test]
+fn what_a_worker_lets_its_machines_hold_is_told_from_the_fourteenth_rules_when_it_moves() {
+    let said = crate::proto::Usage {
+        memory_kept: Some(100 * GIB),
+        ..usage(None)
+    };
+    let told = |member: &crate::proto::Member, fourteenth| {
+        capacity_told_at(member, None, &Default::default(), "w", &said, fourteenth)
+            .and_then(|capacity| capacity.memory_kept)
+    };
+    assert_eq!(told(&member(None), false), None, "below the fourteenth");
+    assert_eq!(told(&member(None), true), Some(100 * GIB), "from it");
+    let kept = crate::proto::Member {
+        memory_kept: Some(100 * GIB),
+        ..member(None)
+    };
+    assert_eq!(told(&kept, true), None, "once recorded, not again");
+}
+
 /// Whether a worker of `total` bytes whose memory in use moved by `by`
 /// from 1 GiB has it recorded again.
 fn recorded_after(total: u64, by: u64) -> bool {
