@@ -377,4 +377,90 @@ fn a_raise_into_the_fourteenth_waits_while_a_live_node_that_is_no_member_holds_a
         Some(15),
         "past the fourteenth, nothing is freed by a raise"
     );
+    assert_eq!(
+        super::raise_to(&holding(12), Some(15), &live),
+        None,
+        "a raise from below the fourteenth to past it is held back too"
+    );
+    assert_eq!(
+        super::holders_no_member(&state),
+        std::collections::BTreeMap::from([(
+            String::from("ingress-7"),
+            vec![String::from("203.0.113.9")]
+        )]),
+        "what the raise frees, heard of late or not"
+    );
+}
+
+/// The leader's look at a raise into the fourteenth rules: with no time to
+/// wait asked, a leader that has just begun to watch does not raise until it
+/// has heard every node for the window; a live node that is no member and
+/// holds an address holds the raise back, and the watch begins again once it
+/// holds none.
+#[test]
+fn a_raise_into_the_fourteenth_waits_to_hear_every_node_and_starts_again_once_held() {
+    let begun = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let at = |seconds: u64| {
+        (
+            begun + Duration::from_secs(seconds),
+            wall + Duration::from_secs(seconds),
+        )
+    };
+    let heard = super::heard_within(Duration::from_secs(10));
+    assert_eq!(
+        heard,
+        Duration::from_secs(30),
+        "never less than three reports"
+    );
+    let state = holding(13);
+    let none = std::collections::BTreeMap::new();
+    let live = std::collections::BTreeMap::from([(
+        String::from("ingress-7"),
+        vec![String::from("203.0.113.9")],
+    )]);
+    let look = |before, now: (Instant, SystemTime), holders| {
+        super::look(
+            before,
+            now.0,
+            true,
+            &state,
+            Some(14),
+            holders,
+            now,
+            Duration::ZERO,
+            heard,
+        )
+    };
+    let (watched, raised) = look(None, at(0), &none);
+    assert_eq!(
+        raised, None,
+        "a leader that has just begun to watch has heard no one yet"
+    );
+    let (watched, raised) = look(watched, at(29), &none);
+    assert_eq!(raised, None);
+    let (held, raised) = look(watched, at(31), &live);
+    assert_eq!((held, raised), (None, None), "a live holder holds it back");
+    let (watched, raised) = look(held, at(40), &none);
+    assert_eq!(raised, None, "the watch begins again once none holds");
+    assert_eq!(watched.map(|watched| watched.since), Some(at(40).0));
+    let (_, raised) = look(watched, at(71), &none);
+    assert_eq!(raised, Some(14));
+    let below = holding(12);
+    let (_, raised) = super::look(
+        None,
+        at(0).0,
+        true,
+        &below,
+        Some(13),
+        &live,
+        at(0),
+        Duration::ZERO,
+        heard,
+    );
+    assert_eq!(
+        raised,
+        Some(13),
+        "a raise below the fourteenth waits as before"
+    );
 }

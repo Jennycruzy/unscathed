@@ -1203,7 +1203,12 @@ impl Nodes {
         }
         said.insert(node.to_owned(), now);
         let addresses: Vec<&str> = held.iter().map(|one| one.address.as_str()).collect();
-        tracing::warn!(node, addresses = addresses.join(", "), "{}", NOT_A_MEMBER);
+        tracing::warn!(
+            node,
+            addresses = addresses.join(", "),
+            "{}",
+            NOT_A_MEMBER
+        );
     }
 
     fn told_applies(&self, from: &str, applies: Option<crate::proto::Applies>) {

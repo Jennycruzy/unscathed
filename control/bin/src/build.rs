@@ -162,22 +162,29 @@ pub fn live_holders(
     now: Instant,
     within: Duration,
 ) -> BTreeMap<String, Vec<String>> {
+    let mut holders = holders_no_member(state);
+    holders.retain(|node, _| {
+        seen.get(node)
+            .is_some_and(|at| now.saturating_duration_since(*at) <= within)
+    });
+    holders
+}
+
+/// Every node that holds an address of a range and is neither a member nor a
+/// control node the cluster knows, heard of late or not: what a raise into
+/// the fourteenth rules frees. Each with the addresses it holds.
+pub fn holders_no_member(state: &State) -> BTreeMap<String, Vec<String>> {
     let known = |node: &String| {
         state.table::<Members>().get(node).is_some()
             || state.table::<ControlBuilds>().get(node).is_some()
     };
     let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for range in state.table::<Ranges>().in_order() {
-        for held in &range.held {
-            let alive = seen
-                .get(&held.by)
-                .is_some_and(|at| now.saturating_duration_since(*at) <= within);
-            if alive && !known(&held.by) {
-                holders
-                    .entry(held.by.clone())
-                    .or_default()
-                    .push(held.address.clone());
-            }
+        for held in range.held.iter().filter(|held| !known(&held.by)) {
+            holders
+                .entry(held.by.clone())
+                .or_default()
+                .push(held.address.clone());
         }
     }
     holders
@@ -190,22 +197,74 @@ pub fn raise_to(
     to: Option<u32>,
     holders: &BTreeMap<String, Vec<String>>,
 ) -> Option<u32> {
-    let into_the_fourteenth = to.is_some_and(|to| {
-        !virtax_cluster::rules::fourteenth(state) && virtax_cluster::rules::fourteenth_number(to)
-    });
+    let into_the_fourteenth = to.is_some_and(|to| into_the_fourteenth(state, to));
     to.filter(|_| !into_the_fourteenth || holders.is_empty())
 }
 
 /// The live holders of `cluster`'s state that are no members, as
 /// [`live_holders`] finds them from what the cluster has seen.
-fn holders_of(cluster: &Cluster, state: &State) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn holders_of(cluster: &Cluster, state: &State) -> BTreeMap<String, Vec<String>> {
     let seen = cluster
         .seen()
         .lock()
         .map(|seen| seen.clone())
         .unwrap_or_default();
-    let within = Duration::from_secs(cluster.common().dead_after.0);
+    let within = heard_within(Duration::from_secs(cluster.common().dead_after.0));
     live_holders(state, &seen, Instant::now(), within)
+}
+
+/// How often an ingress node says `here` (the ingress's `report::EVERY`).
+const INGRESS_REPORTS_EVERY: Duration = Duration::from_secs(10);
+
+/// How long since a node's last `here` the leader takes it to be there, for
+/// a raise into the fourteenth rules: the configuration's `dead_after`, and
+/// never less than three of an ingress's reports, so that a live node is not
+/// taken for gone between two reports, nor after one lost.
+pub fn heard_within(dead_after: Duration) -> Duration {
+    dead_after.max(3 * INGRESS_REPORTS_EVERY)
+}
+
+/// How long the leader watches newer rules every node can apply before it
+/// raises to `to`: `after`, and for a raise into the fourteenth rules never
+/// less than `heard`, so that a leader that has just begun to lead has heard
+/// every node there before it judges which hold addresses.
+pub fn wait_before(state: &State, to: u32, after: Duration, heard: Duration) -> Duration {
+    match into_the_fourteenth(state, to) {
+        true => after.max(heard),
+        false => after,
+    }
+}
+
+/// Whether a raise of `state` to `to` crosses into the fourteenth rules.
+pub fn into_the_fourteenth(state: &State, to: u32) -> bool {
+    !virtax_cluster::rules::fourteenth(state) && virtax_cluster::rules::fourteenth_number(to)
+}
+
+/// One look of the leader's raise loop at what it read at `read`: the rules
+/// `raisable` all nodes can apply, held back by `holders` as [`raise_to`]
+/// holds them, watched for [`wait_before`] as [`looked_after`] watches them.
+/// The watch after the look, and the rules to raise to now, if any. A node
+/// that begins to hold at the thirteenth between this look and the raise's
+/// apply, one commit, is freed by the raise as any holder that is no member.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one look takes what the loop read and its clocks"
+)]
+pub fn look(
+    before: Option<Watched>,
+    read: Instant,
+    leading: bool,
+    state: &State,
+    raisable: Option<u32>,
+    holders: &BTreeMap<String, Vec<String>>,
+    now: (Instant, SystemTime),
+    after: Duration,
+    heard: Duration,
+) -> (Option<Watched>, Option<u32>) {
+    let to = raise_to(state, raisable, holders);
+    let wait = to.map_or(after, |to| wait_before(state, to, after, heard));
+    let (next, due) = looked_after(before, read, leading, to, now.0, now.1, wait);
+    (next, to.filter(|_| due))
 }
 
 /// Says, at warn, each node that holds the raise into the fourteenth rules
@@ -259,7 +318,13 @@ pub fn due_here(cluster: &Cluster, raise: &Watch) -> Option<(u32, SystemTime)> {
         .collect();
     let to = virtax_cluster::rules::raisable(&state, &controls);
     let to = raise_to(&state, to, &holders_of(cluster, &state))?;
-    let after = Duration::from_secs(cluster.common().raise_after.0);
+    let heard = heard_within(Duration::from_secs(cluster.common().dead_after.0));
+    let after = wait_before(
+        &state,
+        to,
+        Duration::from_secs(cluster.common().raise_after.0),
+        heard,
+    );
     let due = raise.due_or_begin(to, after, Instant::now(), SystemTime::now(), |to, due| {
         cluster.say_raise_due(Some((to, due)));
     });
@@ -329,42 +394,58 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             true => say_holders(&mut said, &holders, Instant::now()),
             false => said.clear(),
         }
-        let to = raise_to(&state, to, &holders);
-        let now = {
+        let heard = heard_within(Duration::from_secs(api.cluster.common().dead_after.0));
+        let raised = {
             let mut watched = api.raise.0.lock().unwrap_or_else(PoisonError::into_inner);
             let before = *watched;
-            let (next, now) = looked_after(
+            let (next, raised) = look(
                 before,
                 read,
                 leading,
+                &state,
                 to,
-                Instant::now(),
-                SystemTime::now(),
+                &holders,
+                (Instant::now(), SystemTime::now()),
                 after,
+                heard,
             );
+            let wait = |to: u32| wait_before(&state, to, after, heard);
             if let Some(next) = next
                 && before.is_none_or(|before| before.since != next.since)
             {
-                begins(next.to, after);
+                begins(next.to, wait(next.to));
             }
             if before.is_some() && next.is_none() {
                 tracing::info!("the time before a raise of the rules starts again");
             }
             *watched = next;
             api.cluster
-                .say_raise_due(next.map(|next| (next.to, next.wall + after)));
-            now
+                .say_raise_due(next.map(|next| (next.to, next.wall + wait(next.to))));
+            raised
         };
-        let Some(to) = to.filter(|_| now) else {
+        let Some(to) = raised else {
             continue;
         };
         let agreed = virtax_cluster::rules_of(&state);
         let judged = api.judged_at_the_raise(&state, to);
+        let freed = match into_the_fourteenth(&state, to) {
+            true => holders_no_member(&state),
+            false => BTreeMap::new(),
+        };
         match api
             .propose::<Noted>(Change::RaiseRules(RaiseRules { to, judged }))
             .await
         {
-            Ok(_) => tracing::info!(from = agreed, to, "the cluster's rules are raised"),
+            Ok(_) => {
+                tracing::info!(from = agreed, to, "the cluster's rules are raised");
+                for (node, addresses) in &freed {
+                    tracing::warn!(
+                        node,
+                        addresses = addresses.join(", "),
+                        "at the raise to rules 14 the addresses of this node are held by none: it is not a member, and was not heard from within the time the raise waits for"
+                    );
+                }
+            }
             Err(status) => tracing::warn!(%status, to, "the cluster's rules are not raised yet"),
         }
     }
