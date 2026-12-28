@@ -119,6 +119,7 @@ pub struct Cluster {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    reached: proposer::Reached,
     helds: Helds,
     said: Said,
     has_heard: proposer::HasHeard,
@@ -236,6 +237,7 @@ impl Cluster {
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
+            reached: proposer::Reached::default(),
             helds: Helds::default(),
             said: Said::default(),
             has_heard: proposer::HasHeard::default(),
@@ -317,6 +319,7 @@ impl Cluster {
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
+            reached: proposer::Reached::default(),
             helds: Helds::default(),
             said: Said::default(),
             has_heard: proposer::HasHeard::default(),
@@ -547,6 +550,12 @@ impl Cluster {
 
     pub fn seen(&self) -> &Seen {
         &self.seen
+    }
+
+    /// Where each node's `here` last came from, and the address it says it
+    /// sent it from.
+    pub fn reached(&self) -> &proposer::Reached {
+        &self.reached
     }
 
     pub fn leader(&self) -> Option<&Control> {

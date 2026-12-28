@@ -28,7 +28,23 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
         held: None,
         applies: Some(virtax_cluster::APPLIES),
         size: virtax_cluster::host_size(),
+        sent_from: None,
     }
+}
+
+/// The address this host sends to `at`'s `port` from, as its own routes
+/// pick it: a socket connected to it, which sends nothing, says its own end.
+/// The control node compares it with what arrives, before the raise into
+/// rules 14. None when `at` does not resolve.
+async fn sent_from(at: &str, port: u16) -> Option<String> {
+    let to = tokio::net::lookup_host((at, port)).await.ok()?.min()?;
+    let here: std::net::SocketAddr = match to {
+        std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let socket = tokio::net::UdpSocket::bind(here).await.ok()?;
+    socket.connect(to).await.ok()?;
+    Some(socket.local_addr().ok()?.ip().to_canonical().to_string())
 }
 
 /// Tells every control node, each `every`, that this ingress node is here:
@@ -68,9 +84,14 @@ pub async fn report(
         while sending.try_join_next().is_some() {}
         request.held = held();
         for (control, client) in &clients {
-            let (name, mut client, request) =
-                (control.name.clone(), client.clone(), request.clone());
+            let (name, at, mut client, mut request) = (
+                control.name.clone(),
+                control.at.to_string(),
+                client.clone(),
+                request.clone(),
+            );
             sending.spawn(async move {
+                request.sent_from = sent_from(&at, ports::NODES).await;
                 match tokio::time::timeout(PATIENCE, client.here(request)).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(status)) => {

@@ -91,8 +91,18 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
             applies: Some(virtax_cluster::APPLIES),
             size: virtax_cluster::host_size(),
             has: Some(virtax_cluster::host_has()),
+            sent_from: report.sent_from.clone(),
             ..Default::default()
         }
+    );
+    assert!(
+        report
+            .sent_from
+            .as_deref()
+            .and_then(|said| said.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|said| said.is_loopback()),
+        "it says the address it sends from: {:?}",
+        report.sent_from
     );
     assert!(
         report

@@ -661,3 +661,56 @@ async fn a_change_put_to_the_others_as_they_go_is_answered_unknown_and_made_at_m
         control.stop().await;
     }
 }
+
+/// A control node keeps, for each node that says `here`, the address the
+/// call arrived from and the one the node says it sent it from: what the
+/// leader compares before a raise into the fourteenth rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_node_keeps_where_each_here_came_from_and_where_it_was_said_to() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = one_control(42);
+    let stop = CancellationToken::new();
+    let control = up(&common, 0, at(42).into(), keep.path(), &stop).await;
+    leading(&[&control]).await;
+    let endpoint =
+        tonic::transport::Channel::from_shared(format!("http://{}:{}", at(42), ports::NODES))
+            .expect("an address");
+    let channel = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match endpoint.connect().await {
+                Ok(channel) => return channel,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("the control node serves its nodes");
+    let mut nodes = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+        channel,
+        virtax_cluster::proof::NodeProof::new(Some(&common.node_key))
+            .expect("a key a call can carry")
+            .carry(),
+    );
+    nodes
+        .here(virtax_cluster::proto::HereRequest {
+            from: String::from("ingress-0"),
+            sent_from: Some(String::from("192.0.2.7")),
+            ..Default::default()
+        })
+        .await
+        .expect("taken");
+    let reach = control
+        .reached()
+        .lock()
+        .expect("not poisoned")
+        .get("ingress-0")
+        .copied()
+        .expect("kept");
+    assert!(reach.arrived.is_loopback(), "{reach:?}");
+    assert_eq!(
+        reach.sent_from,
+        Some("192.0.2.7".parse().expect("an address"))
+    );
+    stop.cancel();
+    control.stop().await;
+}
