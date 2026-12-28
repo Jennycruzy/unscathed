@@ -151,13 +151,19 @@ fn proving(
 }
 
 async fn run(flags: Flags, tried: Option<std::ffi::OsString>, read: Read) -> anyhow::Result<()> {
+    let vouch = match &read {
+        Read::Full(configuration) => Some(virtax_cluster::proof::Vouch::new(
+            &configuration.common.node_key,
+        )),
+        Read::Nothing | Read::Tried(_) => None,
+    };
     let proving = proving(tried, read, flags.config.as_deref())?;
     let control = flags
         .control
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("--control names the cluster's API"))?;
     let services = virtax_client::reach(control, None).await?;
-    let console = virtax_console::console(Api::new(services.route()), proving);
+    let console = virtax_console::console(Api::new(services.route()).vouching(vouch), proving);
     let stop = virtax_program::stop_on_signals()?;
     let listener = tokio::net::TcpListener::bind(flags.listen).await?;
     tracing::info!(at = %flags.listen, "listening");

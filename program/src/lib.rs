@@ -23,6 +23,7 @@ pub use virtax_guest_program::{failure, failure_detail, logs, unix_channel};
 #[cfg(windows)]
 pub use windows::logs;
 
+pub mod carried;
 #[cfg(any(windows, test))]
 mod status;
 #[cfg(windows)]

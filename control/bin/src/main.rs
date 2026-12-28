@@ -14,6 +14,7 @@ mod acme;
 mod answered;
 mod api;
 mod build;
+mod by_address;
 mod certificate;
 mod channels;
 mod cluster;
@@ -235,6 +236,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
             signing::ISSUER_NOT_HTTPS
         );
     }
+    let vouch = virtax_cluster::proof::Vouch::new(&common.node_key);
     let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
     let nodes = cluster.nodes();
@@ -333,14 +335,35 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     };
     let api_at = SocketAddr::new(own.listen, virtax_control_api::PORT);
     let api_also = own.api_listen.filter(|at| *at != api_at);
+    // A connection an ingress node carries names its caller in a header,
+    // believed only with what a node of the cluster says of it.
+    let believe: virtax_program::carried::Believe =
+        Arc::new(move |named: &virtax_program::carried::Named, said: &[u8]| {
+            let carried = virtax_cluster::proof::Vouched::Carried {
+                caller: named.caller,
+                called: named.called,
+                from: named.from,
+                to: named.to,
+            };
+            vouch.holds(&carried, said, std::time::SystemTime::now())
+        });
     let served = tokio::try_join!(
-        virtax_program::serve_tcp_within(api_server(), api_at, stop.clone(), STOPPING),
+        virtax_program::carried::serve_carried_within(
+            api_server(),
+            api_at,
+            believe.clone(),
+            stop.clone(),
+            STOPPING
+        ),
         {
             let (also, stop) = (api_also.map(|at| (api_server(), at)), stop.clone());
             async move {
                 match also {
                     Some((server, at)) => {
-                        virtax_program::serve_tcp_within(server, at, stop, STOPPING).await
+                        virtax_program::carried::serve_carried_within(
+                            server, at, believe, stop, STOPPING,
+                        )
+                        .await
                     }
                     None => Ok(()),
                 }

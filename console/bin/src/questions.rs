@@ -22,10 +22,17 @@ struct SignedIn {
     answer: String,
 }
 
+/// The browser asking, as the ingress node that carried its request names it:
+/// the last of X-Forwarded-For, which the ingress node writes itself.
+fn browser(headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    let forwarded = headers.get("x-forwarded-for")?.to_str().ok()?;
+    forwarded.rsplit(',').next()?.trim().parse().ok()
+}
+
 pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Response {
     let begun = match console
         .api
-        .call(Asked::own(Own::Begin, json!({})), None)
+        .call_for(Asked::own(Own::Begin, json!({})), None, browser(&headers))
         .await
     {
         Ok(begun) => begun,

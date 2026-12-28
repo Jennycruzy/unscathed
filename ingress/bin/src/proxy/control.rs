@@ -6,6 +6,7 @@ use tokio::time::Instant;
 use virtax_cluster::{Control, raft};
 
 use super::machine::{self, Preface, Unanswered};
+use super::preface::Ends;
 
 pub const API: u16 = 7400;
 pub const CONSOLE: u16 = 7480;
@@ -17,11 +18,36 @@ const AGAIN: Duration = Duration::from_millis(250);
 pub struct Controls {
     all: Vec<Control>,
     leading: watch::Receiver<Option<u64>>,
+    vouch: Option<virtax_cluster::proof::Vouch>,
 }
 
 impl Controls {
     pub fn new(all: Vec<Control>, leading: watch::Receiver<Option<u64>>) -> Self {
-        Self { all, leading }
+        Self {
+            all,
+            leading,
+            vouch: None,
+        }
+    }
+
+    /// These control nodes, told who a caller is by what `vouch` says of it.
+    pub fn vouching(self, vouch: virtax_cluster::proof::Vouch) -> Self {
+        Self {
+            vouch: Some(vouch),
+            ..self
+        }
+    }
+
+    /// Dials a control node's API for a caller's connection: by the
+    /// fourteenth rules or newer (`carried`) it opens with a header naming
+    /// the caller, and what this node says of it.
+    pub async fn dial_api(&self, ends: Ends, carried: bool) -> Result<TcpStream, Unanswered> {
+        let vouched = self
+            .vouch
+            .as_ref()
+            .filter(|_| carried)
+            .map(|vouch| (ends, vouch));
+        self.dialled(API, vouched).await
     }
 
     pub fn in_order(&self) -> Vec<&Control> {
@@ -34,6 +60,14 @@ impl Controls {
     }
 
     pub async fn dial(&self, port: u16) -> Result<TcpStream, Unanswered> {
+        self.dialled(port, None).await
+    }
+
+    async fn dialled(
+        &self,
+        port: u16,
+        vouched: Option<(Ends, &virtax_cluster::proof::Vouch)>,
+    ) -> Result<TcpStream, Unanswered> {
         let until = Instant::now() + WAIT;
         let mut last = Unanswered::NoControl;
         if self.all.is_empty() {
@@ -46,7 +80,13 @@ impl Controls {
                     return Err(last);
                 }
                 let at = format!("{}:{port}", control.at);
-                match machine::dial_within(at, Preface::Nothing, PATIENCE.min(left)).await {
+                let dialled = match vouched {
+                    Some((ends, vouch)) => {
+                        machine::dial_vouched_within(at, ends, vouch, PATIENCE.min(left)).await
+                    }
+                    None => machine::dial_within(at, Preface::Nothing, PATIENCE.min(left)).await,
+                };
+                match dialled {
                     Ok(stream) => return Ok(stream),
                     Err(unanswered) => {
                         tracing::debug!(control = %control.name, port, error = %unanswered, "a control node did not answer");
@@ -149,5 +189,40 @@ mod tests {
             controls.dial(API).await,
             Err(Unanswered::NoControl)
         ));
+    }
+
+    #[tokio::test]
+    async fn the_api_is_told_who_calls_from_rules_14_and_nothing_before() {
+        let listener = tokio::net::TcpListener::bind(("127.0.91.5", API))
+            .await
+            .unwrap();
+        let key: virtax_cluster::configuration::NodeKey =
+            toml::Value::String("node".to_owned()).try_into().unwrap();
+        let controls = Controls::new(vec![control("ctl-0", "127.0.91.5")], watch::channel(None).1)
+            .vouching(virtax_cluster::proof::Vouch::new(&key));
+        let ends = Ends {
+            caller: "203.0.113.9:50000".parse().unwrap(),
+            local: "198.51.100.1:443".parse().unwrap(),
+        };
+        let vouch = virtax_cluster::proof::Vouch::new(&key);
+        let believe = super::super::preface::believing(vouch);
+        for (carried, named) in [
+            (true, ends.caller),
+            (false, "127.0.91.5:0".parse().unwrap()),
+        ] {
+            let mut dialled = controls.dial_api(ends, carried).await.unwrap();
+            let local = dialled.local_addr().unwrap();
+            dialled.write_all(b"PRI").await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let taken = virtax_program::carried::carried(stream, &believe)
+                .await
+                .unwrap();
+            use tonic::transport::server::Connected as _;
+            let caller = taken.connect_info().remote_addr.unwrap();
+            match carried {
+                true => assert_eq!(caller, named),
+                false => assert_eq!(caller, local),
+            }
+        }
     }
 }

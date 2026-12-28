@@ -53,6 +53,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     }));
     let controls = common.controls.clone();
     let proof = NodeProof::new(Some(&common.node_key))?;
+    let vouch = virtax_cluster::proof::Vouch::new(&common.node_key);
     let kek = common.kek.clone();
     let addresses = common.addresses.clone();
     let answered_from: Vec<String> = common
@@ -135,7 +136,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     tokio::spawn(proxy::serve(
         own.name.clone(),
         learned,
-        proxy::Controls::new(cluster.controls().to_vec(), cluster.leading()),
+        proxy::Controls::new(cluster.controls().to_vec(), cluster.leading()).vouching(vouch),
         proxy::Wakes::new(Arc::new(proxy::Asking::new(
             own.name.clone(),
             &controls,

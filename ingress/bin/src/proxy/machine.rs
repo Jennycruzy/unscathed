@@ -93,3 +93,31 @@ pub async fn dial_within(
     }
     Ok(stream)
 }
+
+/// Dials `at` for the caller of `ends` as [`dial_within`] does, opening with
+/// a header that names the caller with what `vouch` says of it and of this
+/// connection's own ends, so that it holds for this connection alone.
+pub async fn dial_vouched_within(
+    at: impl ToSocketAddrs,
+    ends: Ends,
+    vouch: &virtax_cluster::proof::Vouch,
+    patience: Duration,
+) -> Result<TcpStream, Unanswered> {
+    let mut stream = tokio::time::timeout(patience, TcpStream::connect(at))
+        .await
+        .map_err(|_| Unanswered::TimedOut(patience))?
+        .map_err(Unanswered::Refused)?;
+    stream.set_nodelay(true).map_err(Unanswered::Refused)?;
+    let carried = virtax_cluster::proof::Vouched::Carried {
+        caller: ends.caller,
+        called: ends.local,
+        from: stream.local_addr().map_err(Unanswered::Refused)?,
+        to: stream.peer_addr().map_err(Unanswered::Refused)?,
+    };
+    let said = vouch.of(&carried, std::time::SystemTime::now());
+    stream
+        .write_all(&super::preface::vouched_header(ends, &said))
+        .await
+        .map_err(Unanswered::Refused)?;
+    Ok(stream)
+}
