@@ -1592,6 +1592,7 @@ impl Vmm for FakeVmm {
             }
             held.restored = Some(request.state);
         }
+        self.0.lock().unwrap().boots += 1;
         match request.paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -1632,6 +1633,10 @@ impl Vmm for FakeVmm {
             drop(held);
             return self.to(machine::Phase::Stopped);
         }
+        // A boot of the machine, as a vmm counts each install of one (a start
+        // or a restore): a vmm that holds a machine and was never asked to
+        // start it has none.
+        self.0.lock().unwrap().boots += 1;
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
