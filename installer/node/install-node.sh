@@ -2468,6 +2468,24 @@ worker)
     if [ -f /etc/systemd/system/virtax-unanswered.service ]; then
         systemctl enable virtax-unanswered.service >/dev/null
     fi
+    # The speaker is one of the worker's programs: the same program, given the same configuration, so it is changed
+    # when the worker is; a worker without an endpoint has none. Its unit is PartOf the worker's and Before it: a
+    # restart of the worker restarts it first, a stop of the worker stops it, and a start of the worker does not start
+    # it. So wherever the worker is started here, its speaker is started first: a speaker of a new build carries over
+    # what the host's learned map held before the worker's programs read it, and nothing learned goes missing.
+    speaker=0
+    [ -s "${VIRTAX_ENDPOINT_ROOT:-}/etc/virtax/endpoint.env" ] && speaker=1
+    speaker_first() {
+        [ "$speaker" -eq 1 ] || return 0
+        systemctl enable virtax-speaker.service >/dev/null
+        if ! systemctl is-active --quiet virtax-speaker.service; then
+            systemctl start virtax-speaker.service
+            say "virtax-speaker.service started"
+        elif [ "$1" -eq 1 ]; then
+            systemctl restart virtax-speaker.service
+            say "virtax-speaker.service restarted"
+        fi
+    }
     if [ "$restart_storage" -eq 1 ]; then
         if systemctl is-active --quiet virtax-worker.service; then
             systemctl stop virtax-worker.service
@@ -2480,6 +2498,7 @@ worker)
         else
             systemctl start virtax-storage.service
         fi
+        speaker_first 0
         systemctl start virtax-worker.service
         say "virtax-storage and virtax-worker restarted"
     else
@@ -2489,16 +2508,21 @@ worker)
                 systemctl stop virtax-worker.service
             fi
             end_spare_vmms
+            speaker_first 0
             systemctl start virtax-worker.service
             say "virtax-worker restarted (refreshed spare VMMs)"
+        elif ! systemctl is-active --quiet virtax-worker.service; then
+            speaker_first 0
+            ensure_service virtax-worker.service 0
+        elif [ "$restart_worker" -eq 1 ]; then
+            # The speaker, when it runs, is restarted with the worker and before it. One whose unit is new here
+            # (a build before had none, and so no learned map of its own to carry over) is started after it.
+            ensure_service virtax-worker.service 1
+            speaker_first 0
         else
-            ensure_service virtax-worker.service "$restart_worker"
+            say "virtax-worker.service is already up to date"
+            speaker_first "$restart_speaker"
         fi
-    fi
-    # The speaker is one of the worker's programs: the same program, given the same configuration, so it is
-    # changed when the worker is; a worker without an endpoint has none.
-    if [ -s /etc/virtax/endpoint.env ]; then
-        ensure_service virtax-speaker.service "$((restart_worker | restart_speaker))"
     fi
     programs_down=0
     ;;

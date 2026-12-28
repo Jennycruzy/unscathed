@@ -448,6 +448,32 @@ fn run_service_convergence_holding(
     vmm_changed: bool,
     holds: &str,
 ) -> (bool, Vec<String>) {
+    run_service_convergence_at(
+        role,
+        active_units,
+        restart_flags,
+        daemon_reload,
+        drained,
+        vmm_changed,
+        holds,
+        None,
+    )
+}
+
+/// As [`run_service_convergence_holding`], on a host whose endpoint's
+/// settings are under `endpoint` (VIRTAX_ENDPOINT_ROOT) when given: a worker
+/// with a speaker.
+#[allow(clippy::too_many_arguments)]
+fn run_service_convergence_at(
+    role: &str,
+    active_units: &[&str],
+    restart_flags: &[&str],
+    daemon_reload: bool,
+    drained: bool,
+    vmm_changed: bool,
+    holds: &str,
+    endpoint: Option<&std::path::Path>,
+) -> (bool, Vec<String>) {
     let mark_start = INSTALL_NODE
         .find("mark_restart() {")
         .expect("install-node.sh has mark_restart");
@@ -499,7 +525,11 @@ fn run_service_convergence_holding(
         &INSTALL_NODE[tail_start..],
     );
 
-    let output = Command::new("bash")
+    let mut command = Command::new("bash");
+    if let Some(endpoint) = endpoint {
+        command.env("VIRTAX_ENDPOINT_ROOT", endpoint);
+    }
+    let output = command
         .arg("-c")
         .arg(script)
         .env(
@@ -587,6 +617,117 @@ fn install_node_stops_worker_before_restarting_storage_without_double_restart() 
             "restart virtax-storage.service",
             "start virtax-worker.service",
         ]
+    );
+}
+
+/// A worker with an endpoint, its speaker's settings in a directory of its own.
+fn with_endpoint(
+    active_units: &[&str],
+    restart_flags: &[&str],
+    drained: bool,
+    vmm_changed: bool,
+) -> Vec<String> {
+    let root = TempDir::new().expect("temp dir");
+    std::fs::create_dir_all(root.path().join("etc/virtax")).expect("etc/virtax");
+    std::fs::write(
+        root.path().join("etc/virtax/endpoint.env"),
+        "VIRTAX_ENDPOINT=10.255.0.1\n",
+    )
+    .expect("endpoint.env");
+    let (ok, calls) = run_service_convergence_at(
+        "worker",
+        active_units,
+        restart_flags,
+        false,
+        drained,
+        vmm_changed,
+        NOTHING_HELD,
+        Some(root.path()),
+    );
+    assert!(ok);
+    calls
+        .into_iter()
+        .filter(|call| !call.starts_with("enable "))
+        .collect()
+}
+
+/// The speaker of a worker with an endpoint is started before the worker
+/// wherever the installer starts the worker itself, so that a speaker of a
+/// new build carries what the host's learned map held over before the
+/// worker's programs read it; a restart of the worker restarts its speaker
+/// (PartOf, Before) and is not followed by another restart of it.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn install_node_starts_the_speaker_before_the_worker() {
+    // The storage server changed: the worker is stopped, its speaker with it.
+    assert_eq!(
+        with_endpoint(
+            &["virtax-storage.service", "virtax-worker.service"],
+            &["virtax-storage.service"],
+            false,
+            false
+        ),
+        [
+            "stop virtax-worker.service",
+            "restart virtax-storage.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    // Spare vmms refreshed on a drained worker.
+    assert_eq!(
+        with_endpoint(
+            &["virtax-storage.service", "virtax-worker.service"],
+            &[],
+            true,
+            true
+        ),
+        [
+            "stop virtax-worker.service",
+            "kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    // The worker's program changed: one restart, which restarts its speaker first.
+    assert_eq!(
+        with_endpoint(
+            &[
+                "virtax-storage.service",
+                "virtax-worker.service",
+                "virtax-speaker.service"
+            ],
+            &["virtax-worker.service"],
+            false,
+            false
+        ),
+        ["restart virtax-worker.service"]
+    );
+    // A first install: nothing runs yet.
+    assert_eq!(
+        with_endpoint(&[], &[], false, false),
+        [
+            "start virtax-storage.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    // Only the speaker's unit changed.
+    assert_eq!(
+        with_endpoint(
+            &[
+                "virtax-storage.service",
+                "virtax-worker.service",
+                "virtax-speaker.service"
+            ],
+            &["virtax-speaker.service"],
+            false,
+            false
+        ),
+        ["restart virtax-speaker.service"]
     );
 }
 
