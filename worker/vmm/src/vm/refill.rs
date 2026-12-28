@@ -478,6 +478,20 @@ mod tests {
             usize::try_from(DATA + size).expect("a size of this host"),
         )])
         .expect("memory");
+        // In pages of 4 KiB, as a machine's memory from the host module is:
+        // in large pages (THP) a first touch out of sight costs a fault each
+        // 2 MiB, a whole refill takes no time, and neither is what is tested.
+        for region in memory.iter() {
+            // SAFETY: the region's own live mapping, whole.
+            let advised = unsafe {
+                libc::madvise(
+                    region.as_ptr().cast(),
+                    region.len().try_into().expect("a size of this host"),
+                    libc::MADV_NOHUGEPAGE,
+                )
+            };
+            assert_eq!(advised, 0, "{}", std::io::Error::last_os_error());
+        }
         super::super::memory::register(&vm, &memory).expect("its slots");
         // loop: mov eax,[esi]; add esi,0x1000; cmp esi,edi; jb loop; out 0x80,al
         let code = [
@@ -623,7 +637,12 @@ mod tests {
         };
         machine.out_of_sight(SIZE);
         let refill = machine.refill(true, true);
-        std::thread::sleep(Duration::from_millis(10));
+        // Held once it is under way, however fast this host puts back.
+        let until = Instant::now() + Duration::from_secs(10);
+        while refill.filled().0 == 0 {
+            assert!(Instant::now() < until, "the refill did not begin");
+            std::thread::yield_now();
+        }
         let held = Instant::now();
         refill.hold();
         let took = held.elapsed();
