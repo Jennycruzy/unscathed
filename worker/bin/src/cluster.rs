@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
-use crate::names::{ImageDigest, LayerName, MachineId, NodeName, VolumeName};
+use crate::names::{ImageDigest, LayerName, MachineId, NodeName, PointId, VolumeName};
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
@@ -79,6 +79,15 @@ pub enum ImageAgreed {
     Unresolved,
     /// Its layer there, and whether the disk makes it.
     Named { layer: LayerName, maker: bool },
+}
+
+/// What a cut of held captures is made from ([`Cluster::cut_at_marker`]):
+/// the view once it holds the marker, and the points agreed after the
+/// marker that it may hold too. A point agreed after the marker is of the
+/// machine's new run.
+pub struct Cut {
+    pub view: Arc<State>,
+    pub after: std::collections::BTreeSet<PointId>,
 }
 
 pub trait Cluster: Send + Sync + 'static {
@@ -288,6 +297,20 @@ pub trait Cluster: Send + Sync + 'static {
     /// view is the record's own, at once.
     fn seen_agreed(&self) -> impl Future<Output = bool> + Send {
         std::future::ready(true)
+    }
+
+    /// Proposes a marker as [`Cluster::seen_agreed`] does and answers what
+    /// a cut of held captures is made from: this worker's view once it holds
+    /// the marker, and the points agreed after the marker that the view may
+    /// hold by then, which the cut leaves out. None when the marker is not
+    /// seen. Where the view is the record's own, the view at once.
+    fn cut_at_marker(&self) -> impl Future<Output = Option<Cut>> + Send {
+        async move {
+            self.seen_agreed().await.then(|| Cut {
+                view: self.state(),
+                after: std::collections::BTreeSet::new(),
+            })
+        }
     }
 
     /// Every layer and point's state the cluster's record pins to this
