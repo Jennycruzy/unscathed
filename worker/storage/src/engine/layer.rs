@@ -3722,6 +3722,14 @@ fn write_checkpoint(
     // No slot speaks for a part whose sync failed: once the push has passed
     // every such part, the copy lets go of its own log below what is pushed,
     // which is then read from the pool; until then no checkpoint is written.
+    // The look, the syncs and the look again are under `syncing`, as every
+    // other sync of the copy's log is: a disk tells a write-back's error to
+    // one sync of the file alone, so a sync of a part here may answer well
+    // where another's of it failed, and that one is marked first.
+    let syncing = layer
+        .syncing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let failed = layer.store.failed_parts();
     if !failed.is_empty() {
         let pushed = layer.log().pushed / shared.segment * shared.segment;
@@ -3754,6 +3762,13 @@ fn write_checkpoint(
                 .map_err(|error| EngineError::Invalid(error.to_string()))?;
         }
     }
+    let failed = layer.store.failed_parts();
+    if !failed.is_empty() {
+        return Err(EngineError::Invalid(format!(
+            "parts {failed:?} of the copy failed a sync while the checkpoint's syncs ran: no checkpoint speaks for them"
+        )));
+    }
+    drop(syncing);
     let mark = shared.pools.mark();
     let stream = encode_map(layer.tag, snapshot.end, snapshot.seq, &snapshot.extents);
     let layout = Stream {
