@@ -1023,6 +1023,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return None;
             }
             if only_asked_back {
+                // The move's end holds here too: past it the machine is held
+                // still as the still copy, saying it waits for the other.
+                if since.elapsed() >= MOVING_ON {
+                    tracing::warn!(%id, %to, "the worker the machine moved to has not run it within {} s, and it is not brought back: it is held still here", MOVING_ON.as_secs());
+                    return None;
+                }
                 let now = Instant::now();
                 if now < back_next {
                     tokio::time::sleep((back_next - now).min(Duration::from_secs(2))).await;
@@ -1080,7 +1086,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         Ok(()) => continue,
                         Err(error) if error.downcast_ref::<SentAgainOutOfBound>().is_some() => {
                             // Past the bound it is asked back at once, and not
-                            // sent again: it is never held still without an end.
+                            // sent again, until the move's end.
                             tracing::warn!(%id, %to, "the machine was not sent again within its bound; it is asked back: {error:#}");
                             sent_again = SENT_AGAIN_AT_MOST;
                             only_asked_back = true;

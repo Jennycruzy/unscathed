@@ -571,6 +571,12 @@ impl Local {
         self.rules.store(11, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Has the cluster at `rules` from now on.
+    #[cfg(test)]
+    pub fn at_rules(&self, rules: u32) {
+        self.rules.store(rules, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Has this worker's view keep `volume`'s chain as `frozen` under
     /// `live`, whatever the record applies, until [`Local::caught_up`].
     #[cfg(test)]
@@ -754,6 +760,15 @@ impl Local {
         };
         let state = self.state.lock().expect("the state is not poisoned");
         let placed = state.machines.get(machine)?;
+        // From the fourteenth rules the worker a machine arrives from says
+        // why it waits, for as long as it arrives.
+        #[cfg(test)]
+        if matches!(change, Change::Waiting { .. })
+            && self.rules.load(std::sync::atomic::Ordering::SeqCst) >= 14
+            && placed.arriving.as_ref() == Some(&self.node)
+        {
+            return None;
+        }
         let on = placed.on.as_ref()?;
         (*on != self.node && placed.moving.as_ref() != Some(&self.node)).then(|| {
             format!(

@@ -253,10 +253,15 @@ impl Applied {
     /// At rules 8: `machine` switched to worker-1 from worker-0, arriving there,
     /// running as it is wanted; this cluster seen from worker-0.
     fn switched(machine: &str) -> Self {
+        Self::switched_at(machine, 8)
+    }
+
+    /// As [`Applied::switched`], at `rules`.
+    fn switched_at(machine: &str, rules: u32) -> Self {
         let mut agreed = virtax_cluster::state::State::default();
         virtax_cluster::rules::fifth::raised(&mut agreed);
         let _ = agreed.take_touched();
-        let mut agreed = agreed.with_rules(8);
+        let mut agreed = agreed.with_rules(rules);
         let mut placed = virtax_cluster::proto::Placed {
             id: machine.into(),
             on: Some("worker-1".into()),
@@ -625,10 +630,100 @@ async fn a_machine_whose_send_again_stalls_and_whose_other_worker_says_nothing_i
         vec![i32::from(machine::Phase::Paused)],
         "held still here"
     );
+    let told = crate::waiting::told(&MachineId::from(name));
+    assert!(
+        told.iter().flatten().any(|said| said
+            .starts_with("held still: it moved to worker-1, which has not run it; asked back ")
+            && said.contains("(worker-1 cannot say whether it runs the machine)")),
+        "while it is asked back it says so: {told:?}"
+    );
     let waiting = waiting.expect("the machine says why it waits");
     assert!(
-        waiting.starts_with("held still: it moved to worker-1, which has not run it; asked back ")
-            && waiting.contains("(worker-1 cannot say whether it runs the machine)"),
-        "{waiting}"
+        waiting.starts_with(
+            "it moved to worker-1, which has not run it yet: this worker keeps it held still, with all of it, until worker-1 says it runs ("
+        ),
+        "{waiting}: past the move's end it is the still copy, saying it waits for the other worker"
     );
+}
+
+/// What the worker a machine arrives from says of why the machine waits is
+/// refused below the fourteenth rules, by the cluster's own apply and by the
+/// stand-in alike, and taken from them on: the line a machine held still
+/// after its switch says reaches the record.
+#[tokio::test]
+async fn a_waiting_line_of_the_worker_a_machine_arrives_from_is_taken_from_the_fourteenth_rules() {
+    let line = super::super::switch::waits_to_ask_back(
+        &NodeName::from("worker-1"),
+        1,
+        "worker-1 cannot say whether it runs the machine",
+        Duration::from_secs(1),
+    );
+    let waits = Change::Waiting {
+        machine: MachineId::from("mch_back"),
+        why: Some(line.clone()),
+    };
+    let below = Applied::switched_at("mch_back", 13);
+    let refused = below
+        .report(&waits)
+        .expect_err("refused below the fourteenth");
+    assert!(refused.contains("worker"), "{refused}");
+    assert_eq!(below.placed("mch_back").waiting, None);
+    let from = Applied::switched_at("mch_back", 14);
+    from.report(&waits).expect("taken from the fourteenth");
+    assert_eq!(
+        from.placed("mch_back").waiting.as_deref(),
+        Some(line.as_str())
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let local = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 * MIB, Vec::new()),
+    )
+    .unwrap();
+    local
+        .change(|state| {
+            state.machines.insert(
+                MachineId::from("mch_back"),
+                crate::state::Machine {
+                    interrupt_controller: crate::state::InterruptController::GicV3,
+                    most: None,
+                    shape: Shape {
+                        cpus: 1,
+                        memory: MIB,
+                        boot: "root".into(),
+                        nets: Vec::new(),
+                    },
+                    boot: Boot::Kernel {
+                        kernel: "/kernel".into(),
+                        command_line: String::new(),
+                        assets: None,
+                    },
+                    disks: Vec::new(),
+                    on: Some("worker-1".into()),
+                    phase: Phase::Running,
+                    wanted: Phase::Running,
+                    from: None,
+                    regions: Vec::new(),
+                    moving: None,
+                    gently: None,
+                    held_still_at_most: None,
+                    ended: None,
+                    arriving: Some("worker-0".into()),
+                    begin: None,
+                },
+            );
+        })
+        .unwrap();
+    local.at_rules(13);
+    assert!(
+        local.decide(waits.clone()).await.is_err(),
+        "the stand-in refuses it below the fourteenth"
+    );
+    local.at_rules(14);
+    local
+        .decide(waits)
+        .await
+        .expect("the stand-in takes it from the fourteenth");
 }
