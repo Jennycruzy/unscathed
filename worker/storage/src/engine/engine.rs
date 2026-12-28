@@ -2135,11 +2135,23 @@ impl Engine {
                             if let Some(held) = held {
                                 let (_, reached) = layer.pushed_and_end();
                                 if let Some(through) = pushed.filter(|through| reached < *through) {
-                                    let kept = super::store::keep_past(
+                                    // Kept safe, or the held copy is put back and the open
+                                    // fails: it is never let go of before what is kept
+                                    // of it is safe.
+                                    let kept = match super::store::keep_past(
                                         &held,
                                         layer.store.dir(),
                                         layer.store.ordinal(reached),
-                                    )?;
+                                    ) {
+                                        Ok(kept) => kept,
+                                        Err(error) => {
+                                            tracing::error!(layer = %name, %error, "the parts of this worker's copy of a frozen layer past where the pool's read ended could not be kept safe: the copy is put back as it was, and the layer is not opened");
+                                            layer.store.fetches_ended();
+                                            remove_layer_dir(&layer)?;
+                                            self.put_held_back(name, &held)?;
+                                            return Err(error.into());
+                                        }
+                                    };
                                     tracing::error!(layer = %name, reached, through, kept = ?kept, "a frozen layer read from the pool reads back short of what this worker pushed of it: the parts of this worker's copy from where the read ended are kept under these names, to be looked at, removed a week from now or when the worker's disk is short of room");
                                 }
                                 self.drop_held(name, held, Some(why))?;

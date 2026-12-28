@@ -527,6 +527,11 @@ fn a_batch_absent_past_the_asking_but_within_the_pool_s_patience_opens() {
 #[test]
 fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
     let place = Place::small();
+    // The worker's disk watched for what is made safe on it, for the power
+    // loss at the end.
+    let root = place.dir.path().join("worker-0");
+    std::fs::create_dir_all(&root).expect("the worker's disk");
+    virtax_storage::durable::watch(&root);
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
@@ -569,6 +574,12 @@ fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
     again.asking_again_at_most(Duration::from_secs(1));
     let opened = again.warm(&v());
     virtax_storage::engine::hold_whole_of(None);
+    // The power goes once the open has let the held copy go: what is kept
+    // of it must be safe already.
+    let loss = virtax_storage::durable::PowerLoss::cut(&root);
+    let _ = again.stop();
+    drop(again);
+    loss.come_back().expect("the worker's disk comes back");
     let kept: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
         .map(|entries| {
             entries
@@ -590,8 +601,7 @@ fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
         let ordinal = name.split('.').next().unwrap_or_default();
         assert!(
             parts.get(ordinal) == Some(bytes),
-            "{name} is the copy's part {ordinal} as it was"
+            "{name} is the copy's part {ordinal} as it was, after a power loss"
         );
     }
-    let _ = again.stop();
 }
