@@ -328,4 +328,8 @@ fn at_the_fourteenth_no_worker_leaves_a_disk_nobody_s() {
     }
     eprintln!("workers that left: {left}, of them holding disks: {left_holding}");
     assert!(left > 0, "the generator makes workers leave");
+    assert!(
+        left_holding > 0,
+        "the generator makes a dead worker leave holding a disk"
+    );
 }
