@@ -127,3 +127,41 @@ fn from_the_fourteenth_rules_a_wake_given_up_leaves_the_machine_wanted_hibernate
         assert_eq!(refusal.detail_type, "virtax.machine.NoRoom", "{refusal:?}");
     }
 }
+
+/// A start's word is taken only from the worker the machine is on: one sent
+/// again late by the worker that gave a wake up, once a new wake placed the
+/// machine on another, is refused as not its worker's, and gives nothing up.
+#[test]
+fn a_late_give_up_from_another_worker_is_refused_as_not_its_workers() {
+    let mut state = machine(14, Phase::Hibernated, Phase::Running);
+    state.update::<Machines, _>(&String::from("mch_g"), |machine| {
+        machine.from = Some(String::from("pnt_g"));
+        machine.on = Some(String::from("w2"));
+    });
+    let outcome = apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Stayed(proto::reported::Stayed {
+                    machine: String::from("mch_g"),
+                    doing: proto::Doing::Start as i32,
+                    why: String::from("late, from w1"),
+                    at: None,
+                    point: String::new(),
+                })),
+                by: String::from("w1"),
+                ..Default::default()
+            })),
+        },
+    );
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("taken from a worker the machine is not on: {outcome:?}");
+    };
+    assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker");
+    let placed = held::machine(&state, 0);
+    assert_eq!(
+        (placed.wanted(), placed.called_off, placed.on.as_deref()),
+        (Phase::Running, None, Some("w2")),
+        "the new wake on w2 goes on"
+    );
+}
