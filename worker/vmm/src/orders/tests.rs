@@ -1091,3 +1091,59 @@ async fn typing_into_a_machine_that_reads_nothing_ends_with_its_console_cut() {
         .unwrap();
     drop(send);
 }
+
+/// A stop given while a machine that restarted itself waits for its disks'
+/// storage servers to let go of its memory says the machine gone at once,
+/// before it waits for the end: the wait then ends, and the stop never
+/// waits on a storage server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_given_while_a_restart_waits_on_its_storage_servers_says_the_machine_gone_at_once() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    let leaving = Arc::new(crate::vm::virtio::vhost_user::Leaving::default());
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.run = 1;
+        held.ending = true;
+        held.leaving = Some(leaving.clone());
+    }
+    let stopping = orders.clone();
+    let stopped = tokio::spawn(async move {
+        stopping
+            .stop(Request::new(crate::proto::StopRequest { grace: None }))
+            .await
+    });
+    let began = std::time::Instant::now();
+    while !leaving.is_gone() && began.elapsed() < Duration::from_millis(500) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let said_gone = leaving.is_gone();
+    let waited = !stopped.is_finished();
+    // The end is said either way, so that the stop never hangs the test.
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is held");
+        };
+        held.ending = false;
+        held.leaving = None;
+        held.phase = Phase::Stopped;
+    }
+    orders.shared.ended.notify_all();
+    let answer = tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the stop ends once the end is said")
+        .expect("it ran");
+    let _ = answer;
+    assert!(said_gone, "the stop says the machine gone before it waits");
+    assert!(waited, "and waits for the end to be said");
+}

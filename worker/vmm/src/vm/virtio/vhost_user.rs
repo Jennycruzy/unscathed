@@ -553,14 +553,17 @@ struct Started {
 /// close their links and wait for nothing, since nothing uses its memory
 /// again. Otherwise (it restarts itself over the same memory, a disk is taken
 /// from it while it runs, a build or a restore fails and its memory is given
-/// to the next) each block waits, at most [`IN_FLIGHT`], for its storage
-/// server to close its end: a server lets go of the machine's memory first,
-/// so nothing it was asked before is answered into what uses the memory
-/// next. `held` says one did not in time.
+/// to the next) each block waits for its storage server to close its end: a
+/// server lets go of the machine's memory first, so nothing it was asked
+/// before is answered into what uses the memory next. The blocks wait
+/// together, to one deadline [`IN_FLIGHT`] after the first began, and stop
+/// waiting at once when the machine is said gone meanwhile (a stop of it).
+/// `held` names those whose server did not let go.
 #[derive(Default)]
 pub struct Leaving {
     gone: AtomicBool,
-    held: AtomicBool,
+    held: Mutex<Vec<VolumeName>>,
+    until: std::sync::OnceLock<Instant>,
 }
 
 impl Leaving {
@@ -568,25 +571,49 @@ impl Leaving {
         self.gone.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+    }
+
     /// Whether every storage server of the machine's disks let go of its
     /// memory once their links were closed.
     pub fn all_let_go(&self) -> bool {
-        !self.held.load(Ordering::SeqCst)
+        self.not_let_go().is_empty()
+    }
+
+    /// The disks whose storage server did not let go of the memory in time.
+    pub fn not_let_go(&self) -> Vec<VolumeName> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn until(&self) -> Instant {
+        *self.until.get_or_init(|| Instant::now() + IN_FLIGHT)
     }
 }
 
-/// Waits, at most `bound`, until the storage server closes its end of
-/// `watched`, whose writing side this vmm has shut: whether it did.
-fn let_go(watched: &UnixStream, bound: Duration) -> bool {
-    let until = Instant::now() + bound;
+/// How often a wait for a storage server to let go looks whether the
+/// machine was said gone meanwhile.
+const LOOKING: Duration = Duration::from_millis(20);
+
+/// Waits until the storage server closes its end of `watched`, whose
+/// writing side this vmm has shut, at most until `leaving`'s deadline and
+/// only while the machine is not said gone: whether it did.
+fn let_go(watched: &UnixStream, leaving: &Leaving) -> bool {
+    let until = leaving.until();
     let mut polled = [libc::pollfd {
         fd: watched.as_raw_fd(),
         events: libc::POLLRDHUP,
         revents: 0,
     }];
     loop {
+        if leaving.is_gone() {
+            return false;
+        }
         let left = until.saturating_duration_since(Instant::now());
-        let wait = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        let wait = i32::try_from(left.min(LOOKING).as_millis()).unwrap_or(i32::MAX);
         // SAFETY: one pollfd of a socket `watched` keeps open.
         let ready = unsafe { libc::poll(polled.as_mut_ptr(), 1, wait) };
         if ready < 0 {
@@ -1127,9 +1154,15 @@ impl Backend for VhostUserBlock {
             if let Some(watched) = waited {
                 let (leaving, volume) = (self.leaving.clone(), self.volume.clone());
                 ending.then(move || {
-                    if !let_go(&watched, IN_FLIGHT) {
-                        tracing::error!(%volume, "the storage server did not let go of the machine's memory in {IN_FLIGHT:?} once the block's link was closed: what it was asked could still be answered into it");
-                        leaving.held.store(true, Ordering::SeqCst);
+                    if !let_go(&watched, &leaving) {
+                        if !leaving.is_gone() {
+                            tracing::error!(%volume, "the storage server did not let go of the machine's memory in {IN_FLIGHT:?} once the block's link was closed: what it was asked could still be answered into it");
+                        }
+                        leaving
+                            .held
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(volume);
                     }
                 });
             }
@@ -1992,6 +2025,53 @@ mod tests {
             began.elapsed()
         );
         assert!(leaving.all_let_go());
+    }
+
+    /// A wait for a storage server that never lets go (a restart's) ends as
+    /// soon as the machine is said gone (a stop given meanwhile), never
+    /// waiting out IN_FLIGHT, and names the disk.
+    #[test]
+    fn a_wait_for_a_storage_server_to_let_go_ends_at_once_when_the_machine_is_said_gone() {
+        let memory = memory_answered(5);
+        let (mut block, _serving) = letting_go_late(&memory);
+        let leaving = Arc::new(Leaving::default());
+        block.leaving = leaving.clone();
+        let began = Instant::now();
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            block.end().end();
+            let _ = ended.send(());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        leaving.gone();
+        end.recv_timeout(Duration::from_millis(300))
+            .expect("the wait ends at once");
+        assert!(
+            began.elapsed() < IN_FLIGHT,
+            "not waited out: {:?}",
+            began.elapsed()
+        );
+        assert_eq!(leaving.not_let_go(), vec![VolumeName::from("stopped")]);
+    }
+
+    /// A machine's blocks wait for their storage servers to one deadline:
+    /// two whose servers never let go take IN_FLIGHT in all, not twice it.
+    #[test]
+    fn a_machine_s_blocks_wait_for_their_storage_servers_to_one_deadline() {
+        let memory = memory_answered(5);
+        let leaving = Arc::new(Leaving::default());
+        let (mut first, _a) = letting_go_late(&memory);
+        let (mut second, _b) = letting_go_late(&memory);
+        first.leaving = leaving.clone();
+        second.leaving = leaving.clone();
+        let began = Instant::now();
+        first.end().and(second.end()).end();
+        assert!(
+            began.elapsed() < IN_FLIGHT + IN_FLIGHT / 2,
+            "one deadline for both: {:?}",
+            began.elapsed()
+        );
+        assert_eq!(leaving.not_let_go().len(), 2, "both named");
     }
 
     /// A machine that restarts itself abruptly (no reset of the device
