@@ -107,6 +107,17 @@ pub enum EngineError {
         volume: VolumeName,
         layer: LayerName,
     },
+    /// A live layer whose log does not read back whole: what the pool or
+    /// this worker's push marker holds goes on past where it read back to.
+    /// It is not opened, and nothing of it is written over.
+    #[error(
+        "the log of live layer {layer} does not read back whole: it reads back to {end}, but {why}; it is not served here, and nothing of it is written over"
+    )]
+    LogNotWhole {
+        layer: LayerName,
+        end: u64,
+        why: String,
+    },
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]
