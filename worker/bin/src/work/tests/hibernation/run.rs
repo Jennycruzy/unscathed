@@ -218,7 +218,7 @@ async fn from_the_thirteenth_rules_a_capture_asked_of_a_run_that_ended_unseen_fa
 
 /// Until the worker has seen its marker and lets `machine`'s captures be
 /// taken again: its kept file of held captures no longer names the machine.
-async fn until_captures_let_go(staged: &Staged, machine: &str) {
+pub(super) async fn until_captures_let_go(staged: &Staged, machine: &str) {
     let kept = staged.directory.path().join("captures_held.json");
     let let_go = tokio::time::timeout(PATIENCE, async {
         loop {

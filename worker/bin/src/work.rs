@@ -9689,6 +9689,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.untap(&tap);
                 }
             }
+            // A vmm that holds the machine and never started it (no boot of
+            // it): a start this worker did not finish before it stopped, the
+            // vmm left as it was. Nothing of the machine stopped: it is wanted
+            // running and is started again; the vmm is ended, the disks kept.
+            (Some(Phase::Stopped | Phase::Hibernated), Phase::Running | Phase::Paused)
+                if self
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.boots == 0) =>
+            {
+                tracing::info!(%id, "the vmm here holds the machine for a start that did not finish: it is ended, and the machine is started again; nothing of it is reported stopped");
+                self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
+                    .await?;
+            }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
                 // No end the machine's init tells is reported after the
                 // vmm's own: an answer already on its way is given a moment
