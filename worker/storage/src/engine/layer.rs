@@ -5134,9 +5134,42 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
         }
         return Ok(None);
     }
-    for (at, segment) in wanted.iter().zip(lent) {
-        let place = taken(shared, &layer.name, segment, SegmentKind::Log, *at)?;
-        layer.store.set_place(*at, place);
+    // All of the loan or none of it: each place is made the layer's (its
+    // header written) before any is set in the store, so nothing reads or
+    // writes a place of a loan that may yet be given back. One whose header
+    // the pool refuses is given back by `taken`; then those made before it
+    // are given back as a give-back of the log's segments gives them back,
+    // and the rest as they were lent, and the layer owes nothing for it:
+    // the next borrow asks for the whole tail again.
+    let mut made = Vec::with_capacity(wanted.len());
+    let mut lent = lent.into_iter();
+    for at in &wanted {
+        let Some(segment) = lent.next() else { break };
+        match taken(shared, &layer.name, segment, SegmentKind::Log, *at) {
+            Ok(place) => made.push((*at, place)),
+            Err(error) => {
+                let rest: Vec<_> = lent.map(|segment| (segment.on, segment.at)).collect();
+                tracing::info!(layer = %layer.name, made = made.len(), rest = rest.len(), "a loan one of whose places was not made the layer's is given back whole");
+                if !made.is_empty() {
+                    shared.give_back_log(
+                        &any,
+                        made.into_iter()
+                            .map(|(at, place)| ((place.name, place.at), at))
+                            .collect(),
+                    );
+                }
+                if !rest.is_empty() {
+                    shared.tell(Told::GivenBack {
+                        layer: any,
+                        segments: rest,
+                    });
+                }
+                return Err(error);
+            }
+        }
+    }
+    for (at, place) in made {
+        layer.store.set_place(at, place);
     }
     layer
         .owed
