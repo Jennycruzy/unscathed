@@ -817,6 +817,21 @@ impl Place {
         Self::new_of_blocks(512 * MIB, 4 * MIB, 2 * MIB, block)
     }
 
+    /// As [`Place::small`], its pool on a bucket held in memory whatever
+    /// `VIRTAX_TEST_POOL` says, appending or not, and the bucket itself: for
+    /// the tests of what a bucket pool alone does.
+    fn small_on_memory(appending: bool) -> (Self, Arc<virtax_storage::bucket::MemoryObjects>) {
+        let mut place = Self::small();
+        let objects = Arc::new(match appending {
+            true => virtax_storage::bucket::MemoryObjects::appending(),
+            false => virtax_storage::bucket::MemoryObjects::default(),
+        });
+        let settings = suite_settings(512 * MIB, place.segment);
+        place.bucket = Some((TestBucket::Memory(Arc::clone(&objects)), settings));
+        place.tally = None;
+        (place, objects)
+    }
+
     /// As [`Place::small`], its pool on the zonal client over the zonal
     /// stand-in whatever `VIRTAX_TEST_POOL` says: for the tests of what the
     /// zonal store itself does.
@@ -5420,6 +5435,12 @@ mod claims;
 
 #[path = "engine/not_whole.rs"]
 mod not_whole;
+
+#[path = "engine/zero_batch_at_the_end.rs"]
+mod zero_batch_at_the_end;
+
+#[path = "engine/given_up.rs"]
+mod given_up;
 
 #[path = "engine/seen_named.rs"]
 mod seen_named;
@@ -11397,4 +11418,266 @@ fn small_writes_that_meet_at_the_log_and_never_wait_for_room() {
         writes as f64 * EACH as f64 / took / 1e6
     );
     let _ = source.stop();
+}
+
+/// A piece of a live layer's log pushed before a restart holds its bytes
+/// when what the restart left unpushed is pushed into it after, though the
+/// bucket reads it missing once then: read from the pool on another worker,
+/// the volume is whole. On a bucket held in memory, appending and not.
+#[test]
+fn a_piece_pushed_before_a_restart_keeps_its_bytes_when_the_push_goes_on_in_it() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let mut model = Model::new(8 * MIB);
+        open_on(&place, "worker-0");
+        let first = pattern(1, 64 * 1024);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        model.write(&disk, 0, &first);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        // Kept on this worker's disk alone: the pool is out of reach until
+        // the worker stops.
+        place.set_broken(true);
+        model.write(&disk, 64 * 1024, &pattern(2, 64 * 1024));
+        disk.flush().expect("a flush, kept on this worker's disk");
+        let _ = engine.stop();
+        place.set_broken(false);
+        drop(disk);
+        drop(engine);
+        // The piece of the log the first write went into, by what it holds:
+        // its HEAD finds it missing once after the restart.
+        let tail = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects
+                    .piece(key)
+                    .is_some_and(|piece| piece.windows(4096).any(|window| window == &first[..4096]))
+            })
+            .expect("the log's piece with the first write");
+        objects.missing_heads_next_at(&tail, 1);
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm after a restart");
+        model.check(&disk);
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        open_on(&place, "worker-1");
+        let other = place.worker("worker-1");
+        model.check(
+            &other
+                .warm(&VolumeName::from("v"))
+                .expect("warm on worker-1, read from the pool"),
+        );
+    }
+}
+
+/// A checkpoint written after a restart into a slot written before it, the
+/// slot's first piece found missing once by its HEAD: the slot keeps its
+/// header, and an open from the pool on another worker reads the layer from
+/// that newest checkpoint, whole. On a bucket held in memory, appending and
+/// not.
+#[test]
+fn a_checkpoint_written_after_a_restart_keeps_its_slot_s_header() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let size = 32 * MIB;
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(size);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        // Two checkpoints: both slots hold one.
+        for seed in [41, 42, 43] {
+            scribble(&mut model, &disk, seed, 600);
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        let _ = engine.stop();
+        // As the stop left it: a stop may write one more.
+        let before = stats(&engine, "v-0").checkpoint;
+        drop(disk);
+        drop(engine);
+        // After the restart, every object there finds its next HEAD missing.
+        for key in objects.keys() {
+            objects.missing_heads_next_at(&key, 1);
+        }
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm after a restart");
+        for seed in [44, 45] {
+            scribble(&mut model, &disk, seed, 600);
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        let _ = engine.stop();
+        let newest = stats(&engine, "v-0").checkpoint;
+        assert!(
+            newest > before,
+            "a checkpoint after the restart: {newest} {before}"
+        );
+        drop(disk);
+        drop(engine);
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-1"));
+        let other = place.worker("worker-1");
+        let disk = other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1, read from the pool");
+        assert_eq!(
+            stats(&other, "v-0").replayed_from,
+            newest,
+            "read from the newest checkpoint (appending: {appending})"
+        );
+        model.check(&disk);
+    }
+}
+
+/// A segment the record holds for a layer whose header reads absent at the
+/// layer's open (the bucket answering no object a while) is read again
+/// within the pool's patience, never taken as a stray: the writes left
+/// unpushed at a restart reach the pool, and another worker reading the
+/// volume from it has them.
+#[test]
+fn a_held_segment_whose_header_reads_absent_at_an_open_is_read_again() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let mut model = Model::new(8 * MIB);
+        open_on(&place, "worker-0");
+        let first = pattern(1, 64 * 1024);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        model.write(&disk, 0, &first);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        place.set_broken(true);
+        model.write(&disk, 64 * 1024, &pattern(2, 64 * 1024));
+        disk.flush().expect("a flush, kept on this worker's disk");
+        let _ = engine.stop();
+        place.set_broken(false);
+        drop(disk);
+        drop(engine);
+        // The log's segment with the first write, by what it holds: its first
+        // two reads at the reopen find no object.
+        let tail = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects
+                    .piece(key)
+                    .is_some_and(|piece| piece.windows(4096).any(|window| window == &first[..4096]))
+            })
+            .expect("the log's piece with the first write");
+        objects.missing_reads_next_at(&tail, 2);
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm after a restart");
+        model.check(&disk);
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        open_on(&place, "worker-1");
+        let other = place.worker("worker-1");
+        model.check(
+            &other
+                .warm(&VolumeName::from("v"))
+                .expect("warm on worker-1, read from the pool"),
+        );
+    }
+}
+
+/// A segment the record has sealed for a layer whose header is not in the
+/// pool after the pool's patience fails the layer's open: it was written
+/// whole, and is never taken as one with nothing in it.
+#[test]
+fn a_sealed_segment_with_no_header_in_the_pool_fails_the_open() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let size = 8 * MIB;
+        place.record.put("v", size, &[], Some("v-0"), None);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        let first = pattern(5, 64 * 1024);
+        disk.write(0, &first).expect("a write");
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        let header = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects
+                    .piece(key)
+                    .is_some_and(|piece| piece.windows(4096).any(|window| window == &first[..4096]))
+            })
+            .expect("the frozen log's piece with the write");
+        objects.delete_now(&header);
+        place.record.put("frozen", size, &["v-0"], None, None);
+        let other = place.worker("worker-1");
+        let Err(refused) = other.warm(&VolumeName::from("frozen")) else {
+            panic!("a sealed segment with no header is taken as empty");
+        };
+        assert!(
+            refused.to_string().contains("has no header in the pool"),
+            "it says why: {refused}"
+        );
+    }
+}
+
+/// A segment the record holds for a layer here whose header reads as never
+/// written while a batch of the layer stands behind it fails the open: it
+/// is never taken as one with nothing in it. On a bucket held in memory,
+/// appending and not.
+#[test]
+fn a_held_segment_with_no_header_but_a_batch_behind_it_fails_the_open() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        open_on(&place, "worker-0");
+        let data = pattern(9, 64 * 1024);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        disk.write(0, &data).expect("a write");
+        disk.flush().expect("a flush");
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        let key = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects.piece(key).is_some_and(|piece| {
+                    piece.starts_with(b"VXSG")
+                        && piece.windows(4096).any(|window| window == &data[..4096])
+                })
+            })
+            .expect("the log's first piece, its header and the write");
+        let mut piece = objects.piece(&key).expect("the piece").to_vec();
+        piece[..4096].fill(0);
+        objects.put_piece(&key, &piece);
+        let engine = place.worker("worker-0");
+        let Err(refused) = engine.warm(&VolumeName::from("v")) else {
+            panic!("a held segment with a batch behind its missing header is taken as empty");
+        };
+        assert!(
+            refused
+                .to_string()
+                .contains("though what stands behind it is this layer's"),
+            "it says why: {refused}"
+        );
+    }
 }
