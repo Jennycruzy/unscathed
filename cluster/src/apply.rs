@@ -4231,7 +4231,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         }
         proto::Doing::Start => {
             eleventh
-                && machine.phase() == Phase::Stopped
+                && (machine.phase() == Phase::Stopped || woken(state, machine))
                 && matches!(machine.wanted(), Phase::Running | Phase::Paused)
         }
         proto::Doing::Run => eleventh && machine.phase() == Phase::Stopped,
@@ -4240,6 +4240,9 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         return Ok(Answer::of(machine));
     }
     let given_up = matches!(doing, proto::Doing::Start | proto::Doing::Run);
+    // From the fourteenth rules a wake given up leaves the machine as it was
+    // before the wake: wanted hibernated, from the same point.
+    let wake_given_up = doing == proto::Doing::Start && woken(state, machine);
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if doing == proto::Doing::Move && !stayed.point.is_empty() {
         let point = stayed.point.clone();
@@ -4272,7 +4275,10 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             forget_dropped_from(machine, &dropped);
         }
         if given_up {
-            machine.set_wanted(Phase::Stopped);
+            machine.set_wanted(match wake_given_up {
+                true => Phase::Hibernated,
+                false => Phase::Stopped,
+            });
             machine.on = None;
             machine.waiting = None;
             machine.gently = None;
@@ -4293,6 +4299,16 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         },
     ));
     Ok(Answer::of(machine_at(state, &id)?))
+}
+
+/// From the fourteenth rules, whether `machine` is being woken: wanted up
+/// while still hibernated, from its point. A start of it the worker gives
+/// up is a wake given up.
+fn woken(state: &State, machine: &proto::Placed) -> bool {
+    crate::rules::fourteenth(state)
+        && machine.phase() == Phase::Hibernated
+        && machine.from.is_some()
+        && matches!(machine.wanted(), Phase::Running | Phase::Paused)
 }
 
 fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {

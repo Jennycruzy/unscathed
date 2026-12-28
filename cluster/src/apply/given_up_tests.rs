@@ -86,3 +86,44 @@ fn below_the_eleventh_rules_a_start_or_a_run_called_off_is_nothing() {
         assert_eq!((placed.wanted(), placed.called_off), (Phase::Running, None));
     }
 }
+
+/// From the fourteenth rules a wake its worker gives up leaves the machine
+/// as it was before the wake: wanted hibernated, from the same point, on no
+/// worker, saying why. Below them the word is nothing, and the wake waits.
+#[test]
+fn from_the_fourteenth_rules_a_wake_given_up_leaves_the_machine_wanted_hibernated_again() {
+    let why = "its vmm ended as it started, 5 times in a row: cannot run a processor";
+    for rules in [13, 14] {
+        let mut state = machine(rules, Phase::Hibernated, Phase::Running);
+        state.update::<Machines, _>(&String::from("mch_g"), |machine| {
+            machine.from = Some(String::from("pnt_g"));
+        });
+        let placed = called_off(&mut state, proto::Doing::Start, why);
+        if rules == 13 {
+            assert_eq!((placed.wanted(), placed.called_off), (Phase::Running, None));
+            continue;
+        }
+        assert_eq!(placed.wanted(), Phase::Hibernated);
+        assert_eq!(placed.phase(), Phase::Hibernated);
+        assert_eq!(placed.from.as_deref(), Some("pnt_g"), "from the same point");
+        assert_eq!(placed.on, None);
+        let off = placed.called_off.expect("the machine says it");
+        assert_eq!((off.doing(), off.why.as_str()), (proto::Doing::Start, why));
+        let woken = apply_to(
+            &mut state,
+            proto::Change {
+                change: Some(Change::WakeMachine(proto::WakeMachine {
+                    machine: String::from("mch_g"),
+                    ..Default::default()
+                })),
+            },
+        );
+        // A later wake is taken as a wake: here it finds no worker with room,
+        // as a wake of any hibernated machine would, and is not refused as
+        // of a machine in the wrong phase.
+        let Outcome::Refused(refusal) = woken else {
+            panic!("no worker here has room: {woken:?}");
+        };
+        assert_eq!(refusal.detail_type, "virtax.machine.NoRoom", "{refusal:?}");
+    }
+}
