@@ -1664,3 +1664,111 @@ impl Users for Other {
         Ok(Some((OTHER, OTHER)))
     }
 }
+
+/// Lets this process hold as many descriptors as it may: a removal holds one
+/// a level, as the worker's unit lets it.
+fn as_many_descriptors_as_may_be() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live rlimit the calls read and write.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+        limit.rlim_cur = limit.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+    }
+}
+
+/// A chain of directories `depth` deep below `top`, each named `a`, made as
+/// the service's user would: by descriptor, so no path is ever too long.
+fn chain(top: &Path, depth: usize) {
+    let top = std::ffi::CString::new(top.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the names are NUL-terminated; each descriptor is closed once
+    // the next is open.
+    unsafe {
+        let mut fd = libc::open(top.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+        assert!(fd >= 0);
+        for _ in 0..depth {
+            assert_eq!(libc::mkdirat(fd, c"a".as_ptr(), 0o700), 0);
+            let next = libc::openat(fd, c"a".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+            assert!(next >= 0);
+            libc::close(fd);
+            fd = next;
+        }
+        libc::close(fd);
+    }
+}
+
+async fn until_gone(directory: &Path) {
+    for _ in 0..3000 {
+        if !directory.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{} is never removed", directory.display());
+}
+
+/// However deep a tree the service's user makes in what it owns, the worker
+/// removes it with the service, on the blocking thread it removes it on,
+/// and lives on.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_tree_of_any_depth_is_removed_with_its_service_and_the_worker_lives() {
+    as_many_descriptors_as_may_be();
+    let trial = as_root_trial();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let started = trial.hosts_as(Arc::new(Nobody)).prepare(&service).unwrap();
+    kill(started.process.pid());
+    let (data, files) = (directory.join("data"), directory.join("files"));
+    as_the_services_user(move || {
+        chain(&data, 50_000);
+        chain(&files, 1_000);
+    })
+    .join()
+    .unwrap();
+    let without = CancellationToken::new();
+    trial.hosts_as(Arc::new(Nobody)).keep(&[], &without);
+    until_gone(&directory).await;
+    without.cancel();
+}
+
+/// A filesystem mounted inside a service's directory is never gone into:
+/// what is on it stays, the rest is removed with the service.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_mount_in_a_services_directory_is_never_gone_into() {
+    let trial = as_root_trial();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let started = trial.hosts_as(Arc::new(Nobody)).prepare(&service).unwrap();
+    kill(started.process.pid());
+    let mounted = directory.join("data/mounted");
+    fs::create_dir(&mounted).unwrap();
+    fs::write(directory.join("data/beside"), "the service's").unwrap();
+    let mount = Command::new("mount")
+        .args(["-t", "tmpfs", "tmpfs"])
+        .arg(&mounted)
+        .status()
+        .unwrap();
+    assert!(mount.success());
+    fs::write(mounted.join("on-it"), "another filesystem's").unwrap();
+    let without = CancellationToken::new();
+    trial.hosts_as(Arc::new(Nobody)).keep(&[], &without);
+    for _ in 0..500 {
+        if !directory.join("data/beside").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let on_it = fs::read_to_string(mounted.join("on-it"));
+    let beside = directory.join("data/beside").exists();
+    let config = directory.join("config.json").exists();
+    let _ = Command::new("umount").arg(&mounted).status();
+    without.cancel();
+    assert_eq!(on_it.unwrap(), "another filesystem's");
+    assert!(!beside, "what is beside the mount is removed");
+    assert!(!config, "and the rest of the directory");
+}

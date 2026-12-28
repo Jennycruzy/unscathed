@@ -409,14 +409,15 @@ impl Hosts {
         for (_, record) in unlisted(&self.pids.join(STARTED)) {
             let _ = fs::remove_file(record);
         }
-        for (name, directory) in unlisted(&self.root) {
-            match fs::remove_dir_all(&directory) {
+        for (name, _) in unlisted(&self.root) {
+            let removed = Held::open(&self.root).and_then(|root| root.remove_tree(name.as_ref()));
+            match removed {
                 Ok(()) => tracing::info!(
                     service = name,
                     "the directory of a host service the configuration no longer lists is removed"
                 ),
                 Err(error) => {
-                    tracing::warn!(service = name, "its directory cannot be removed: {error}");
+                    tracing::warn!(service = name, "its directory cannot be removed: {error:#}");
                 }
             }
         }
@@ -996,9 +997,8 @@ fn keep_files(
         (Err(error), None) => return Err(error),
     };
     let aside = place.directory.join(MAKING);
-    if aside.exists() {
-        fs::remove_dir_all(&aside)?;
-    }
+    let directory = Held::open(&place.directory)?;
+    directory.remove_tree(MAKING.as_ref())?;
     // 0700 from the moment it is made: the umask can only take from it.
     fs::DirBuilder::new().mode(0o700).create(&aside)?;
     let making = aside.join(FILES);
@@ -1028,9 +1028,7 @@ fn keep_files(
         made.give(uid, gid)?;
     }
     durable::sync_tree(steps, &making)?;
-    if files.exists() {
-        fs::remove_dir_all(&files)?;
-    }
+    directory.remove_tree(FILES.as_ref())?;
     durable::rename_kept(steps, &making, &files)?;
     // Empty now; one left by a stop here is removed at the next unpack.
     let _ = fs::remove_dir(&aside);
