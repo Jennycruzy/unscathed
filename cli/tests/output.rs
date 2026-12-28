@@ -71,6 +71,38 @@ fn vx_ends_quietly_when_its_output_is_closed() {
     }
 }
 
+/// What vx cannot write to its standard output, a full disk among them,
+/// fails it as unavailable and says why, never as done.
+#[cfg(target_os = "linux")]
+#[test]
+fn vx_fails_when_its_output_cannot_be_written() {
+    let into_full = |words: &[&str]| {
+        let home = std::env::temp_dir().join(format!("vx-output-{}", std::process::id()));
+        Command::new(env!("CARGO_BIN_EXE_vx"))
+            .args(words)
+            .env("HOME", &home)
+            .env("LOCALAPPDATA", &home)
+            .env_remove("VIRTAX_API")
+            .env_remove("VIRTAX_API_KEY")
+            .stdout(std::fs::File::create("/dev/full").expect("/dev/full"))
+            .output()
+            .expect("vx runs")
+    };
+    let out = into_full(&["--help"]);
+    assert_eq!(out.status.code(), Some(7));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.starts_with("error: standard output cannot be written\n"),
+        "{said}"
+    );
+    assert!(said.contains("No space left on device"), "{said}");
+    let out = into_full(&["--json", "--help"]);
+    assert_eq!(out.status.code(), Some(7));
+    let fields: serde_json::Value = serde_json::from_slice(&out.stderr).expect("json");
+    assert_eq!(fields["failure"], "unavailable");
+    assert_eq!(fields["reason"], "standard output cannot be written");
+}
+
 #[test]
 fn a_group_given_no_command_prints_its_usage_and_another_word_names_the_nearest() {
     let bare = vx(&["machine"]);
