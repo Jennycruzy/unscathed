@@ -382,6 +382,26 @@ fn a_raise_into_the_fourteenth_waits_while_a_live_node_that_is_no_member_holds_a
         None,
         "a raise from below the fourteenth to past it is held back too"
     );
+    let mut listening = holding(13);
+    let Ok(_) =
+        listening.put::<virtax_cluster::state::Listeners>(virtax_cluster::proto::Listener {
+            node: String::from("ingress-8"),
+            dns: Some(virtax_cluster::proto::Dns {
+                address: String::from("198.51.100.53"),
+                name: String::from("ns1.example.org"),
+            }),
+        });
+    let heard_both = [("ingress-7", now), ("ingress-8", now)]
+        .into_iter()
+        .map(|(node, at)| (String::from(node), at))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let live_listener = super::live_holders(&listening, &heard_both, now, within);
+    assert_eq!(
+        live_listener.get("ingress-8"),
+        Some(&vec![String::from("198.51.100.53")]),
+        "a node that answers DNS at an address no range has holds it too"
+    );
+    assert_eq!(super::raise_to(&listening, Some(14), &live_listener), None);
     assert_eq!(
         super::holders_no_member(&state),
         std::collections::BTreeMap::from([(

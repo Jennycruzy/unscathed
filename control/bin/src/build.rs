@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use virtax_cluster::Cluster;
 use virtax_cluster::proto::{Built, Noted, RaiseRules, change::Change};
 
-use virtax_cluster::state::{ControlApplies, ControlBuilds, Members, Ranges, State};
+use virtax_cluster::state::{ControlApplies, ControlBuilds, Listeners, Members, Ranges, State};
 
 use crate::api::Api;
 
@@ -170,9 +170,10 @@ pub fn live_holders(
     holders
 }
 
-/// Every node that holds an address of a range and is neither a member nor a
-/// control node the cluster knows, heard of late or not: what a raise into
-/// the fourteenth rules frees. Each with the addresses it holds.
+/// Every node that holds an address of a range, or answers DNS at an
+/// address, and is neither a member nor a control node the cluster knows,
+/// heard of late or not: what a raise into the fourteenth rules frees. Each
+/// with the addresses it holds, its listener's last when no range has it.
 pub fn holders_no_member(state: &State) -> BTreeMap<String, Vec<String>> {
     let known = |node: &String| {
         state.table::<Members>().get(node).is_some()
@@ -185,6 +186,21 @@ pub fn holders_no_member(state: &State) -> BTreeMap<String, Vec<String>> {
                 .entry(held.by.clone())
                 .or_default()
                 .push(held.address.clone());
+        }
+    }
+    // A node that answers DNS holds its listener's address too, whether or
+    // not a range has it: at the raise its listener goes as its addresses do.
+    for listener in state.table::<Listeners>().in_order() {
+        let Some(dns) = listener
+            .dns
+            .as_ref()
+            .filter(|dns| !dns.address.is_empty() && !known(&listener.node))
+        else {
+            continue;
+        };
+        let held = holders.entry(listener.node.clone()).or_default();
+        if !held.contains(&dns.address) {
+            held.push(dns.address.clone());
         }
     }
     holders
