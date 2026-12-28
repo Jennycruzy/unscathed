@@ -184,7 +184,7 @@ const classes: Partial<Record<grpc.status, FailureClass>> = {
   [grpc.status.NOT_FOUND]: "missing",
   [grpc.status.FAILED_PRECONDITION]: "conflict",
   [grpc.status.RESOURCE_EXHAUSTED]: "exhausted",
-  // The control API sends no OUT_OF_RANGE: it is gRPC's own, for a message past what a side reads, as in every SDK.
+  // OUT_OF_RANGE is the library's own status for a message past what one side reads, whichever side (rules/grpc `tooLong`).
   [grpc.status.OUT_OF_RANGE]: "exhausted",
   [grpc.status.UNAVAILABLE]: "unavailable",
 };

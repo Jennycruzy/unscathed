@@ -2746,8 +2746,8 @@ impl From<tonic::Status> for Error {
             Code::InvalidArgument => Class::Invalid,
             Code::NotFound => Class::Missing,
             Code::FailedPrecondition | Code::AlreadyExists | Code::Aborted => Class::Conflict,
-            // The control API sends no OutOfRange: it is tonic's own, for a message past what a side reads
-            // (`virtax_client::MOST_ANSWER`), which the TypeScript and Python SDKs' gRPC gives as ResourceExhausted.
+            // OutOfRange is the library's own status for a message past what one side reads, whichever side: a
+            // request past what control reads, or an answer past `virtax_client::MOST_ANSWER` (rules/grpc `tooLong`).
             Code::ResourceExhausted | Code::OutOfRange => Class::Exhausted,
             Code::PermissionDenied | Code::Unauthenticated => Class::Forbidden,
             Code::Unimplemented => return Self::Unavailable(Unavailable::NotInApi),

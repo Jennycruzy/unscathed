@@ -28,9 +28,10 @@ def test_a_list_past_64_mib_is_read_whole() -> None:
         assert len(client.machine.list()) == count
 
 
-def test_a_message_past_what_a_side_reads_is_exhausted() -> None:
-    """gRPC gives a message past what a side reads as OUT_OF_RANGE, which the control API itself never sends: it is
-    exhausted, as in every SDK."""
+def test_a_request_past_what_control_reads_is_exhausted() -> None:
+    """Control's tonic refuses a request past what it reads with OUT_OF_RANGE, in these words: it is exhausted, as in
+    every SDK (rules/grpc tooLong). The fake is gRPC's own server, which would refuse it with a status of its own, so
+    it is told to say control's."""
     import grpc
 
     from .fake import Failing, serving
@@ -38,11 +39,14 @@ def test_a_message_past_what_a_side_reads_is_exhausted() -> None:
     with serving() as (fake, at), virtax.Client(at) as client:
         fake.answer(
             "virtax.control.machine.Machine/List",
-            Failing(grpc.StatusCode.OUT_OF_RANGE, "Received message larger than max (4194305 vs. 4194304)"),
+            Failing(
+                grpc.StatusCode.OUT_OF_RANGE,
+                "Error, decoded message length too large: found 5242890 bytes, the limit is: 4194304 bytes",
+            ),
         )
         try:
             client.machine.list()
         except virtax.Exhausted:
             pass
         else:
-            raise AssertionError("an answer past what is read")
+            raise AssertionError("a request past what control reads")

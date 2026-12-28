@@ -31,13 +31,14 @@ test("a list past 4 MiB is read whole", async () => {
   expect(listed.length).toBe(count);
 });
 
-test("a message past what a side reads is exhausted, as in every SDK", async () => {
-  // gRPC gives a message past what a side reads as OUT_OF_RANGE, which the control API itself never sends.
+test("a request past what control reads is exhausted, as in every SDK", async () => {
+  // Control's tonic refuses a request past what it reads with OUT_OF_RANGE, in these words (rules/grpc `tooLong`).
+  // The fake here is grpc-js's server, which would refuse it with a status of its own, so the handler says control's.
   const grpc = await import("@grpc/grpc-js");
   cluster = await control({
     handlers: {
       "Machine.List": () => {
-        throw Object.assign(new Error("Received message larger than max (4194305 vs 4194304)"), { code: grpc.status.OUT_OF_RANGE, details: "Received message larger than max (4194305 vs 4194304)", metadata: new grpc.Metadata() });
+        throw Object.assign(new Error("Error, decoded message length too large: found 5242890 bytes, the limit is: 4194304 bytes"), { code: grpc.status.OUT_OF_RANGE, details: "Error, decoded message length too large: found 5242890 bytes, the limit is: 4194304 bytes", metadata: new grpc.Metadata() });
       },
     },
   });

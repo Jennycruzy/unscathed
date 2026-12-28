@@ -25,8 +25,8 @@ async fn a_list_past_four_mebibytes_is_read_whole() {
     assert_eq!(listed.len(), MACHINES);
 }
 
-/// An answer past what a client reads is exhausted, as the TypeScript and Python SDKs say it: tonic gives it as
-/// OutOfRange, and the control API itself sends none.
+/// An answer past what a client reads is exhausted, as in every client (rules/grpc `tooLong`): tonic gives it as
+/// OutOfRange, in its own words, which this stands for, a list past a gibibyte being too large to make here.
 #[tokio::test]
 async fn an_answer_past_what_a_client_reads_is_exhausted() {
     let (fake, client) = Fake::start().await;
@@ -37,6 +37,23 @@ async fn an_answer_past_what_a_client_reads_is_exhausted() {
         ),
     );
     let refused = client.machines().list().await.expect_err("past the limit");
+    assert!(
+        matches!(refused, virtax::Error::Exhausted(_)),
+        "{refused:?}"
+    );
+}
+
+/// A request past what control reads is exhausted too: control's tonic refuses it with OutOfRange, as the fake's
+/// does here for a name of 5 MiB (a server reads 4 MiB of a request).
+#[tokio::test]
+async fn a_request_past_what_control_reads_is_exhausted() {
+    let (_fake, client) = Fake::start().await;
+    let refused = client
+        .machines()
+        .list()
+        .name("x".repeat(5 << 20))
+        .await
+        .expect_err("a request past what the server reads");
     assert!(
         matches!(refused, virtax::Error::Exhausted(_)),
         "{refused:?}"
