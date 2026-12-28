@@ -252,7 +252,7 @@ impl Lane {
 mod lane_tests;
 
 /// From when [`unanswered`] counts the silence of the control nodes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Counted {
     /// From the majority's last answer: for a change still waiting for its
     /// turn, which nothing is lost by refusing.
@@ -281,9 +281,16 @@ async fn unanswered(raft: &Raft, since: tokio::time::Instant, counted: Counted) 
     use openraft::Instant as _;
     let metrics = raft.metrics();
     loop {
-        let left = {
+        let left = 'left: {
             let now = metrics.borrow_watched();
             let alone = now.membership_config.membership().voter_ids().count() < 2;
+            // A control node alone has no others to hear from: a change put
+            // to it is answered unknown once it is not written as long as
+            // others would wait, and a change waiting for its turn waits.
+            if alone {
+                break 'left (counted == Counted::NoEarlierThanSince)
+                    .then(|| crate::heard::LEADER_LOST_AFTER.saturating_sub(since.elapsed()));
+            }
             let acked = now
                 .last_quorum_acked
                 .as_ref()
@@ -293,7 +300,7 @@ async fn unanswered(raft: &Raft, since: tokio::time::Instant, counted: Counted) 
                 (Some(acked), Counted::FromTheAnswer) => acked,
                 (Some(acked), Counted::NoEarlierThanSince) => acked.min(since.elapsed()),
             };
-            (!alone).then(|| crate::heard::LEADER_LOST_AFTER.saturating_sub(answered))
+            Some(crate::heard::LEADER_LOST_AFTER.saturating_sub(answered))
         };
         match left {
             Some(left) if left.is_zero() => return,
@@ -377,10 +384,16 @@ impl Proposer {
         )
     }
 
+    /// The term this node knows the cluster to be in.
+    fn term(&self) -> Option<u64> {
+        Some(self.raft.as_ref()?.metrics().borrow_watched().current_term)
+    }
+
     /// Returns once `node` is no longer the control node this node takes to
-    /// lead.
-    async fn gone(&self, node: u64) {
-        while self.leader() == Some(node) {
+    /// lead, or leads in a term newer than `term`: one started again, whose
+    /// old program can never answer what was asked of it before.
+    async fn gone(&self, node: u64, term: Option<u64>) {
+        while self.leader() == Some(node) && self.term() <= term {
             tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8).await;
         }
     }
@@ -498,7 +511,7 @@ impl Proposer {
                 biased;
                 answered = raft.client_write(proposal) => answered,
                 () = unanswered(raft, put, Counted::NoEarlierThanSince) => {
-                    tracing::warn!(from, "a change put to the control nodes is answered unknown: no majority of them has answered this leader for as long as they wait before choosing another, and it may or may not be made");
+                    tracing::warn!(from, "a change put to the control nodes is answered unknown: no majority of them has answered this leader for as long as they wait before choosing another, or, a control node alone, it is not written in that time; it may or may not be made");
                     crate::raft::metrics::proposed("unknown");
                     return Err(NotProposed::Unknown(UNANSWERED.to_owned()));
                 }
@@ -541,11 +554,12 @@ impl Proposer {
                 }),
             };
             let mut up = up.clone();
+            let term = self.term();
             let call = up.propose(request);
             let answered = if leader == Some(*node) {
                 tokio::select! {
                     answered = call => Some(answered),
-                    () = self.gone(*node) => None,
+                    () = self.gone(*node, term) => None,
                 }
             } else {
                 tokio::time::timeout(NOT_LEADING_PATIENCE, call).await.ok()
