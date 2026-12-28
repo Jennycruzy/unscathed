@@ -4993,8 +4993,9 @@ fn checkpoint_segment(
 
 /// At a short pool, borrows the segments the log lacks from `ordinal` up to
 /// the last it has written into, all of them or none, out of what the worker
-/// keeps for what is new: only as many as the segments it holds that its map
-/// no longer reaches, which a checkpoint past what is borrowed for gives back.
+/// keeps for what is new: only as many as the segments its map no longer
+/// reaches, those it holds and those of the tail itself, which a checkpoint
+/// past what is borrowed for gives back.
 /// None when the worker lends none, or not all.
 ///
 /// So what a layer has borrowed is at every instant at most what it gives
@@ -5019,6 +5020,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .filter(|ordinal| layer.store.place(*ordinal).is_none())
             .collect();
         let before = layer.store.ordinal(log.pushed);
+        let end = log.end;
         drop(log);
         let map = layer
             .map
@@ -5031,7 +5033,16 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .into_iter()
             .filter(|placed| *placed < before && !live.contains_key(placed))
             .count();
-        (wanted, returns)
+        // The tail's own segments the map no longer reaches come back with
+        // the rest once the push and the checkpoint pass them: written over
+        // already, the log never reaches them again. Not the one the log
+        // ends in, where the next writes go: it may be reached yet.
+        let ends_in = layer.store.ordinal(end);
+        let unreached = wanted
+            .iter()
+            .filter(|ordinal| **ordinal != ends_in && !live.contains_key(ordinal))
+            .count();
+        (wanted, returns + unreached)
     };
     let (Ok(count), Ok(returns)) = (u32::try_from(wanted.len()), u32::try_from(returns)) else {
         return Ok(None);
