@@ -1358,6 +1358,26 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         state.delete::<Listeners>(&change.node);
         public::refresh_name_servers(state, &before, None);
     }
+    // From the fourteenth rules a node that leaves holds no address: the
+    // hosts' records are made again without it, and another node's
+    // configuration may name it.
+    if fourteenth {
+        let rows: Vec<proto::Range> = state
+            .table::<Ranges>()
+            .by_in_order::<RangeByHolder>(&change.node..=&change.node)
+            .map(|range| {
+                let mut range = range.clone();
+                range.held.retain(|held| held.by != change.node);
+                range
+            })
+            .collect();
+        if !rows.is_empty() {
+            for row in rows {
+                let Ok(_) = state.put::<Ranges>(row);
+            }
+            public::refresh_hosts(state);
+        }
+    }
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
 

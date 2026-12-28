@@ -826,3 +826,91 @@ fn walks_over_ranges_of_every_shape_answer_as_the_walk_of_every_address() {
     }
     assert_eq!(asked, 24_000);
 }
+
+/// From the fourteenth rules an ingress node that leaves holds no address,
+/// and another node holds it once its configuration names it; below them
+/// the address stays held by the node that left, and the other is not given
+/// it.
+#[test]
+fn from_the_fourteenth_rules_a_node_that_leaves_holds_no_address() {
+    let holder = |state: &State| -> Vec<String> {
+        state
+            .table::<Ranges>()
+            .in_order()
+            .flat_map(|range| range.held.iter())
+            .filter(|held| held.address == SHARED)
+            .map(|held| held.by.clone())
+            .collect()
+    };
+    for (rules, after) in [(13, vec!["i1"]), (14, vec!["i2"])] {
+        let mut state = State::from(proto::State {
+            rules,
+            ..Default::default()
+        });
+        for name in ["i1", "i2"] {
+            done::<proto::Member>(run(
+                &mut state,
+                Change::Join(proto::JoinNode {
+                    name: String::from(name),
+                    at: String::from(SHARED),
+                    kind: proto::NodeKind::Ingress as i32,
+                    applies: Some(crate::APPLIES),
+                    has: None,
+                }),
+            ));
+        }
+        let hold = |state: &mut State, node: &str| {
+            done::<proto::Noted>(run(
+                state,
+                Change::HoldAddresses(proto::HoldAddresses {
+                    node: String::from(node),
+                    held: vec![held("web", proto::RangeUse::Hosts, Vec::new())],
+                    dns: None,
+                }),
+            ));
+        };
+        state
+            .put::<crate::state::Hosts>(proto::Host {
+                id: String::from("hst-1"),
+                hostname: String::from("web.example.com"),
+                dns: Some(proto::host::Dns::Owner(proto::host::ByOwner::default())),
+                ..Default::default()
+            })
+            .expect("the host is put");
+        let published = |state: &State| -> Vec<String> {
+            match state
+                .table::<crate::state::Hosts>()
+                .get(&String::from("hst-1"))
+                .and_then(|host| host.dns.clone())
+            {
+                Some(proto::host::Dns::Owner(owner)) => owner.addresses,
+                other => panic!("an owner's host: {other:?}"),
+            }
+        };
+        hold(&mut state, "i1");
+        assert_eq!(holder(&state), ["i1"], "at rules {rules}");
+        assert_eq!(published(&state), [SHARED], "at rules {rules}");
+        done::<proto::Left>(run(
+            &mut state,
+            Change::Leave(proto::LeaveNode {
+                node: String::from("i1"),
+            }),
+        ));
+        let left: Vec<&str> = match rules {
+            13 => vec!["i1"],
+            _ => vec![],
+        };
+        assert_eq!(holder(&state), left, "at rules {rules}: after the leave");
+        let still: Vec<&str> = match rules {
+            13 => vec![SHARED],
+            _ => vec![],
+        };
+        assert_eq!(
+            published(&state),
+            still,
+            "at rules {rules}: the host's addresses after the leave"
+        );
+        hold(&mut state, "i2");
+        assert_eq!(holder(&state), after, "at rules {rules}: after i2's hold");
+    }
+}
