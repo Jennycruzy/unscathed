@@ -163,3 +163,40 @@ fn from_the_fourteenth_rules_words_from_before_the_switch_are_the_worker_s_it_ca
     done::<proto::Placed>(waits(&mut state, "w1", 1, ""));
     assert_eq!(waiting(&state), None);
 }
+
+/// From the fourteenth rules a worker that leaves, dead, while a machine
+/// arrives from it says no more why the machine waits: its words go, and
+/// they do not come back when the other worker says none.
+#[test]
+fn from_the_fourteenth_rules_the_words_of_a_worker_that_leaves_go_with_it() {
+    let mut state = at(14);
+    done::<proto::Placed>(waits(&mut state, "w2", 1, "taking it over"));
+    done::<proto::Placed>(waits(&mut state, "w1", 1, "held still"));
+    assert_eq!(waiting(&state).as_deref(), Some("held still"));
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from("w1"),
+            found: proto::Found::Dead as i32,
+        })),
+    ));
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Drain(proto::DrainNode {
+            node: String::from("w1"),
+        })),
+    ));
+    done::<proto::Left>(apply(
+        &mut state,
+        change(Change::Leave(proto::LeaveNode {
+            node: String::from("w1"),
+        })),
+    ));
+    assert_eq!(
+        waiting(&state).as_deref(),
+        Some("taking it over"),
+        "the words of the worker that left go"
+    );
+    done::<proto::Placed>(waits(&mut state, "w2", 2, ""));
+    assert_eq!(waiting(&state), None, "and they do not come back");
+}

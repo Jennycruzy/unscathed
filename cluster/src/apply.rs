@@ -1373,6 +1373,9 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     if crate::rules::ninth(state) {
         pin::worker_left(state, &change.node);
     }
+    if fourteenth {
+        words_of_one_gone(state, &change.node);
+    }
     for name in held {
         match fourteenth {
             true => lost::mark(state, &name, Some(change.node.clone())),
@@ -2208,6 +2211,25 @@ fn frozen_layers(state: &mut State, disk: &str, live: &str) -> Vec<proto::ChainL
         .collect();
     known_layer(state, disk_layer(live));
     chain
+}
+
+/// From the fourteenth rules a node that leaves says no more why a machine
+/// waits: its words go from every machine arriving, and each shows the
+/// other worker's, if it said any.
+fn words_of_one_gone(state: &mut State, node: &str) {
+    let rows: Vec<proto::WaitingSaid> = state
+        .table::<crate::state::WaitingSaid>()
+        .in_order()
+        .filter(|said| said.words.iter().any(|words| words.by == node))
+        .cloned()
+        .collect();
+    for mut said in rows {
+        said.words.retain(|words| words.by != node);
+        let shown = said.words.last().map(|words| words.why.clone());
+        let machine = said.machine.clone();
+        let Ok(_) = state.put::<crate::state::WaitingSaid>(said);
+        let _ = change_machine(state, &machine, |machine| machine.waiting = shown);
+    }
 }
 
 fn waiting(state: &mut State, report: proto::reported::Waiting, by: &str) -> Applied {
