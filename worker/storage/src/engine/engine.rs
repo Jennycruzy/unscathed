@@ -2782,7 +2782,10 @@ impl Engine {
         };
         let from = replayed.from;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
-        refuse_unplaced(name, &layer)?;
+        if let Err(refused) = refuse_unplaced(name, &layer) {
+            layer.store.fetches_ended();
+            return Err(refused);
+        }
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(Recovered::Opened(layer))

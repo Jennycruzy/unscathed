@@ -738,9 +738,6 @@ pub fn forget_link(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// For a test of a disk a later build wrote: the link of layer `name` under
-/// `root` moved from its `follows` file into its record, as that build
-/// writes it. Whether it had one.
 /// For a test: the dirs under which a keeper waits this long before it
 /// writes the chunks it took, as a slow disk would have it.
 #[cfg(feature = "testing")]
@@ -767,6 +764,9 @@ fn keeps_slowly_here(dir: &Path) -> Option<Duration> {
         .map(|(_, wait)| *wait)
 }
 
+/// For a test of a disk a later build wrote: the link of layer `name` under
+/// `root` moved from its `follows` file into its record, as that build
+/// writes it. Whether it had one.
 #[cfg(feature = "testing")]
 pub fn link_into_record(root: &Path, name: &str) -> io::Result<bool> {
     let dir = root.join(escaped(name));
