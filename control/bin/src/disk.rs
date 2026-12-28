@@ -242,10 +242,6 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Di
 #[cfg(test)]
 mod listed_tests;
 
-/// A copy as the cluster decides it. Under the fourth rules applying the copy
-/// refuses a disk not let go or not made whole, so this node's copy of the
-/// state, which may be behind, is not asked; before them it is the only one
-/// that refuses.
 /// The disk `request` grows, grown: refused while it is not ready yet.
 pub(crate) async fn grown(agrees: &impl Agrees, request: GrowRequest) -> Result<Disk, Status> {
     let state = agrees.state();
@@ -274,6 +270,10 @@ pub(crate) async fn grown(agrees: &impl Agrees, request: GrowRequest) -> Result<
 #[cfg(test)]
 mod grow_tests;
 
+/// A copy as the cluster decides it. Under the fourth rules applying the copy
+/// refuses a disk not let go or not made whole, so this node's copy of the
+/// state, which may be behind, is not asked; before them it is the only one
+/// that refuses.
 pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result<Disk, Status> {
     if let Some(refusal) = virtax_cluster::apply::lost::lost(&agrees.state(), &request.disk) {
         return Err(crate::failure::refused(&refusal));
