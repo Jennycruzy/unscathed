@@ -1147,3 +1147,23 @@ async fn a_stop_given_while_a_restart_waits_on_its_storage_servers_says_the_mach
     assert!(said_gone, "the stop says the machine gone before it waits");
     assert!(waited, "and waits for the end to be said");
 }
+
+/// A vmm built ahead restores a state only over the assets it was taken on,
+/// as a start from a state takes it (`taken_on`): a state that names none is
+/// not restored over a machine built ahead over some, nor one that names them
+/// in words no name has, and a state over the same assets is.
+#[tokio::test]
+async fn a_vmm_built_ahead_restores_a_state_only_over_the_assets_it_names() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let (prepared_on, _) = made(&two.first, cache.path());
+    assert!(super::restored_over(prepared_on.as_str(), Some(&prepared_on)).is_ok());
+    assert!(super::restored_over("", None).is_ok(), "none over none");
+    let none = super::restored_over("", Some(&prepared_on))
+        .expect_err("a state naming no assets is not restored over some");
+    assert_eq!(refusal(&none).taken, "");
+    assert_eq!(refusal(&none).handed.as_deref(), Some(prepared_on.as_str()));
+    let wrong = super::restored_over("not a name", Some(&prepared_on))
+        .expect_err("a state naming its assets wrongly is not restored");
+    assert_eq!(wrong.code(), tonic::Code::InvalidArgument);
+}
