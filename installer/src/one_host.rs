@@ -582,40 +582,39 @@ pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>
 /// first, then its rules), Docker's own chain for rules of the host's whole when it is there, and firewalld's state.
 pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; sudo -n iptables -S FORWARD 2>/dev/null | sed 's/^/forward /'; sudo -n iptables -S DOCKER-USER 2>/dev/null | sed 's/^/docker-user /'; echo \"firewalld $(sudo -n firewall-cmd --state 2>/dev/null)\"";
 
-/// Whether iptables' FORWARD chain, as [`FIREWALL_LOOK`] said it, drops what machines of `machines` send out: its
-/// policy is DROP, and no rule of it or of Docker's DOCKER-USER accepts with an address or block that holds the
-/// machines' block, as the worker judges its host's forward path. The chain to give the lines in when it does:
-/// Docker's, when the host has it, since Docker keeps what is put there.
+/// Whether iptables' FORWARD chain, as [`FIREWALL_LOOK`] said it, drops what machines of `machines` send out, as
+/// virtax_forward_path judges it for the worker too: its policy is DROP, and no rule of the shapes the warning gives,
+/// reached in FORWARD or in the DOCKER-USER it jumps to before anything that may drop them, lets them out and back.
+/// The chain to give the lines in when it does: Docker's, when the host has it, since Docker keeps what is put there.
 pub(crate) fn forward_dropping(said: &str, machines: &str) -> Option<(&'static str, &'static str)> {
-    let lines = |key: &'static str| {
-        said.lines()
-            .filter_map(move |line| line.strip_prefix(key)?.strip_prefix(' '))
-            .map(str::trim)
+    let rules: Vec<&str> = said
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("forward ")
+                .or_else(|| line.strip_prefix("docker-user "))
+        })
+        .map(str::trim)
+        .collect();
+    let rules = rules.join("\n");
+    let into = match virtax_forward_path::Block::parse(machines) {
+        Some(block) => virtax_forward_path::in_iptables(&rules, block)?.into,
+        None => rules
+            .lines()
+            .any(|line| line == "-P FORWARD DROP")
+            .then(
+                || match rules.lines().any(|line| line == "-N DOCKER-USER") {
+                    true => virtax_forward_path::Into::DockerUser,
+                    false => virtax_forward_path::Into::Forward,
+                },
+            )?,
     };
-    if lines("forward").next() != Some("-P FORWARD DROP") {
-        return None;
-    }
-    let block = Prefix::parse(machines);
-    let let_through = lines("forward")
-        .chain(lines("docker-user"))
-        .filter(|rule| rule.contains("-j ACCEPT"))
-        .any(|rule| block.is_some_and(|block| names_the_block(rule, block)));
-    if let_through {
-        return None;
-    }
-    Some(match lines("docker-user").any(|line| !line.is_empty()) {
-        true => ("DOCKER-USER", "Docker's chain for the host's own rules"),
-        false => ("FORWARD", "the FORWARD chain"),
-    })
-}
-
-/// Whether any address or block written in `rule` holds every address of `block`.
-fn names_the_block(rule: &str, block: Prefix) -> bool {
-    rule.split(|character: char| {
-        !(character.is_ascii_digit() || character == '.' || character == '/')
-    })
-    .filter_map(Prefix::parse)
-    .any(|named| block.within(named))
+    Some((
+        into.chain(),
+        match into {
+            virtax_forward_path::Into::DockerUser => "Docker's chain for the host's own rules",
+            virtax_forward_path::Into::Forward => "the FORWARD chain",
+        },
+    ))
 }
 
 /// What a single node's host's firewalls would do to it, in words, from what [`FIREWALL_LOOK`] said: each a warning
@@ -680,7 +679,7 @@ pub(crate) fn firewall_warnings(said: &str, spans: &[(u16, u16)], machines: &str
     }
     if let Some((chain, whose)) = forward_dropping(said, machines) {
         warnings.push(format!(
-            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it, and no rule of FORWARD or DOCKER-USER accepts {machines}), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
+            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it, and FORWARD, or the DOCKER-USER it jumps to, has no rule of the two below's shapes letting {machines} out and back before anything that may drop them), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
         ));
     }
     warnings

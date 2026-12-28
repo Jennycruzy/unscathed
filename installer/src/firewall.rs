@@ -254,7 +254,7 @@ pub(crate) fn warnings(said: &str, needs: &Needs, machines: &str) -> Vec<String>
         && let Some((chain, whose)) = crate::one_host::forward_dropping(said, machines)
     {
         warnings.push(format!(
-            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it, and no rule of FORWARD or DOCKER-USER accepts {machines}), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
+            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it, and FORWARD, or the DOCKER-USER it jumps to, has no rule of the two below's shapes letting {machines} out and back before anything that may drop them), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
         ));
     }
     warnings

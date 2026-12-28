@@ -688,63 +688,77 @@ fn an_ingress_address_outside_the_ranges_is_refused_before_any_host_is_changed()
 const DOCKER_LET_THROUGH: &str = "ufw Status: inactive\nforward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\nforward -A FORWARD -j DOCKER-FORWARD\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\ndocker-user -A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT\nfirewalld \n";
 
 #[test]
-fn a_forward_path_a_rule_lets_the_machines_through_is_said_nothing_of() {
+fn a_forward_path_the_warning_s_two_lines_let_the_machines_through_is_said_nothing_of() {
     use crate::one_host::{firewall_warnings, forward_dropping};
     let spans = [(30000, 32767)];
     assert_eq!(forward_dropping(DOCKER_LET_THROUGH, "10.64.0.0/10"), None);
     assert!(firewall_warnings(DOCKER_LET_THROUGH, &spans, "10.64.0.0/10").is_empty());
-    for (said, why) in [
-        (
-            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\n",
-            "a rule of FORWARD itself",
-        ),
-        (
-            "forward -P FORWARD DROP\nforward -A FORWARD -d 10.0.0.0/8 -j ACCEPT\n",
-            "a rule whose block holds the machines'",
-        ),
-        (
-            "forward -P FORWARD DROP\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -s 0.0.0.0/0 -j ACCEPT\n",
-            "a rule that accepts every address",
-        ),
-    ] {
-        assert_eq!(forward_dropping(said, "10.64.0.0/10"), None, "{why}");
-    }
+    let in_forward = "forward -P FORWARD DROP\nforward -A FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\n";
+    assert_eq!(
+        forward_dropping(in_forward, "10.64.0.0/10"),
+        None,
+        "the two lines in FORWARD itself, on a host without Docker"
+    );
 }
 
 #[test]
-fn a_forward_path_no_rule_lets_the_machines_through_is_still_warned_of() {
-    use crate::one_host::forward_dropping;
+fn a_forward_path_no_rule_of_the_warning_s_shapes_lets_through_is_still_warned_of() {
+    use crate::one_host::{firewall_warnings, forward_dropping};
+    let docker = |rules: &str| {
+        format!(
+            "forward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\ndocker-user -N DOCKER-USER\n{rules}docker-user -A DOCKER-USER -j RETURN\n"
+        )
+    };
+    let back = "docker-user -A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n";
     for (said, chain, why) in [
+        (docker(""), "DOCKER-USER", "Docker's chain with no rule of the host's"),
         (
-            "forward -P FORWARD DROP\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -j RETURN\n",
+            docker(back),
             "DOCKER-USER",
-            "Docker's chain with no rule of the host's",
+            "the answers' line without the line out",
         ),
         (
-            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/16 -j ACCEPT\n",
-            "FORWARD",
-            "a rule that accepts only part of the machines' block",
+            docker(&format!(
+                "docker-user -A DOCKER-USER -s 10.64.0.0/10 -i eth9 -j ACCEPT\n{back}"
+            )),
+            "DOCKER-USER",
+            "a line out on another interface",
         ),
         (
-            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j DROP\n",
-            "FORWARD",
-            "a rule that names the block and does not accept",
+            docker(&format!(
+                "docker-user -A DOCKER-USER -s 10.64.0.0/10 -p tcp -m tcp --dport 443 -j ACCEPT\n{back}"
+            )),
+            "DOCKER-USER",
+            "a line out for one port",
         ),
         (
-            "forward -P FORWARD DROP\nforward -A FORWARD -s 192.168.0.0/16 -j ACCEPT\n",
-            "FORWARD",
-            "a rule that accepts another block",
+            docker(&format!(
+                "docker-user -A DOCKER-USER -j RETURN\ndocker-user -A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT\n{back}"
+            )),
+            "DOCKER-USER",
+            "the lines after Docker's chain returned",
         ),
         (
-            "forward -P FORWARD DROP\nforward -A FORWARD -i docker0 -j ACCEPT\n",
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j DROP\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\nforward -A FORWARD -d 10.64.0.0/10 -j ACCEPT\n".to_owned(),
             "FORWARD",
-            "a rule that accepts with no address",
+            "a drop before them",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT-LATER\nforward -A FORWARD -d 10.64.0.0/10 -j ACCEPT\n".to_owned(),
+            "FORWARD",
+            "a chain named after ACCEPT",
         ),
     ] {
         assert_eq!(
-            forward_dropping(said, "10.64.0.0/10").map(|(chain, _)| chain),
+            forward_dropping(&said, "10.64.0.0/10").map(|(chain, _)| chain),
             Some(chain),
             "{why}"
+        );
+        let warned = firewall_warnings(&said, &[(30000, 32767)], "10.64.0.0/10");
+        assert!(
+            warned.len() == 1
+                && warned[0].contains(&format!("iptables -I {chain} -s 10.64.0.0/10 -j ACCEPT")),
+            "{why}: {warned:?}"
         );
     }
     assert_eq!(

@@ -233,7 +233,7 @@ fn a_worker_s_host_whose_rules_let_the_machines_through_is_not_told_of_forwardin
     assert_eq!(said.len(), 1);
     assert!(
         said[0].contains(&format!(
-            "no rule of FORWARD or DOCKER-USER accepts {MACHINES}), so machines reach nothing outside; let them, in Docker's chain for the host's own rules: iptables -I DOCKER-USER -s {MACHINES} -j ACCEPT"
+            "has no rule of the two below's shapes letting {MACHINES} out and back before anything that may drop them), so machines reach nothing outside; let them, in Docker's chain for the host's own rules: iptables -I DOCKER-USER -s {MACHINES} -j ACCEPT"
         )),
         "{}",
         said[0]

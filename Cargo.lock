@@ -5788,6 +5788,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-forward-path"
+version = "0.0.0"
+
+[[package]]
 name = "virtax-guest-module"
 version = "0.0.0"
 
@@ -5953,6 +5957,7 @@ dependencies = [
  "virtax-cluster",
  "virtax-control-api",
  "virtax-fabric-endpoint",
+ "virtax-forward-path",
  "virtax-license",
  "virtax-program",
  "windows-sys 0.61.2",
@@ -5994,6 +5999,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "virtax-fabric-maps",
+ "virtax-forward-path",
  "virtax-network-maps",
 ]
 
