@@ -115,7 +115,9 @@ async fn a_capture_asked_of_a_run_that_ended_unseen_is_never_taken_of_the_next()
         waiting_of(&staged, "mch-run")
     );
     for _ in 0..2 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Judged once the worker has seen its marker and let the machine's
+        // captures go: from then on a capture agreed before it is never taken.
+        until_captures_let_go(&staged, "mch-run").await;
         let point = point_of(&staged, "pnt-run").expect("the point is there");
         assert!(
             !point.ready,
