@@ -1106,11 +1106,18 @@ pub enum Conflict {
         block: String,
     },
     /// The worker still has machines on it, or, from the cluster's
-    /// fourteenth rules, still holds disks it has not let go.
+    /// fourteenth rules, still holds disks it has not let go. Its reason's
+    /// words stay "the worker still has machines on it" in both cases:
+    /// `disks` not empty means it is the disks that keep it.
+    ///
+    /// More fields may come: match it with `..`.
+    #[non_exhaustive]
     NotDrained {
         /// The worker.
         node: NodeName,
-        /// The disks it still holds, when that is why it does not leave.
+        /// The disks it still holds, when they are what keeps it from
+        /// leaving; empty before the fourteenth rules, and while machines
+        /// alone keep it.
         disks: Vec<String>,
     },
     /// The machine is not between two workers: it runs, or is paused, where the cluster has it, or it was never
