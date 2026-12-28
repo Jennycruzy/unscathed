@@ -696,7 +696,7 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         )
         .unwrap();
         steps.lose(lost);
-        let (digest, says, how) = keep_files(
+        let (digest, says, how, _) = keep_files(
             &place,
             &service,
             &trial.fake,
@@ -738,7 +738,7 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         .fake
         .down
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (digest, _, how) = keep_files(
+    let (digest, _, how, _) = keep_files(
         &place,
         &service,
         &trial.fake,
@@ -765,7 +765,7 @@ fn a_host_service_s_files_are_kept_only_once_made_safe() {
         matches!(hosts.compare(&service), Compared::Differs(_)),
         "it differs once the registry answers, and is replaced"
     );
-    let (_, _, how) = keep_files(
+    let (_, _, how, _) = keep_files(
         &place,
         &service,
         &trial.fake,
@@ -2358,4 +2358,103 @@ async fn as_root_a_host_service_locks_at_most_8_mib_whatever_the_worker_may() {
         "8192 8192",
         "in KiB, soft and hard"
     );
+}
+
+/// A copy found running while its registry does not answer runs on, and is
+/// held against its registry until it does: its tag moved meanwhile, it is
+/// started again once on its new image (#2854).
+#[tokio::test]
+async fn a_copy_found_while_its_registry_is_away_follows_its_tag_once_it_answers() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        runs(old),
+        "it runs on its kept files while the registry is away"
+    );
+    assert_eq!(trial.started("args").len(), 1);
+    trial
+        .fake
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    trial.until_started(2).await;
+    until_ended(old).await;
+    assert_eq!(
+        fs::read_to_string(trial.directory().join(DIGEST)).unwrap(),
+        "sha256:abc2"
+    );
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    assert_eq!(trial.started("args").len(), 2, "started again once");
+    again.cancel();
+}
+
+/// A copy started anew on its kept files because its registry does not
+/// answer is held against it in the same way, and follows a tag that moved
+/// once it answers (#2854).
+#[tokio::test]
+async fn a_copy_started_while_its_registry_is_away_follows_its_tag_once_it_answers() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let first = trial.started_by_a_worker_before(&trial.service("")).await;
+    kill(first);
+    until_ended(first).await;
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    trial.until_started(2).await;
+    assert_eq!(
+        fs::read_to_string(trial.directory().join(DIGEST)).unwrap(),
+        "sha256:abc1",
+        "started on its kept files"
+    );
+    trial
+        .fake
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    trial.until_started(3).await;
+    assert_eq!(
+        fs::read_to_string(trial.directory().join(DIGEST)).unwrap(),
+        "sha256:abc2"
+    );
+    again.cancel();
+}
+
+/// A copy found while its registry is away, whose tag has not moved, is
+/// left running once the registry answers.
+#[tokio::test]
+async fn a_copy_found_while_its_registry_is_away_is_left_running_when_its_tag_has_not_moved() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    trial
+        .fake
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(7000)).await;
+    assert!(runs(old), "left running");
+    assert_eq!(trial.started("args").len(), 1, "not started again");
+    again.cancel();
 }

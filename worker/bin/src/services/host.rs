@@ -495,14 +495,20 @@ impl Hosts {
     /// What `service` would be started with now, as far as it can be told
     /// without changing anything: none of its files are fetched, and its
     /// command line is left empty when its image is not the one kept.
-    fn wanted(&self, service: &HostService, place: &Place) -> anyhow::Result<Started> {
+    /// What `service` is started with now, and whether its registry
+    /// answered: when it did not, its kept files stand in for what the
+    /// registry would say, and the copy is held against it until it does.
+    fn wanted(&self, service: &HostService, place: &Place) -> anyhow::Result<(Started, Answered)> {
         let kept = kept_digest(place).map(|(digest, _)| digest);
         let said = place.directory.join(SAYS);
-        let image = match self.fetch.resolve(service.image.as_str()) {
-            Ok(digest) => digest,
-            Err(error) => kept.clone().filter(|_| said.is_file()).ok_or_else(|| {
-                error.context(format!("its image {} cannot be had", service.image))
-            })?,
+        let (image, answered) = match self.fetch.resolve(service.image.as_str()) {
+            Ok(digest) => (digest, Answered::Yes),
+            Err(error) => (
+                kept.clone().filter(|_| said.is_file()).ok_or_else(|| {
+                    error.context(format!("its image {} cannot be had", service.image))
+                })?,
+                Answered::No,
+            ),
         };
         let argv = if kept.as_deref() == Some(image.as_str()) {
             let says: Says = serde_json::from_slice(&fs::read(&said)?)?;
@@ -511,12 +517,15 @@ impl Hosts {
             Vec::new()
         };
         let (_, variables) = variables(service, &*self.secret, &self.key()?)?;
-        Ok(Started {
-            image,
-            argv,
-            config: hex(&Sha256::digest(config_text(service))),
-            variables,
-        })
+        Ok((
+            Started {
+                image,
+                argv,
+                config: hex(&Sha256::digest(config_text(service))),
+                variables,
+            },
+            answered,
+        ))
     }
 
     /// The copy found running of `service` held against what the
@@ -540,8 +549,11 @@ impl Hosts {
             return Compared::Differs("nothing says what it was started with".to_owned());
         };
         match self.wanted(service, &place) {
-            Ok(now) if now == recorded => Compared::Same,
-            Ok(now) => {
+            // Its registry did not answer: what it runs is not known to be
+            // what its image is now, and it is held against it until then.
+            Ok((now, Answered::No)) if now == recorded => Compared::Unknown(UNANSWERED.to_owned()),
+            Ok((now, _)) if now == recorded => Compared::Same,
+            Ok((now, _)) => {
                 Compared::Differs(format!("its {} changed", recorded.differs(&now).join(", ")))
             }
             Err(why) => Compared::Unknown(format!("{why:#}")),
@@ -720,7 +732,7 @@ impl Hosts {
             (Some((uid, _)), Some(found)) if found.uid != uid => Fresh::Always,
             _ => Fresh::IfChanged,
         };
-        let (image, says, how) =
+        let (image, says, how, answered) =
             keep_files(&place, service, &*self.fetch, &durable::Disk, user, fresh)?;
         let (variables, kept) = variables(service, &*self.secret, &self.key()?)?;
         let text = config_text(service);
@@ -884,8 +896,15 @@ impl Hosts {
         Ok(Running {
             process: Process::Child(child),
             // Run on files from before, it is held against its registry again
-            // and again, and replaced once they can be fetched and made safe.
-            unchecked: (how == FilesKept::Before).then(|| FROM_BEFORE.to_owned()),
+            // and again, and replaced once they can be fetched and made safe;
+            // run on its kept files because its registry did not answer, it is
+            // held against it until it does, and started again once on its
+            // image if that has changed.
+            unchecked: match (how, answered) {
+                (FilesKept::Before, _) => Some(FROM_BEFORE.to_owned()),
+                (FilesKept::Safe, Answered::No) => Some(UNANSWERED.to_owned()),
+                (FilesKept::Safe, Answered::Yes) => None,
+            },
         })
     }
 }
@@ -1082,6 +1101,17 @@ enum Fresh {
 }
 
 /// What is said while a service runs on files a build before kept.
+/// Why a copy run on its kept files is held against its registry: the
+/// registry did not answer when it was started or found.
+const UNANSWERED: &str = "its registry did not answer: it runs on its kept files, and is held against its registry until it does";
+
+/// Whether a host service's registry answered when its image was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    Yes,
+    No,
+}
+
 const FROM_BEFORE: &str = "its files were kept by a build before and not made safe: they are used as they are, and fetched again as soon as its registry answers";
 
 /// The service's files as its image has them, the image's digest, and how
@@ -1096,7 +1126,7 @@ fn keep_files(
     steps: &dyn durable::Steps,
     user: Option<(u32, u32)>,
     fresh: Fresh,
-) -> anyhow::Result<(String, Says, FilesKept)> {
+) -> anyhow::Result<(String, Says, FilesKept, Answered)> {
     let digest = fetch
         .resolve(service.image.as_str())
         .with_context(|| format!("its image {} cannot be had", service.image));
@@ -1109,7 +1139,7 @@ fn keep_files(
         (Ok(digest), Some((was, FilesKept::Safe)))
             if *was == digest && fresh == Fresh::IfChanged =>
         {
-            return Ok((digest, kept_says()?, FilesKept::Safe));
+            return Ok((digest, kept_says()?, FilesKept::Safe, Answered::Yes));
         }
         (Ok(digest), _) => digest,
         (Err(error), Some((was, how))) => {
@@ -1121,7 +1151,7 @@ fn keep_files(
                     tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}")
                 }
             }
-            return Ok((was.clone(), kept_says()?, *how));
+            return Ok((was.clone(), kept_says()?, *how, Answered::No));
         }
         (Err(error), None) => return Err(error),
     };
@@ -1140,11 +1170,11 @@ fn keep_files(
         Err(error) => match &kept {
             Some((was, FilesKept::Before)) => {
                 tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}");
-                return Ok((was.clone(), kept_says()?, FilesKept::Before));
+                return Ok((was.clone(), kept_says()?, FilesKept::Before, Answered::No));
             }
             Some((was, FilesKept::Safe)) if fresh == Fresh::Always => {
                 tracing::warn!(service = %service.name, "{error:#}; the files kept before are used, and given to the service's user");
-                return Ok((was.clone(), kept_says()?, FilesKept::Safe));
+                return Ok((was.clone(), kept_says()?, FilesKept::Safe, Answered::No));
             }
             _ => return Err(error),
         },
@@ -1191,7 +1221,7 @@ fn keep_files(
         durable::Keeping::Synced,
     )
     .map_err(|error| anyhow::anyhow!("the digest a build before kept is not removed: {error}"))?;
-    Ok((digest, says, FilesKept::Safe))
+    Ok((digest, says, FilesKept::Safe, Answered::Yes))
 }
 
 fn config_text(service: &HostService) -> String {
