@@ -994,6 +994,9 @@ fn logged(
     }));
     log.waiting_for_room();
     log.leaving_with_places();
+    if log.rules >= 14 {
+        log.dead_leaving_holding_a_disk();
+    }
     log.room_over_free_places();
     log.gateway_on_held_addresses();
     for at in 0..steps {
@@ -2321,6 +2324,41 @@ impl Log {
                 .collect();
             self.grant_these(layer, node, places);
         }
+        self.push(C::Drain(proto::DrainNode {
+            node: String::from(node),
+        }));
+        self.push(C::Leave(proto::LeaveNode {
+            node: String::from(node),
+        }));
+    }
+
+    /// From the fourteenth rules: a worker whose machine stopped there, its
+    /// disk still held by it, is found dead, drained and leaves holding it:
+    /// the disk is said lost by it and stays held by it.
+    fn dead_leaving_holding_a_disk(&mut self) {
+        let node = "w7";
+        self.push(C::Join(proto::JoinNode {
+            name: String::from(node),
+            at: String::from("10.0.0.7"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
+            has: x86_64_has(self.rules),
+        }));
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from(node),
+            found: proto::Found::Alive as i32,
+        }));
+        let disk = "dead-held";
+        self.whole_disk(disk, node);
+        let machine = self.running_from(disk, node);
+        self.stopped(&machine, node);
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from(node),
+            found: proto::Found::Dead as i32,
+        }));
         self.push(C::Drain(proto::DrainNode {
             node: String::from(node),
         }));

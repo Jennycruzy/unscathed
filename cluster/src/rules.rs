@@ -206,11 +206,25 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// not hold its drain, since it can never let such a disk go; a worker that
 /// is dead is drained once no machine is on it, as before. A worker that still holds a
 /// disk does not leave, and is told which disks; a dead one leaves, and the
-/// disks it held are said lost by it and stay held by it, never nobody's. The
-/// raise repairs nothing: a worker drained before it stays drained. From
-/// them too an ingress node opens each API connection it copies to a control
-/// node with a header naming its caller, vouched for with the node key, which
-/// a control node of an older build could not read.
+/// disks it held are said lost by it and stay held by it, never nobody's. A
+/// node that leaves holds no address, nor again whatever it says: the
+/// hosts' records are made again without it, a gateway on it names no
+/// holder, and another node's configuration may name it; until one does, a
+/// certificate of a host on it is not renewed over HTTP. A pinned point
+/// that carries another keeps that one's memory and state
+/// (`apply::pin::layers_of`). A pin standing at the raise grows by them with
+/// no room asked, since room is judged only at a pin change: where it does
+/// not fit it shows as waiting and short, and the next pin change to that
+/// worker counts the larger set and may be refused NoRoomToPin, until a
+/// caller unpins or frees room. At the raise, addresses held by a node that
+/// is no member are held by none: one that left before it, or one that never
+/// joined (a known control node keeps what it holds), and such a node's DNS
+/// listener goes; the zones' name servers, the hosts' records and the
+/// gateways on them are made again. The raise refuses nothing, and repairs
+/// nothing else: a worker drained before it stays drained. From them too
+/// an ingress node opens each API connection it copies to a control node
+/// with a header naming its caller, vouched for with the node key, which a
+/// control node of an older build could not read.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.

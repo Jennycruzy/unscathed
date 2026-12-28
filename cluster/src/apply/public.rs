@@ -488,6 +488,32 @@ fn nth(blocks: &[Block], mut index: u128) -> (IpAddr, u128) {
     (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1)
 }
 
+/// From the fourteenth rules: each gateway on one of `addresses` names the
+/// node that holds that address now, none when none does.
+pub(super) fn gateways_held_again(state: &mut State, addresses: &BTreeSet<String>) {
+    let stale: Vec<(String, String)> = addresses
+        .iter()
+        .filter_map(|address| address.parse::<IpAddr>().ok())
+        .flat_map(|address| {
+            state
+                .table::<Gateways>()
+                .by_in_order::<GatewayByAddress>((address, 0)..=(address, u32::MAX))
+        })
+        .filter_map(|kept| {
+            let gateway = kept.gateway.as_ref()?;
+            let now = holder(state, &gateway.address);
+            (now != gateway.held).then(|| (gateway.id.clone(), now))
+        })
+        .collect();
+    for (id, held) in stale {
+        state.update::<Gateways, _>(&id, |kept| {
+            if let Some(gateway) = kept.gateway.as_mut() {
+                gateway.held = held;
+            }
+        });
+    }
+}
+
 fn holder(state: &State, address: &str) -> String {
     let address = String::from(address);
     state

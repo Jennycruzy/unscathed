@@ -162,13 +162,25 @@ pub struct Carried {
 }
 
 impl Carried {
-    /// Adds what a later carry for the same machine added.
+    /// Adds what a later carry for the same machine added. Of the flows the
+    /// later carry found here before it, those of an address this one did
+    /// not carry for are kept too: they were here before any carry, and an
+    /// undo leaves them. Those of an address both carried for are not: the
+    /// later carry found there what this one added, which an undo removes.
     pub fn with(mut self, later: Carried) -> Self {
-        for machine in later.machines {
-            if !self.machines.contains(&machine) {
-                self.machines.push(machine);
-            }
-        }
+        let fresh: Vec<Address> = later
+            .machines
+            .iter()
+            .filter(|machine| !self.machines.contains(machine))
+            .copied()
+            .collect();
+        self.flows_before.extend(
+            later
+                .flows_before
+                .into_iter()
+                .filter(|key| fresh.contains(&key.machine)),
+        );
+        self.machines.extend(fresh);
         self.added.extend(later.added);
         self
     }
@@ -409,6 +421,15 @@ impl Network {
         }
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
+        }
+        // The speaker of this build lets the learned map of the builds before
+        // go at its start: while its pin is there, the host's speaker is of
+        // the build before, and fills a map these programs do not read.
+        if speaker_of_the_build_before(&settings.pins) {
+            warn!(
+                map = virtax_fabric_maps::LEARNED_BEFORE,
+                "the host's speaker is of the build before: no route of the fabric reaches the programs until it is of this one"
+            );
         }
         let mut ebpf = load(
             &settings.pins,
@@ -2791,6 +2812,25 @@ fn hold_the_pins(pins: &Path) -> Result<std::fs::File, Error> {
     }
 }
 
+/// Whether the pin of the learned map of the builds before is in `pins`:
+/// the host's speaker is then of the build before.
+fn speaker_of_the_build_before(pins: &Path) -> bool {
+    pins.join(virtax_fabric_maps::LEARNED_BEFORE).exists()
+}
+
+#[cfg(test)]
+mod speaker_before_tests {
+    /// The pin of the learned map of the builds before tells of a speaker of
+    /// the build before; its absence, of none.
+    #[test]
+    fn a_pin_of_the_learned_map_before_tells_of_a_speaker_of_the_build_before() {
+        let pins = tempfile::tempdir().expect("a directory");
+        assert!(!super::speaker_of_the_build_before(pins.path()));
+        std::fs::write(pins.path().join(virtax_fabric_maps::LEARNED_BEFORE), b"").expect("a pin");
+        assert!(super::speaker_of_the_build_before(pins.path()));
+    }
+}
+
 fn load(
     pins: &Path,
     object: &[u8],
@@ -3507,5 +3547,50 @@ mod pin_race_tests {
     fn a_pin_refused_as_there_already_is_one_taken_and_no_other_refusal() {
         assert!(pinned_meanwhile(&refused(libc::EEXIST)));
         assert!(!pinned_meanwhile(&refused(libc::EPERM)));
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+
+    fn key(machine: Address, caller_port: u16) -> maps::FlowKey {
+        maps::FlowKey {
+            machine,
+            caller: [203, 0, 113, 7],
+            machine_port: 80u16.to_be_bytes(),
+            caller_port: caller_port.to_be_bytes(),
+            protocol: maps::protocol::TCP,
+            _pad: [0; 3],
+        }
+    }
+
+    /// A later carry that adds an address keeps what that address had here
+    /// before, so that an undo leaves it; of an address both carried for, it
+    /// keeps nothing the first carry added.
+    #[test]
+    fn a_later_carry_keeps_the_flows_its_new_address_had_before_and_none_the_first_added() {
+        let a = [10, 64, 0, 2];
+        let b = [10, 64, 0, 3];
+        let first = Carried {
+            machines: vec![a],
+            flows_before: std::collections::HashSet::new(),
+            added: vec![(names::FLOWS, key(a, 1000))],
+        };
+        let later = Carried {
+            machines: vec![a, b],
+            flows_before: [key(a, 1000), key(b, 2000)].into_iter().collect(),
+            added: Vec::new(),
+        };
+        let both = first.with(later);
+        assert_eq!(both.machines, [a, b]);
+        assert!(
+            both.flows_before.contains(&key(b, 2000)),
+            "b's flow from before any carry is kept"
+        );
+        assert!(
+            !both.flows_before.contains(&key(a, 1000)),
+            "a's flow the first carry added is not"
+        );
     }
 }

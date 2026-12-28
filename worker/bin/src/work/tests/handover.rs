@@ -13,6 +13,10 @@ pub(super) static RUNS_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// When each machine was first asked back.
+/// What a machine whose other worker says nothing says while it waits, and
+/// the phases worker-0 holds it in meanwhile.
+pub(super) static SILENT: Mutex<BTreeMap<String, Silent>> = Mutex::new(BTreeMap::new());
+pub(super) type Silent = (Option<String>, Vec<i32>);
 pub(super) static BROUGHT_BACK_AT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// For each expect worker-1 was asked, its machine and how many regions it
@@ -794,6 +798,22 @@ pub(super) async fn hand_over_shaped(
             }
         })
         .await;
+    }
+    if name.contains("-silent") {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let waiting = crate::waiting::reason(&MachineId::from(name), crate::waiting::Source::Moved);
+        let held = held_here(&processes);
+        SILENT
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), (waiting, held));
+        local
+            .change(|state| {
+                if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
+                    m.wanted = Phase::Stopped;
+                }
+            })
+            .unwrap();
     }
     let mut kept = None;
     if name.contains("never-runs") {

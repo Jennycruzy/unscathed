@@ -5421,6 +5421,7 @@ dependencies = [
  "virtax-cluster-proto",
  "virtax-control-api",
  "virtax-machine",
+ "virtax-program",
 ]
 
 [[package]]
@@ -5954,6 +5955,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "toml",
  "tonic",
  "tracing",
