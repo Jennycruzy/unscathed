@@ -12,10 +12,6 @@ service Init {
   rpc Listen(ListenRequest) returns (stream ListenAnswer);
   rpc Accept(stream AcceptRequest) returns (stream Chunk);
   rpc Logs(LogsRequest) returns (stream Line);
-  // One call to a guest service's own operation. Each chunk said, the first message's among
-  // them, is one whole message of the request, passed on as it is; a call whose caller says no
-  // chunk has no message, and an operation that takes one empty message is called with one
-  // chunk of no bytes.
   rpc Call(stream CallRequest) returns (stream Chunk);
   rpc Told(ToldRequest) returns (ToldAnswer);
   rpc Stop(StopRequest) returns (StopAnswer);
