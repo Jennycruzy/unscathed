@@ -39,7 +39,11 @@ mod join_tests;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]
+mod leader_tests;
+#[cfg(test)]
 mod license_tests;
+#[cfg(test)]
+mod machine_list_tests;
 #[cfg(test)]
 mod machines_block_tests;
 #[cfg(test)]
@@ -73,6 +77,8 @@ mod state;
 mod stubs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unit_args_tests;
 #[cfg(test)]
 mod units_tests;
 mod up;
