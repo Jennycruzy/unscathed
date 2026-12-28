@@ -3031,11 +3031,15 @@ impl Replay {
             return Ok(Batch::Unpushed);
         }
         let mut payload = vec![0; descriptor.payload_blocks as usize * BLOCK];
-        // A batch whose payload goes past the part's end was cut short.
-        if !log.reads_whole(self.at + BLOCK_U64, payload.len() as u64)? {
-            return Ok(Batch::Short);
+        // A batch whose payload goes past the part's end was cut short. One
+        // with no payload is whole once its descriptor reads: nothing past
+        // it is read.
+        if !payload.is_empty() {
+            if !log.reads_whole(self.at + BLOCK_U64, payload.len() as u64)? {
+                return Ok(Batch::Short);
+            }
+            log.read_payload(self.at + BLOCK_U64, &mut payload)?;
         }
-        log.read_payload(self.at + BLOCK_U64, &mut payload)?;
         let mut offset = 0usize;
         let sound = descriptor.entries.iter().all(|entry| match entry.kind {
             EntryKind::Data { crc } => {
@@ -3680,6 +3684,18 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         return;
     }
     let segment = shared.segment;
+    // What the pool holds of the segment the push goes on in, below where it
+    // goes on: answered pushes of this worker's, or the writes before it
+    // came to write the layer, and the segment's header, written at its
+    // grant. The pool is told, as it may know nothing of them now (after a
+    // start, or the layer written elsewhere a while): a first write into one
+    // of those pieces never takes it as empty.
+    let pushed = layer.log().pushed;
+    if !pushed.is_multiple_of(segment)
+        && let Some(place) = layer.store.place(layer.store.ordinal(pushed))
+    {
+        place.pool.written(place.at, pushed % segment);
+    }
     let mut told_at = Instant::now();
     let mut rooms_seen = shared.rooms_back();
     let mut wait = Duration::from_millis(50);

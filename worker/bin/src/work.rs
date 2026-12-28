@@ -10208,16 +10208,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: beside,
                 });
             }
+            // A save the pool refused is not ordered again at once: the merge
+            // fails, and is tried again after MERGE_AGAIN, as when this pass
+            // waited for it.
+            if let Some((_, why)) =
+                self.parts.link.heard.failure(
+                    &|order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
+                )
+            {
+                bail!("its merged layer of memory was not saved to the pool: {why}");
+            }
             for layer in &unsaved {
                 self.order_save(layer);
             }
-            self.until_cluster(
-                SAVING,
-                "its merged layer of memory to be in the pool",
-                |order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
-                |_| self.whole(&unsaved),
-            )
-            .await?;
+            // Named in their place by a later pass, once the pool has it
+            // whole: nothing the machine is wanted to be waits for the pool
+            // meanwhile, and no merge begins until then. A pass after this
+            // worker started again finds the record as left here and goes on
+            // from it.
+            if !self.whole(&unsaved) {
+                return Ok(false);
+            }
         }
         self.parts.cluster.register(Change::Regions {
             machine: id.clone(),
