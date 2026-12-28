@@ -294,6 +294,7 @@ impl Service for Api {
                     .map(|waiting| RaiseWaitsFor {
                         node: waiting.node,
                         applies: waiting.applies,
+                        holds: Vec::new(),
                     })
                     .collect(),
                 due: None,
@@ -319,6 +320,34 @@ impl Service for Api {
                 }),
                 None => None,
             },
+        };
+        // A raise into the fourteenth rules waits too for each live node that
+        // holds addresses and is no member: it is named with them.
+        let holders = crate::build::holders_of(&self.cluster, &state);
+        let named = |holders: std::collections::BTreeMap<String, Vec<String>>| {
+            holders
+                .into_iter()
+                .map(|(node, holds)| RaiseWaitsFor {
+                    node,
+                    applies: None,
+                    holds,
+                })
+                .collect::<Vec<_>>()
+        };
+        let raise = match raise {
+            Some(mut raise) => {
+                if crate::build::raise_to(&state, Some(raise.to), &holders).is_none() {
+                    raise.waits_for.extend(named(holders));
+                }
+                Some(raise)
+            }
+            None => virtax_cluster::rules::raisable(&state, &names)
+                .filter(|to| crate::build::raise_to(&state, Some(*to), &holders).is_none())
+                .map(|to| Raise {
+                    to,
+                    waits_for: named(holders),
+                    due: None,
+                }),
         };
         Ok(Response::new(VersionAnswer {
             build: String::from(build),
