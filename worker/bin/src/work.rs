@@ -10211,13 +10211,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             for layer in &unsaved {
                 self.order_save(layer);
             }
-            self.until_cluster(
-                SAVING,
-                "its merged layer of memory to be in the pool",
-                |order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
-                |_| self.whole(&unsaved),
-            )
-            .await?;
+            // Named in their place by a later pass, once the pool has it
+            // whole: nothing the machine is wanted to be waits for the pool
+            // meanwhile, and no merge begins until then. A pass after this
+            // worker started again finds the record as left here and goes on
+            // from it.
+            if !self.whole(&unsaved) {
+                return Ok(false);
+            }
         }
         self.parts.cluster.register(Change::Regions {
             machine: id.clone(),
