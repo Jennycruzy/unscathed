@@ -159,7 +159,7 @@ pub const file = struct {
     extern fn virtax_file_open(path: [*:0]const u8, write: bool, size: *u64) ?*File;
     extern fn virtax_file_close(which: *File) void;
     extern fn virtax_file_page(from: *File, index: u64, into: *Page) c_int;
-    extern fn virtax_file_data(of: *File, from: u64, data: *u64, hole: *u64) bool;
+    extern fn virtax_file_data(of: *File, from: u64, data: *u64, hole: *u64) c_int;
     extern fn virtax_file_open_away(path: [*:0]const u8, size: *u64) ?*File;
     extern fn virtax_file_write_at(to: *File, index: u64, page: *Page) c_int;
     extern fn virtax_file_read_at(from: *File, index: u64, page: *Page) c_int;
