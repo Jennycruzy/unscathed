@@ -31,7 +31,7 @@ pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 37] = [
+const MAPS: [&str; 38] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -66,6 +66,7 @@ const MAPS: [&str; 37] = [
     names::ANSWERS,
     names::POINTED,
     names::PUBLISHED,
+    names::OWN_OPENED,
     names::ANSWERED_FROM,
     names::FROM_WORKER,
     names::SEGMENTS,
@@ -247,6 +248,12 @@ pub struct Network {
     /// The machines' ports public ports point at, as the last apply wrote
     /// them to [`names::PUBLISHED`]; none before the first.
     published: Option<HashSet<maps::Published>>,
+    /// When the connections machines opened from published ports were last
+    /// looked at for those idle past the host's own record of them.
+    pub(crate) own_swept: Option<std::time::Instant>,
+    /// How long such a connection may be idle before it is let go: the
+    /// host's own record of an established connection lasts as long.
+    pub(crate) own_idle: std::time::Duration,
     /// Whether the next apply walks the answers kept though no port stopped
     /// pointing where it did: the last one removed one.
     walk_again: bool,
@@ -452,6 +459,8 @@ impl Network {
             dropped: Vec::new(),
             pointed: None,
             published: None,
+            own_swept: None,
+            own_idle: established_lasts(),
             walk_again: false,
             nodes,
             translated: None,
@@ -1040,10 +1049,108 @@ impl Network {
             warn!(
                 left_out,
                 most = maps::most::POINTED,
-                "ports public ports point at do not fit where the worker's programs read them: what a machine sends from one on a flow the worker forgot leaves as before"
+                "ports public ports point at do not fit where the worker's programs read them: for those ports the guard is off, and what a machine sends from one on a flow the worker forgot leaves under the worker's own address as before"
             );
         }
+        if self.published.is_none() {
+            self.own_openings_from_before(&now)?;
+        }
         self.published = Some(now);
+        Ok(())
+    }
+
+    /// At the first look at the ports, as after an upgrade from a build
+    /// without [`names::OWN_OPENED`]: the connections the record of openings
+    /// has from a port that is published now are taken for the machines' own
+    /// openings from those ports, so that none a machine opened before is
+    /// taken for a caller's once its noting goes.
+    fn own_openings_from_before(&mut self, now: &HashSet<maps::Published>) -> Result<(), Error> {
+        let failed = |name| move |source| Error::Map { name, source };
+        let opened: Vec<(maps::FlowKey, u64)> =
+            table::<maps::FlowKey, u64>(&mut self.ebpf, names::OPENED)?
+                .iter()
+                .collect::<Result<_, _>>()
+                .map_err(failed(names::OPENED))?;
+        let mut own = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OWN_OPENED)?;
+        let mut taken = 0usize;
+        for (key, at) in opened {
+            if key.protocol == maps::protocol::TCP
+                && now.contains(&published_of(&key))
+                && matches!(own.get(&key, 0), Err(MapError::KeyNotFound))
+            {
+                own.insert(&key, &at, 0)
+                    .map_err(failed(names::OWN_OPENED))?;
+                taken += 1;
+            }
+        }
+        if taken > 0 {
+            info!(
+                taken,
+                "connections machines opened from published ports before this build are kept as their own"
+            );
+        }
+        Ok(())
+    }
+
+    /// Lets go of the connections machines opened from published ports that
+    /// have been idle for longer than the host's own record of an established
+    /// connection lasts, once a minute at most: each is refreshed from the
+    /// record of openings while it is there.
+    pub(crate) fn sweep_own_openings(&mut self) -> Result<(), Error> {
+        if self
+            .own_swept
+            .is_some_and(|at| at.elapsed() < OWN_SWEPT_EVERY)
+        {
+            return Ok(());
+        }
+        self.own_swept = Some(std::time::Instant::now());
+        let failed = |name| move |source| Error::Map { name, source };
+        let now = nanos(system::monotonic());
+        let idle = nanos(self.own_idle);
+        let own_entries: Vec<(maps::FlowKey, u64)> =
+            table::<maps::FlowKey, u64>(&mut self.ebpf, names::OWN_OPENED)?
+                .iter()
+                .collect::<Result<_, _>>()
+                .map_err(failed(names::OWN_OPENED))?;
+        if own_entries.is_empty() {
+            return Ok(());
+        }
+        let opened = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OPENED)?;
+        let mut refreshed = Vec::new();
+        let mut gone = Vec::new();
+        for (key, at) in own_entries {
+            let last = match opened.get(&key, 0) {
+                Ok(noted) => noted.max(at),
+                Err(MapError::KeyNotFound) => at,
+                Err(source) => return Err(failed(names::OPENED)(source)),
+            };
+            if now.saturating_sub(last) >= idle {
+                gone.push(key);
+            } else if last > at {
+                refreshed.push((key, last));
+            }
+        }
+        let mut own = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OWN_OPENED)?;
+        for (key, last) in &refreshed {
+            match own.insert(key, last, BPF_EXIST) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(MapError::SyscallError(syscall))
+                    if syscall.io_error.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(source) => return Err(failed(names::OWN_OPENED)(source)),
+            }
+        }
+        for key in &gone {
+            match own.remove(key) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(source) => return Err(failed(names::OWN_OPENED)(source)),
+            }
+        }
+        if !gone.is_empty() {
+            info!(
+                gone = gone.len(),
+                "connections machines opened from published ports, idle past the host's own record of them, are let go"
+            );
+        }
         Ok(())
     }
 
@@ -1502,7 +1609,10 @@ impl Network {
         // First, and its failure told only once the rest is applied: it
         // depends on nothing else here, and no failure elsewhere skips it.
         let published = self.keep_published(&routes.replies);
-        let pointed = self.keep_pointed(&routes.replies).and(published);
+        let pointed = self
+            .keep_pointed(&routes.replies)
+            .and(published)
+            .and_then(|()| self.sweep_own_openings());
         self.links_unwritten = match self.keep_the_links() {
             Ok(()) => false,
             Err(error) => {
@@ -1626,7 +1736,9 @@ impl Network {
         at_once.dedup();
         if !at_once.is_empty() {
             let forgotten = self.forget_connections_of(&at_once)?;
-            info!(addresses = ?at_once, forgotten, "the connections of addresses another machine has now are forgotten");
+            let machines: Vec<Address> = at_once.iter().map(Ipv4Addr::octets).collect();
+            let own = forget_in::<u64>(&mut self.ebpf, names::OWN_OPENED, &machines)?;
+            info!(addresses = ?at_once, forgotten, own, "the connections of addresses another machine has now are forgotten");
         }
         if !left.is_empty() {
             debug!(addresses = ?left, "the connections of addresses that left their machine are to be forgotten");
@@ -2116,6 +2228,22 @@ impl Network {
                         name: names::OPENED,
                         source,
                     })?;
+                let from_published = key.protocol == maps::protocol::TCP
+                    && self
+                        .published
+                        .as_ref()
+                        .is_some_and(|published| published.contains(&published_of(&key)));
+                if from_published {
+                    let mut own = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OWN_OPENED)?;
+                    if matches!(own.get(&key, 0), Err(MapError::KeyNotFound)) {
+                        carried.added.push((names::OWN_OPENED, key));
+                    }
+                    own.insert(&key, &nanos(last), 0)
+                        .map_err(|source| Error::Map {
+                            name: names::OWN_OPENED,
+                            source,
+                        })?;
+                }
                 continue;
             }
             let entry = maps::Left {
@@ -2222,7 +2350,9 @@ impl Network {
         }
         for (name, key) in &carried.added {
             let gone = match *name {
-                names::OPENED => table::<maps::FlowKey, u64>(&mut self.ebpf, name)?.remove(key),
+                names::OPENED | names::OWN_OPENED => {
+                    table::<maps::FlowKey, u64>(&mut self.ebpf, name)?.remove(key)
+                }
                 _ => table::<maps::FlowKey, maps::Left>(&mut self.ebpf, name)?.remove(key),
             };
             removed += usize::from(gone.is_ok());
@@ -2347,6 +2477,38 @@ fn pinned_meanwhile(error: &MapError) -> bool {
             ..
         } if syscall.io_error.raw_os_error() == Some(libc::EEXIST)
     )
+}
+
+/// linux/bpf.h's BPF_EXIST: an update of an entry that is there, never a
+/// new one.
+const BPF_EXIST: u64 = 2;
+
+/// How often the connections machines opened from published ports are
+/// looked at for those long idle.
+const OWN_SWEPT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the host keeps its own record of an established connection
+/// that passes nothing (the kernel's, 5 days unless its operator said
+/// otherwise): past it a connection a machine opened is gone on the host
+/// too, whatever the worker kept.
+fn established_lasts() -> std::time::Duration {
+    std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established")
+        .ok()
+        .and_then(|seconds| seconds.trim().parse::<u64>().ok())
+        .map_or(
+            std::time::Duration::from_secs(5 * 24 * 3600),
+            std::time::Duration::from_secs,
+        )
+}
+
+/// The published port a machine's flow `key` is sent from.
+fn published_of(key: &maps::FlowKey) -> maps::Published {
+    maps::Published {
+        machine: key.machine,
+        machine_port: key.machine_port,
+        protocol: key.protocol,
+        _pad: 0,
+    }
 }
 
 /// The machine's port `reply`'s public port points at.

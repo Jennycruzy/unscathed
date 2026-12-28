@@ -466,6 +466,7 @@ pub mod names {
     /// cluster; an answer is kept in [`ANSWERS`] only under one of them.
     pub const POINTED: &str = "VIRTAX_POINTED";
     pub const PUBLISHED: &str = "VIRTAX_PUBLISHED";
+    pub const OWN_OPENED: &str = "VIRTAX_OWN_OPENED";
     /// On a worker: the blocks of the ranges of its own configuration whose
     /// answers leave from the workers; no answer leaves under another.
     pub const ANSWERED_FROM: &str = "VIRTAX_ANSWERED_FROM";
@@ -488,6 +489,7 @@ pub mod most {
     pub const PORTS: u32 = 65_536;
     pub const FLOWS: u32 = 262_144;
     pub const POINTED: u32 = 262_144;
+    pub const OWN_OPENED: u32 = 65_536;
     pub const DIRECTLY: u32 = 16_384;
     pub const LEFT: u32 = 65_536;
     pub const BY_NODES: u32 = 1_048_576;
@@ -572,8 +574,13 @@ pub mod reason {
     /// does not know, as after a hibernation: dropped, so that it does not
     /// leave under the worker's own address and its caller resets nothing.
     pub const NOT_OPENED: u32 = 31;
+    /// Not a drop: a connection a machine opened from a port a public port
+    /// points at found the record of such openings full, so it is not in it:
+    /// once the worker no longer notes it otherwise, what the machine sends
+    /// on it is taken for a caller's and dropped.
+    pub const OWN_OPENINGS_FULL: u32 = 32;
     /// How many reasons the drops' counts have room for.
-    pub const MOST: u32 = 32;
+    pub const MOST: u32 = 40;
 
     /// The reason a dropped packet is counted under: its own, or
     /// [`NOT_REDIRECTED`] for a packet the kernel refused to send on, which
@@ -618,6 +625,7 @@ pub mod reason {
             NO_NAMES => "no-names-for-the-routed-network",
             NOT_AN_ANSWER => "not-an-answer-of-names",
             NOT_OPENED => "public-flow-not-known",
+            OWN_OPENINGS_FULL => "own-openings-from-public-ports-full",
             HANDED_ACROSS => "handed-across",
             NOT_HANDED_ACROSS => "not-handed-across",
             _ => "other",

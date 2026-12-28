@@ -136,6 +136,15 @@ static POINTED: HashMap<Pointed, u8> = HashMap::pinned(most::POINTED, 0);
 #[map(name = "VIRTAX_PUBLISHED")]
 static PUBLISHED: HashMap<Published, u8> = HashMap::pinned(most::POINTED, 0);
 
+/// The connections machines opened themselves from a port a public port
+/// points at, with the time each was last known: kept apart from OPENED, so
+/// that no eviction and no hibernation forgets them, and what a machine
+/// sends on one is never taken for a caller's. Each goes at the machine's
+/// reset of it, when its address is another machine's, or once it has been
+/// idle for as long as the host's own record of a connection lasts.
+#[map(name = "VIRTAX_OWN_OPENED")]
+static OWN_OPENED: HashMap<FlowKey, u64> = HashMap::pinned(most::OWN_OPENED, 0);
+
 /// The blocks of this worker's own ranges whose answers leave from the
 /// worker: the only public addresses it sends answers out under.
 #[map(name = "VIRTAX_ANSWERED_FROM")]
@@ -443,6 +452,27 @@ pub fn opened(key: &FlowKey) {
     // SAFETY: bpf_ktime_get_ns has no preconditions.
     let now = unsafe { bpf_ktime_get_ns() };
     let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
+}
+
+/// Notes a connection the machine opens itself from a port a public port
+/// points at; counted, and not noted, when the record is full.
+pub fn opened_own(key: &FlowKey) {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    if OWN_OPENED.insert(key, &now, u64::from(BPF_ANY)).is_err() {
+        dropped(reason::OWN_OPENINGS_FULL);
+    }
+}
+
+/// Whether the machine opened the connection of `key` itself, from a port a
+/// public port points at.
+pub fn own_opened(key: &FlowKey) -> bool {
+    OWN_OPENED.get_ptr(key).is_some()
+}
+
+/// Lets go of a connection the machine opened itself, which it reset.
+pub fn reset_own(key: &FlowKey) {
+    let _ = OWN_OPENED.remove(key);
 }
 
 /// Whether some public port points at the port the machine sends `key` from.

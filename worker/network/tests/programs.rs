@@ -4396,6 +4396,22 @@ impl Kernel {
         }
     }
 
+    /// Puts out the noting of every opening, as a full record's eviction of
+    /// long idle ones does.
+    fn forget_openings(&mut self) {
+        let mut opened = self.hash::<FlowKey, u64>(names::OPENED);
+        let keys: Vec<FlowKey> = opened.keys().collect::<Result<_, _>>().expect("keys");
+        for key in keys {
+            opened.remove(&key).expect("put out");
+        }
+    }
+
+    fn own_opened(&mut self, key: &FlowKey) -> bool {
+        self.hash::<FlowKey, u64>(names::OWN_OPENED)
+            .get(key, 0)
+            .is_ok()
+    }
+
     fn opened_flow(&mut self, key: &FlowKey) -> bool {
         self.hash::<FlowKey, u64>(names::OPENED).get(key, 0).is_ok()
     }
@@ -4445,6 +4461,7 @@ fn a_segment_a_machine_sends_first_on_a_public_connection_the_worker_forgot_is_d
         );
         dropped(&kernel.sent_by_the_machine(&segment), reason::NOT_OPENED);
         assert!(!kernel.opened_flow(&flow), "nothing is noted of it");
+        assert!(!kernel.own_opened(&flow), "nor taken for the machine's own");
     }
     let run =
         kernel.sent_by_another_host(&segment_in(OUTSIDE, 51000, ACK), INGRESS, wrapped::PUBLIC);
@@ -4485,15 +4502,22 @@ fn a_connection_a_machine_opened_goes_on_though_the_worker_lost_its_opening() {
     assert!(kernel.opened_flow(&flow), "noted again");
 }
 
-/// A machine may open a connection from a port a public port points at: its
-/// opening leaves, and so does all of it after, the opening noted.
+/// A machine may open a connection from a port a public port points at, as
+/// a peer that dials from its listening port does: it goes on whatever the
+/// worker forgets of it, its noting forgotten with its machine's other
+/// connections, as a hibernation forgets them, or put out of a full record.
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn a_connection_a_machine_opens_from_a_published_port_goes_out() {
+fn a_connection_a_machine_opens_from_a_published_port_goes_on_whatever_is_forgotten() {
     let mut kernel = Kernel::new();
     kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
     let opening = from_machine(SENDER, OUTSIDE, protocol::TCP, &tcp(PUBLISHED_PORT, 443));
     into_the_host(&kernel.sent_by_the_machine(&opening));
+    let flow = sent_flow(SENDER, PUBLISHED_PORT, OUTSIDE, 443, protocol::TCP);
+    assert!(
+        kernel.own_opened(&flow),
+        "noted as the machine's own, apart"
+    );
     let segment = from_machine(
         SENDER,
         OUTSIDE,
@@ -4501,6 +4525,44 @@ fn a_connection_a_machine_opens_from_a_published_port_goes_out() {
         &tcp_flagged(PUBLISHED_PORT, 443, ACK),
     );
     into_the_host(&kernel.sent_by_the_machine(&segment));
+    kernel.forget_connections();
+    into_the_host(&kernel.sent_by_the_machine(&segment));
+    assert!(kernel.opened_flow(&flow), "noted again");
+    kernel.forget_openings();
+    into_the_host(&kernel.sent_by_the_machine(&segment));
+}
+
+/// A connection a machine opened from a published port and reset is its own
+/// no more: what comes on it after, once nothing notes it, is taken for a
+/// caller's.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_a_machine_opened_from_a_published_port_and_reset_is_let_go() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let opening = from_machine(SENDER, OUTSIDE, protocol::TCP, &tcp(PUBLISHED_PORT, 443));
+    into_the_host(&kernel.sent_by_the_machine(&opening));
+    let flow = sent_flow(SENDER, PUBLISHED_PORT, OUTSIDE, 443, protocol::TCP);
+    let reset = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 443, RST),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&reset));
+    assert!(!kernel.own_opened(&flow), "let go");
+    // Opened again on the same addresses and ports: its own again.
+    into_the_host(&kernel.sent_by_the_machine(&opening));
+    assert!(kernel.own_opened(&flow), "opened again, its own again");
+    into_the_host(&kernel.sent_by_the_machine(&reset));
+    kernel.forget_connections();
+    let late = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 443, ACK),
+    );
+    dropped(&kernel.sent_by_the_machine(&late), reason::NOT_OPENED);
 }
 
 /// What is not TCP has no opening to tell a caller's flow by: a datagram a
@@ -4565,6 +4627,9 @@ fn what_the_guard_costs_a_segment_out() {
         &tcp_flagged(40000, 443, ACK),
     );
     into_the_host(&kernel.sent_by_the_machine(&own));
+    let opening = from_machine(SENDER, OUTSIDE, protocol::TCP, &tcp(40000, 443));
+    let opens = kernel.timed(Program::AtTheMachine, &opening, &machine, RUNS);
+    eprintln!("COSTS out, an opening: {opens} ns");
     let noted = kernel.timed(Program::AtTheMachine, &own, &machine, RUNS);
     eprintln!("COSTS out, own connection noted: {noted} ns");
     let forgotten = from_machine(

@@ -217,23 +217,32 @@ fn route(
         return Decision::Drop(Reason::Egress);
     }
     if let Some(flow) = &flow {
-        if let Some(worker) = maps::left_behind(flow, packet.tcp_flags()) {
+        let flags = packet.tcp_flags();
+        if let Some(worker) = maps::left_behind(flow, flags) {
             return Decision::Wrap {
                 remote: worker,
                 wrapped: wrapped::LEFT,
             };
         }
         if !maps::sent_on_opened(flow) {
-            // A segment that opens nothing, from a port a public port points
-            // at, on a flow the machine did not open and that is not known
-            // here, as after a hibernation forgot its connections: an answer
-            // to a caller of that port, never the machine's own to send out
-            // under the worker's address. The caller's next segment through
-            // the port finds the connection again.
-            if packet.ip.protocol == protocol::TCP && !packet.opens() && maps::published(flow) {
-                return Decision::Drop(Reason::NotOpened);
+            let is_tcp = packet.ip.protocol == protocol::TCP;
+            let opens = packet.opens();
+            if is_tcp && maps::published(flow) {
+                if opens {
+                    maps::opened_own(flow);
+                } else if !maps::own_opened(flow) {
+                    return Decision::Drop(Reason::NotOpened);
+                }
             }
             maps::opened(flow);
+        } else if flags & (packet::tcp::SYN | packet::tcp::RST) != 0 && maps::published(flow) {
+            // The same addresses and ports opened again, or reset, by the
+            // machine on a flow it is noted for already.
+            if flags & packet::tcp::RST != 0 {
+                maps::reset_own(flow);
+            } else if packet.opens() {
+                maps::opened_own(flow);
+            }
         }
     }
     deliver::to_the_host(frame, config)
