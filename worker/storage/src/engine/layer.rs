@@ -2642,12 +2642,26 @@ impl Layer {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Seals the layer and answers where it ends: the end of its last batch.
+    /// A log whose segment was ended early ([`end_failed_tail`]) sits at the
+    /// next segment's header with nothing there, and a replay reaches only
+    /// the last batch before it, so that is where it ends.
     pub fn seal(&self) -> u64 {
         let mut log = self.log();
         if log.phase == Phase::Live {
             log.phase = Phase::Sealing;
         }
-        log.end
+        let segment = self.store.segment_size();
+        let tail = self.store.ordinal(log.end);
+        match log.end % segment == BLOCK_U64 && tail > 0 {
+            true => log
+                .ends
+                .get(&(tail - 1))
+                .copied()
+                .filter(|last| !last.is_multiple_of(segment))
+                .unwrap_or(log.end),
+            false => log.end,
+        }
     }
 
     pub fn sealed(&self) {
