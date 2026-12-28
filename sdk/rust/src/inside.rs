@@ -323,16 +323,31 @@ struct Kept {
     bytes: std::collections::VecDeque<u8>,
     /// Where in all that was typed the bytes kept begin.
     from: u64,
+    /// Whether the command's input was ended.
+    ended: bool,
+    /// Whether the command has a terminal, where an end is a key.
+    terminal: bool,
 }
 
 impl KeptInput {
     /// The most of what was typed that is kept.
     pub const KEPT: usize = 4 << 20;
 
-    /// A keeper with nothing typed yet.
+    /// A keeper with nothing typed yet, for a command without a terminal: a join after its call broke types the end
+    /// of its input again whenever it was typed, as one the command has already is let fall.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A keeper with nothing typed yet, for a command with a terminal, where an end is a key that a shell takes for
+    /// exit: a join after its call broke types the end again only when the command had not read all that was typed,
+    /// so that the end cannot have reached it.
+    #[must_use]
+    pub fn on_a_terminal() -> Self {
+        let keeper = Self::default();
+        keeper.kept().terminal = true;
+        keeper
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
@@ -348,6 +363,9 @@ impl KeptInput {
     {
         let keeper = self.clone();
         typed.map(move |typed| {
+            if matches!(typed, Typed::End) {
+                keeper.kept().ended = true;
+            }
             if let Typed::Chunk(bytes) = &typed {
                 let mut kept = keeper.kept();
                 kept.bytes.extend(bytes);
@@ -357,6 +375,14 @@ impl KeptInput {
             }
             typed
         })
+    }
+
+    /// Whether a join that has `read` bytes of the command's input types its end again: when the end was typed, on
+    /// its own input always; on a terminal only when the command had not read all that was typed.
+    pub(crate) fn ends_again(&self, read: u64) -> bool {
+        let kept = self.kept();
+        let typed = kept.from + u64::try_from(kept.bytes.len()).unwrap_or(u64::MAX);
+        kept.ended && (!kept.terminal || read < typed)
     }
 
     /// What was typed from byte `read` on, of what is kept.
