@@ -756,30 +756,36 @@ impl Engine {
     /// Marks a let-go of `volume` under way until the answer is dropped,
     /// then ended.
     pub(super) fn letting_go_of<'a>(&'a self, volume: &'a VolumeName) -> LettingGo<'a> {
-        if let Ok(mut letting) = self.letting_go.lock() {
-            letting.entry(volume.clone()).or_default().1 += 1;
-        }
+        self.letting_go
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(volume.clone())
+            .or_default()
+            .1 += 1;
         LettingGo {
             engine: self,
             volume,
+            ended: std::cell::Cell::new(false),
         }
     }
 
     /// How many let-gos of `volume` ended so far.
     fn let_gos_ended(&self, volume: &VolumeName) -> u64 {
-        self.letting_go.lock().map_or(0, |letting| {
-            letting.get(volume).map_or(0, |(ended, _)| *ended)
-        })
+        self.letting_go
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(volume)
+            .map_or(0, |(ended, _)| *ended)
     }
 
     /// Whether a let-go of `volume` is under way, or one ended since `ended`
     /// were counted.
     fn let_go_overtook(&self, volume: &VolumeName, ended: u64) -> bool {
-        self.letting_go.lock().map_or(true, |letting| {
-            letting
-                .get(volume)
-                .is_some_and(|(now, under_way)| *under_way > 0 || *now != ended)
-        })
+        self.letting_go
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(volume)
+            .is_some_and(|(now, under_way)| *under_way > 0 || *now != ended)
     }
 
     pub fn disk(&self, volume: &VolumeName) -> Option<Arc<Disk>> {
@@ -3003,6 +3009,7 @@ impl Engine {
         record: &super::cluster::Volume,
         segments: &[Segment],
         missing: &LayerName,
+        letting: &LettingGo<'_>,
     ) -> Result<(), EngineError> {
         let root = &self.shared.layers_root;
         let here = &self.shared.pools.node;
@@ -3036,7 +3043,7 @@ impl Engine {
             let layer = self.frozen_layer(&own, segments, None)?;
             self.give_up_unused(&[layer])?;
         }
-        self.tell_dropped(volume)?;
+        self.tell_dropped(volume, letting)?;
         self.shared.may_drop();
         Ok(())
     }
@@ -3626,7 +3633,7 @@ impl Engine {
         volume: &VolumeName,
         dropping: DropFor,
     ) -> Result<(), EngineError> {
-        let _letting = self.letting_go_of(volume);
+        let letting = self.letting_go_of(volume);
         let started = Instant::now();
         // Not open here: a slot left by a warm or a take-over that did not
         // open goes with the drop (a warm below makes its own again).
@@ -3635,14 +3642,14 @@ impl Engine {
         }
         if self.disk(volume).is_none() && self.is_followed(volume) {
             tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here and nothing of it is frozen here; its follow is left to the worker");
-            self.tell_dropped(volume)?;
+            self.tell_dropped(volume, &letting)?;
             return Ok(());
         }
         if self.disk(volume).is_none() {
             let (record, segments) = match self.shared.cluster.volume(volume) {
                 Ok(found) => found,
                 Err(Asking::No(_)) => {
-                    self.tell_dropped(volume)?;
+                    self.tell_dropped(volume, &letting)?;
                     return Ok(());
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
@@ -3661,7 +3668,7 @@ impl Engine {
                     live: fresh,
                     top: Some(live.clone()),
                 });
-                self.tell_dropped(volume)?;
+                self.tell_dropped(volume, &letting)?;
                 return Ok(());
             }
             if let Some(identity) = self.shared.identity.get() {
@@ -3692,7 +3699,7 @@ impl Engine {
                 match (dropping, not_served) {
                     (DropFor::Removal, Some(live)) => {
                         tracing::info!(%volume, layer = %live, "a volume not served here, its live layer not in this store, is dropped without opening it: its machine is removed");
-                        self.tell_dropped(volume)?;
+                        self.tell_dropped(volume, &letting)?;
                         return Ok(());
                     }
                     (DropFor::Stop, Some(live)) => {
@@ -3722,7 +3729,7 @@ impl Engine {
                 if left_here {
                     tracing::info!(%volume, open = ?record.open, "a volume that is not open here is let go without opening it again");
                 }
-                self.tell_dropped(volume)?;
+                self.tell_dropped(volume, &letting)?;
                 return Ok(());
             }
             // The let-go's own warm: its mark is not an overtaking.
@@ -3737,7 +3744,7 @@ impl Engine {
                 Err(EngineError::NotWhole(AnyLayer::Disk(missing)))
                     if self.never_made(&record, &segments, &missing) =>
                 {
-                    return self.drop_as_it_is(volume, &record, &segments, &missing);
+                    return self.drop_as_it_is(volume, &record, &segments, &missing, &letting);
                 }
                 Err(error) => return Err(error),
             }
@@ -3748,6 +3755,8 @@ impl Engine {
             .is_some_and(|live| live.is_released())
         {
             tracing::warn!(%volume, "a volume let go for a switch is dropped: its live layer is given up as it is, never frozen, as another worker may write it now");
+            // Its give-up is a let-go of its own, told by it.
+            letting.end();
             return self.give_up_volume(volume);
         }
         self.freeze_as_recorded(volume)?;
@@ -3777,7 +3786,7 @@ impl Engine {
             self.whole_again_before_letting_go(volume, &layers);
         }
         tracing::info!(%volume, took_ms = started.elapsed().as_millis(), "a volume is dropped from this worker");
-        self.tell_dropped(volume)?;
+        self.tell_dropped(volume, &letting)?;
         // Its layers are no longer used here: their directories may go.
         self.shared.may_drop();
         Ok(())
@@ -3811,7 +3820,12 @@ impl Engine {
     /// for a put still on its way (see [`Self::kept_handed_back`]), within
     /// the shared bound: its layers are those of its record, the places the
     /// cluster lets go of.
-    fn tell_dropped(&self, volume: &VolumeName) -> Result<(), EngineError> {
+    fn tell_dropped(
+        &self,
+        volume: &VolumeName,
+        letting: &LettingGo<'_>,
+    ) -> Result<(), EngineError> {
+        letting.end();
         let layers: Vec<AnyLayer> = match self.shared.cluster.volume(volume) {
             Ok((record, _)) => record
                 .chain
@@ -4512,15 +4526,31 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
 pub(super) struct LettingGo<'a> {
     engine: &'a Engine,
     volume: &'a VolumeName,
+    ended: std::cell::Cell<bool>,
+}
+
+impl LettingGo<'_> {
+    /// Counts the let-go ended, once: just before the worker is told, so
+    /// that a warm it begins on hearing it is not taken as overtaken, while
+    /// one begun during the let-go sees the count of those ended moved.
+    pub(super) fn end(&self) {
+        if self.ended.replace(true) {
+            return;
+        }
+        let mut letting = self
+            .engine
+            .letting_go
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = letting.entry(self.volume.clone()).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_sub(1);
+    }
 }
 
 impl Drop for LettingGo<'_> {
     fn drop(&mut self) {
-        if let Ok(mut letting) = self.engine.letting_go.lock() {
-            let entry = letting.entry(self.volume.clone()).or_default();
-            entry.0 += 1;
-            entry.1 = entry.1.saturating_sub(1);
-        }
+        self.end();
     }
 }
 
