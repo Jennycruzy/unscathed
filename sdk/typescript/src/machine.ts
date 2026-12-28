@@ -223,7 +223,9 @@ export interface Process extends Duplex {
    * Joins again a command started with `keep` and `as` whose call broke, going on exactly after what this caller has
    * had, and writing again what was written to it that the command had not read, the last 4 MiB of it, before it
    * answers: nothing it wrote and nothing written to it is lost or given twice, unless more than is kept came
-   * meanwhile ({@link Process.missed}).
+   * meanwhile ({@link Process.missed}). When its input was ended, the end is written again after those bytes, for it may
+   * have been lost with the call; on a terminal only when the command had not read all that was written, as an end
+   * there is a key.
    */
   joinAgain(options?: Cancel): Promise<Process>;
 }
