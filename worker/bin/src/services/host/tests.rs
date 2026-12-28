@@ -9,6 +9,8 @@ pwd > "$OUT/pwd.$$"
 cat /proc/self/oom_score_adj > "$OUT/oom.$$"
 id -u > "$OUT/uid.$$"
 id -G > "$OUT/groups.$$"
+if [ -n "$SETUID" ]; then "$SETUID" -u > "$OUT/setuid.$$" 2>&1; fi
+if [ -n "$FUSE" ]; then mkdir "$OUT/m.$$"; python3 "$FUSE" "$OUT/m.$$" > "$OUT/fuse.$$" 2>&1; fi
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
 if [ -n "$END" ]; then exit 3; fi
@@ -1457,4 +1459,139 @@ impl Users for Other {
     fn user(&self, _: &str) -> anyhow::Result<Option<(u32, u32)>> {
         Ok(Some((OTHER, OTHER)))
     }
+}
+
+/// What a FUSE library does to mount as a user: asks the host's setuid
+/// fusermount3 to mount on a directory the user owns, the descriptor of
+/// /dev/fuse sent back on a socket. It prints fusermount3's exit and words.
+const MOUNTS_AS_THE_USER: &str = r#"
+import os, socket, subprocess, sys
+ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+env = dict(os.environ, _FUSE_COMMFD=str(theirs.fileno()))
+done = subprocess.run(
+    ["fusermount3", "-o", "rw,fsname=probe", sys.argv[1]],
+    env=env, pass_fds=[theirs.fileno()], capture_output=True, text=True,
+)
+print(done.returncode, done.stderr.strip())
+"#;
+
+/// A host service gains no privileges from a file: a program that runs as
+/// its owner (root's, set-user-id) runs as the service's user, and the
+/// host's setuid fusermount3 cannot mount for it.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_host_service_gains_no_privileges_from_a_file() {
+    let trial = as_root_trial();
+    let as_owner = trial.place.path().join("id-as-its-owner");
+    fs::copy("/usr/bin/id", &as_owner).unwrap();
+    std::os::unix::fs::chown(&as_owner, Some(0), Some(0)).unwrap();
+    fs::set_permissions(&as_owner, fs::Permissions::from_mode(0o4755)).unwrap();
+    let mounts = trial.place.path().join("mounts.py");
+    fs::write(&mounts, MOUNTS_AS_THE_USER).unwrap();
+    fs::set_permissions(&mounts, fs::Permissions::from_mode(0o644)).unwrap();
+    let service = trial.service(&format!(
+        r#", SETUID = "{}", FUSE = "{}""#,
+        as_owner.display(),
+        mounts.display()
+    ));
+    let stop = CancellationToken::new();
+    trial.hosts_as(Arc::new(Nobody)).keep(&[service], &stop);
+    trial.until_started(1).await;
+    let mounted: Vec<String> = fs::read_to_string("/proc/self/mounts")
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains(&*trial.out.to_string_lossy()))
+        .map(str::to_owned)
+        .collect();
+    for line in &mounted {
+        if let Some(at) = line.split(' ').nth(1) {
+            let _ = Command::new("umount").args(["-l", at]).status();
+        }
+    }
+    stop.cancel();
+    let fuse = trial.started("fuse");
+    assert_eq!(
+        trial.started("setuid")[0].trim(),
+        NOBODY.to_string(),
+        "a program that runs as its owner runs as the service's user"
+    );
+    assert!(mounted.is_empty(), "nothing is mounted: {mounted:?}");
+    assert!(
+        !fuse[0].starts_with("0 "),
+        "fusermount3 refuses: {}",
+        fuse[0]
+    );
+}
+
+/// A program that writes what it holds (its capabilities, and whether it may
+/// gain any) to its standard error, then waits.
+const SAYS_WHAT_IT_HOLDS: &str = r#"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) {
+    char line[256];
+    FILE *status = fopen("/proc/self/status", "r");
+    while (status && fgets(line, sizeof line, status)) {
+        if (!strncmp(line, "Cap", 3) || !strncmp(line, "NoNewPrivs", 10)) {
+            fputs(line, stderr);
+        }
+    }
+    fflush(stderr);
+    for (;;) pause();
+}
+"#;
+
+/// A service given the low ports holds that capability, and only it, as
+/// its program's own; it may gain no other.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_service_given_the_low_ports_holds_that_capability_alone() {
+    let trial = as_root_trial();
+    let source = trial.place.path().join("holds.c");
+    let made = trial.place.path().join("holds");
+    fs::write(&source, SAYS_WHAT_IT_HOLDS).unwrap();
+    let compiled = Command::new("cc")
+        .arg("-o")
+        .arg(&made)
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(compiled.success(), "the test needs a C compiler");
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let program = directory.join("files/bin/serve");
+    fs::remove_file(&program).unwrap();
+    fs::copy(&made, &program).unwrap();
+    std::os::unix::fs::chown(&program, Some(NOBODY), Some(NOBODY)).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let log_before = fs::read_to_string(directory.join("log"))
+        .unwrap_or_default()
+        .len();
+    let started = hosts.prepare(&service).unwrap();
+    let mut said = String::new();
+    for _ in 0..200 {
+        said = fs::read_to_string(directory.join("log")).unwrap()[log_before..].to_owned();
+        if said.contains("NoNewPrivs") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill(started.process.pid());
+    let held = |what: &str| {
+        said.lines()
+            .find_map(|line| line.strip_prefix(&format!("{what}:")))
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_else(|| panic!("{what} not said in {said:?}"))
+    };
+    let low_ports = format!("{:016x}", 1_u64 << CAP_NET_BIND_SERVICE);
+    assert_eq!(held("CapEff"), low_ports, "{said}");
+    assert_eq!(held("CapPrm"), low_ports, "{said}");
+    assert_eq!(held("CapInh"), "0000000000000000", "{said}");
+    assert_eq!(held("CapAmb"), "0000000000000000", "{said}");
+    assert_eq!(held("NoNewPrivs"), "1", "{said}");
 }
