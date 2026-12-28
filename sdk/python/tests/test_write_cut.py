@@ -17,6 +17,10 @@ from virtax._proto.virtax.control import fs_pb2
 from .fake import serving
 
 
+# How long a write that ended cleanly waits to hear that it was cancelled instead.
+CUT_HEARD = 1.0
+
+
 class Machine:
     """What a write left in the machine's file: replaced only by a write whose bytes ended, never by one cut."""
 
@@ -38,7 +42,11 @@ def _writes(machine: Machine) -> object:
             machine.ended = "cut"
             machine.done.set()
             raise
-        if not context.is_active():
+        # grpc-python's server ends the request iterator on the caller's cancel as on its half-close, and marks the
+        # call cancelled a moment later: a cancel fires the call's callback at once, a half-close only once this
+        # handler returns, so a clean end is taken as one only when nothing fires within the bound.
+        cut = threading.Event()
+        if not context.add_callback(cut.set) or cut.wait(CUT_HEARD) or not context.is_active():
             machine.ended = "cut"
             machine.done.set()
             return fs_pb2.Entry()
