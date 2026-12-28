@@ -210,11 +210,12 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// node that leaves holds no address, nor again whatever it says: the
 /// hosts' records are made again without it, a gateway on it names no
 /// holder, and another node's configuration may name it; until one does, a
-/// certificate of a host on it is not renewed over HTTP. At the raise an
-/// address held by a node that is neither a member nor a known control node,
-/// one that left before it, is held by none, and the hosts' records and its
-/// gateways are made again; nothing else is repaired: a worker drained
-/// before it stays drained.
+/// certificate of a host on it is not renewed over HTTP. At the raise,
+/// addresses held by a node that is no member are held by none: one that
+/// left before it, or one that never joined (a known control node keeps
+/// what it holds); the hosts' records and the gateways on them are made
+/// again. Nothing else is repaired: a worker drained before it stays
+/// drained.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.

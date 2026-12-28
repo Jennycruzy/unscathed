@@ -42,6 +42,10 @@ const STEPS: usize = 300;
 const WRITE: &str = "VIRTAX_WRITE_FOURTEENTH_REPLAY";
 /// The ingress node that leaves holding an address before the raise.
 const GONE: &str = "ingress-gone";
+/// The generator's ingress node that holds addresses from the start, as a
+/// real log below the fourteenth rules may hold one, and joins and leaves at
+/// random: at the raise of both seeds it is no member.
+const NEVER_JOINED: &str = "i1";
 
 fn here() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fourteenth-replay")
@@ -366,7 +370,7 @@ fn at_the_fourteenth_no_worker_leaves_a_disk_nobody_s() {
 /// control node, and makes the hosts' records and the gateways on those
 /// addresses again; every other field of the state is as it was.
 #[test]
-fn at_the_raise_only_the_addresses_of_nodes_that_left_are_freed() {
+fn at_the_raise_only_the_addresses_held_by_no_member_are_freed() {
     use prost_reflect::{DynamicMessage, ReflectMessage};
     use virtax_cluster::state::{ControlBuilds, Members, Ranges};
     let pool = canonical::descriptors();
@@ -410,6 +414,12 @@ fn at_the_raise_only_the_addresses_of_nodes_that_left_are_freed() {
                     .filter(|(_, by)| known.contains(by))
                     .collect();
                 let freed = held_pairs(state).len() - kept.len();
+                assert!(
+                    held_pairs(state)
+                        .iter()
+                        .any(|(_, by)| by == NEVER_JOINED && !known.contains(by)),
+                    "seed {seed}: the generator's {NEVER_JOINED}, no member, holds an address before the raise"
+                );
                 before = Some((whole, kept, freed));
             } else if at == raised {
                 after = Some((whole, held_pairs(state)));
@@ -425,7 +435,12 @@ fn at_the_raise_only_the_addresses_of_nodes_that_left_are_freed() {
             held_after, kept,
             "seed {seed}: what is held after the raise"
         );
-        assert!(held_after.iter().all(|(_, by)| by != GONE), "seed {seed}");
+        assert!(
+            held_after
+                .iter()
+                .all(|(_, by)| by != GONE && by != NEVER_JOINED),
+            "seed {seed}: what the node that left and the one that is no member held is freed"
+        );
         let before = DynamicMessage::decode(state_kind.clone(), before.as_slice()).expect("reads");
         let after = DynamicMessage::decode(state_kind.clone(), after.as_slice()).expect("reads");
         let changed: Vec<String> = before

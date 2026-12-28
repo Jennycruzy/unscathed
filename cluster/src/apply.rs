@@ -2386,10 +2386,11 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     noted()
 }
 
-/// The fourteenth raise's step: an address held by a node that is neither a
-/// member nor a control node the cluster knows, one that left before the
-/// raise, is held by none, and the hosts' records are made again without it,
-/// as a leave from the fourteenth rules leaves them.
+/// The fourteenth raise's step: at the raise, an address held by a node that
+/// is no member is held by none (one that left before the raise, or one that
+/// never joined); a known control node keeps what it holds. The hosts'
+/// records and the gateways on those addresses are made again, as a leave
+/// from the fourteenth rules leaves them.
 fn held_by_nodes_only(state: &mut State) {
     let known = |node: &String| {
         state.table::<Members>().get(node).is_some()
