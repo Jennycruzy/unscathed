@@ -1163,8 +1163,19 @@ fn change_machine<T>(
     id: &str,
     change: impl FnOnce(&mut proto::Placed) -> T,
 ) -> Result<T, Refusal> {
+    // From the fourteenth rules what a machine waits for is said by the worker
+    // it arrives from as well as by the one it is on; once it arrives no
+    // more, what either said is over.
+    let fourteenth = crate::rules::fourteenth(state);
     let Ok(made) = state
-        .update::<Machines, T>(&String::from(id), change)
+        .update::<Machines, T>(&String::from(id), |machine| {
+            let arriving = machine.arriving.is_some();
+            let made = change(machine);
+            if fourteenth && arriving && machine.arriving.is_none() {
+                machine.waiting = None;
+            }
+            made
+        })
         .ok_or_else(|| no_such_machine(id))?;
     Ok(made)
 }

@@ -362,3 +362,6 @@ mod run_ended_tests;
 
 #[cfg(test)]
 mod drained_tests;
+
+#[cfg(test)]
+mod arriving_waiting_tests;
