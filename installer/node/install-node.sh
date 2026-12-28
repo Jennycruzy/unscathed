@@ -1211,7 +1211,7 @@ drivers_lacked() {
         [ -n "$driver" ] || continue
         built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
         if [ "$only" = wanted ]; then
-            # Not had, the worker runs all the same and says so: a warning, never a refusal.
+            # Not had, the node runs all the same and says so: a warning, never a refusal.
             [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || wanted="$wanted, $driver (CONFIG_$symbol)"
             continue
         fi
@@ -1273,19 +1273,27 @@ DRIVERS
 # What the cluster's own network uses of kernel $1 on an ingress node's host, which the node joins at its start with or
 # without an edge card, found before anything on the host is changed and said in worker_drivers' words: the device the
 # network answers from, the tunnel to the workers, and the BPF programs with the links of tc they are attached by. With
-# no configuration to read nothing is said. POSIX sh, as module_buildable.
+# $2 set (an edge card) the socket match of the edge's table is wanted, and only warned of. With no configuration to
+# read the host is taken with a warning: the node says at its start what it lacks. POSIX sh, as module_buildable.
 ingress_drivers() {
-    running=$1
+    running=$1 edge=${2:-}
     config=/lib/modules/$running/build/include/config/auto.conf
     [ -f "$config" ] || config=/boot/config-$running
-    [ -f "$config" ] || return 0
+    if [ ! -f "$config" ]; then
+        echo "warning: kernel $running's configuration is not on the host: the drivers the cluster's network needs (dummy, geneve, BPF, tcx) are not checked; the ingress node says at its start which it lacks"
+        return 0
+    fi
     without="" wanted=""
     drivers_lacked <<DRIVERS
 dummy:DUMMY:the device the cluster's network answers from on its host
 geneve:GENEVE:the tunnel to the workers
 -:BPF_SYSCALL:the BPF programs of the cluster's network
 -:NET_XGRESS:tc's links (tcx) its programs are attached by
+$([ -z "$edge" ] || printf '%s\n' "nft_socket:NFT_SOCKET:-:wanted" "nf_socket_ipv4:NF_SOCKET_IPV4:-:wanted")
 DRIVERS
+    if [ -n "$wanted" ]; then
+        echo "warning: kernel $running has no ${wanted#, }: the ingress node runs without the rule that keeps its host from answering a caller's segment for a public port before its programs carry it"
+    fi
     if [ -n "$without" ]; then
         echo "this host runs kernel $running, which an ingress node cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
         return 1

@@ -269,13 +269,17 @@ fn a_worker_s_preflight_asks_for_its_drivers_and_a_control_node_s_for_none() {
 
 #[test]
 fn an_ingress_node_s_preflight_asks_its_kernel_for_the_cluster_s_network_alone() {
-    let check = crate::up::ingress_kernel_check();
+    let check = crate::up::ingress_kernel_check(false);
+    assert!(
+        crate::up::ingress_kernel_check(true)
+            .ends_with("ingress_drivers \"$(uname -r)\" \"1\" || exit 1\n")
+    );
     assert!(
         check.starts_with("drivers_lacked() {") && check.contains("\ningress_drivers() {"),
         "{check}"
     );
     assert!(
-        check.ends_with("ingress_drivers \"$(uname -r)\" || exit 1\n"),
+        check.ends_with("ingress_drivers \"$(uname -r)\" \"\" || exit 1\n"),
         "{check}"
     );
     assert!(
@@ -288,9 +292,17 @@ fn an_ingress_node_s_preflight_asks_its_kernel_for_the_cluster_s_network_alone()
 /// `config`, for whose release modinfo finds the modules `found`: whether it
 /// passed, and what it said.
 fn ingress_judged(config: &str, found: &[&str]) -> (bool, String) {
+    ingress_judged_with(Some(config), found, false)
+}
+
+/// As [`ingress_judged`], with no configuration at all when `config` is
+/// `None`, for an ingress node given an edge card when `edge`.
+fn ingress_judged_with(config: Option<&str>, found: &[&str], edge: bool) -> (bool, String) {
     let dir = TempDir::new().expect("a directory");
     let file = dir.path().join("config");
-    std::fs::write(&file, config).expect("the kernel's configuration");
+    if let Some(config) = config {
+        std::fs::write(&file, config).expect("the kernel's configuration");
+    }
     let modinfo = dir.path().join("modinfo");
     crate::stubs::executable(
         &modinfo,
@@ -318,7 +330,10 @@ fn ingress_judged(config: &str, found: &[&str]) -> (bool, String) {
         .replace("/sbin/modinfo", &modinfo.display().to_string());
     let output = Command::new("sh")
         .arg("-c")
-        .arg(format!("set -eu\n{functions}ingress_drivers {RUNNING}"))
+        .arg(format!(
+            "set -eu\n{functions}ingress_drivers {RUNNING} {}",
+            if edge { "1" } else { "''" }
+        ))
         .output()
         .expect("sh runs");
     let said = format!(
@@ -476,6 +491,57 @@ fn a_kernel_without_the_socket_match_is_warned_of_and_never_refused() {
     );
     assert!(
         said.contains("warning: kernel") && said.contains("CONFIG_DUMMY"),
+        "{said}"
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn an_ingress_node_s_kernel_with_no_configuration_to_read_is_warned_of_and_taken() {
+    for edge in [false, true] {
+        let (passed, said) = ingress_judged_with(None, &[], edge);
+        assert!(passed, "{said}");
+        assert_eq!(
+            said,
+            format!(
+                "warning: kernel {RUNNING}'s configuration is not on the host: the drivers the cluster's network needs (dummy, geneve, BPF, tcx) are not checked; the ingress node says at its start which it lacks"
+            )
+        );
+    }
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn an_ingress_node_with_an_edge_card_is_warned_of_a_kernel_without_the_socket_match_and_taken() {
+    let config = without(&["NFT_SOCKET", "NF_SOCKET_IPV4"]);
+    let (passed, said) = ingress_judged_with(Some(&config), &[], false);
+    assert!(
+        passed && said.is_empty(),
+        "without an edge card nothing is asked of it: {said}"
+    );
+    let (passed, said) = ingress_judged_with(Some(&config), &[], true);
+    assert!(passed, "{said}");
+    assert_eq!(
+        said,
+        format!(
+            "warning: kernel {RUNNING} has no nft_socket (CONFIG_NFT_SOCKET), nf_socket_ipv4 (CONFIG_NF_SOCKET_IPV4): the ingress node runs without the rule that keeps its host from answering a caller's segment for a public port before its programs carry it"
+        )
+    );
+    assert!(
+        ingress_judged_with(Some(&config), &["nft_socket", "nf_socket_ipv4"], true)
+            .1
+            .is_empty(),
+        "modules of them are had"
+    );
+    let (passed, said) = ingress_judged_with(Some(&without(&["NFT_SOCKET", "GENEVE"])), &[], true);
+    assert!(
+        !passed && said.contains("warning: kernel") && said.contains("(CONFIG_GENEVE)"),
         "{said}"
     );
 }

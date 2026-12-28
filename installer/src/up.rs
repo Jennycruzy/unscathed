@@ -325,12 +325,13 @@ module_buildable "$running" || lacks=1
 /// An ingress node's check that its kernel has what the cluster's own network
 /// needs on its host (install-node.sh's own `ingress_drivers`): the node joins
 /// that network at its start, with or without an edge card.
-pub(crate) fn ingress_kernel_check() -> String {
+pub(crate) fn ingress_kernel_check(edge: bool) -> String {
     let functions = ["drivers_lacked", "ingress_drivers"]
         .iter()
         .map(|name| install_node_function(name).unwrap_or_default())
         .collect::<String>();
-    format!("{functions}ingress_drivers \"$(uname -r)\" || exit 1\n")
+    let edge = if edge { "1" } else { "" };
+    format!("{functions}ingress_drivers \"$(uname -r)\" {edge:?} || exit 1\n")
 }
 
 /// install-node.sh's own function `name`, as it stands in the script.
@@ -898,7 +899,7 @@ async fn preflight(
         let target = node.ssh.clone();
         let check = host_check(&manifest.version, &manifest.carried())
             + &packages_check("ingress")
-            + &ingress_kernel_check();
+            + &ingress_kernel_check(!node.edge.is_empty());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
