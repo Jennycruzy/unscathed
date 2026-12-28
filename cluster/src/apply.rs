@@ -1167,16 +1167,21 @@ fn change_machine<T>(
     // it arrives from as well as by the one it is on; once it arrives no
     // more, what either said is over.
     let fourteenth = crate::rules::fourteenth(state);
+    let mut arrived = false;
     let Ok(made) = state
         .update::<Machines, T>(&String::from(id), |machine| {
             let arriving = machine.arriving.is_some();
             let made = change(machine);
             if fourteenth && arriving && machine.arriving.is_none() {
                 machine.waiting = None;
+                arrived = true;
             }
             made
         })
         .ok_or_else(|| no_such_machine(id))?;
+    if arrived {
+        state.delete::<crate::state::WaitingSaid>(&String::from(id));
+    }
     Ok(made)
 }
 
@@ -1367,6 +1372,9 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     state.delete::<Pools>(&change.node);
     if crate::rules::ninth(state) {
         pin::worker_left(state, &change.node);
+    }
+    if fourteenth {
+        words_of_one_gone(state, &change.node);
     }
     for name in held {
         match fourteenth {
@@ -2205,9 +2213,70 @@ fn frozen_layers(state: &mut State, disk: &str, live: &str) -> Vec<proto::ChainL
     chain
 }
 
-fn waiting(state: &mut State, report: proto::reported::Waiting) -> Applied {
+/// From the fourteenth rules a node that leaves says no more why a machine
+/// waits: its words go from every machine arriving, and each shows the
+/// other worker's, if it said any.
+fn words_of_one_gone(state: &mut State, node: &str) {
+    let rows: Vec<proto::WaitingSaid> = state
+        .table::<crate::state::WaitingSaid>()
+        .in_order()
+        .filter(|said| said.words.iter().any(|words| words.by == node))
+        .cloned()
+        .collect();
+    for mut said in rows {
+        said.words.retain(|words| words.by != node);
+        let shown = said.words.last().map(|words| words.why.clone());
+        let machine = said.machine.clone();
+        let Ok(_) = state.put::<crate::state::WaitingSaid>(said);
+        let _ = change_machine(state, &machine, |machine| machine.waiting = shown);
+    }
+}
+
+fn waiting(state: &mut State, report: proto::reported::Waiting, by: &str) -> Applied {
+    let why = report.why.filter(|why| !why.is_empty());
+    let arriving = crate::rules::fourteenth(state)
+        .then(|| machine_at(state, &report.machine).ok())
+        .flatten()
+        .and_then(|machine| {
+            Some((
+                machine.arriving.as_ref()?.from.clone(),
+                machine.waiting.clone(),
+            ))
+        });
+    let Some((from, standing)) = arriving else {
+        return change_machine(state, &report.machine, |machine| {
+            machine.waiting = why;
+            Ok(Answer::of(&*machine))
+        })?;
+    };
+    // From the fourteenth rules, while the machine arrives, each of its two
+    // workers says its own words: what one says no more takes out its own
+    // words alone, and the words said last of those that stand are shown.
+    // Words that stood before any was said since it began to arrive are the
+    // worker's it came from, which had it then.
+    let key = report.machine.clone();
+    let mut said = state
+        .table::<crate::state::WaitingSaid>()
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| proto::WaitingSaid {
+            machine: key.clone(),
+            words: standing
+                .map(|why| proto::WaitingWords { by: from, why })
+                .into_iter()
+                .collect(),
+        });
+    said.words.retain(|words| words.by != by);
+    if let Some(why) = &why {
+        said.words.push(proto::WaitingWords {
+            by: String::from(by),
+            why: why.clone(),
+        });
+    }
+    let shown = said.words.last().map(|words| words.why.clone());
+    let Ok(_) = state.put::<crate::state::WaitingSaid>(said);
     change_machine(state, &report.machine, |machine| {
-        machine.waiting = report.why.filter(|why| !why.is_empty());
+        machine.waiting = shown;
         Ok(Answer::of(&*machine))
     })?
 }
@@ -2402,7 +2471,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
 fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     let ninth = crate::rules::ninth(state);
     let times = times_called_off(state, &back.machine);
-    let (to, from, answer, disks, undone) = change_machine(state, &back.machine, |machine| {
+    let (to, from, disks, undone) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
             (false, Some(on))
@@ -2440,12 +2509,13 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
                 at: None,
             });
         }
-        let answer = Answer::of(&*machine);
         let disks: HashSet<String> = blocks(machine.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
-        Ok((to, from, answer, disks, undone))
+        Ok((to, from, disks, undone))
     })??;
+    // Made once the machine arrives no more, as the record has it then.
+    let answer = Answer::of(machine_at(state, &back.machine)?);
     if let Some(why) = undone {
         let Ok(_) = state.put::<CallsOff>(CallOff::new(
             back.machine.clone(),
@@ -3708,6 +3778,7 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     let removed_machine = state
         .delete::<Machines>(&change.machine)
         .ok_or_else(|| no_such_machine(&change.machine))?;
+    state.delete::<crate::state::WaitingSaid>(&change.machine);
     let disks: HashSet<String> = blocks(removed_machine.shape.as_ref())
         .map(|block| block.disk.clone())
         .collect();
@@ -5418,7 +5489,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Moved(report)) => moved(state, report),
         Some(Reported::Stayed(report)) => stayed(state, report, &by),
         Some(Reported::Empty(layer)) => empty(state, &layer),
-        Some(Reported::Waiting(report)) => waiting(state, report),
+        Some(Reported::Waiting(report)) => waiting(state, report, &by),
         Some(Reported::Taken(taken)) => {
             if let Some(refusal) = taken_of_failed(state, &taken.point) {
                 return Err(refusal);
