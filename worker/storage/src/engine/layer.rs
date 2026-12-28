@@ -5250,9 +5250,42 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
         }
         return Ok(None);
     }
-    for (at, segment) in wanted.iter().zip(lent) {
-        let place = taken(shared, &layer.name, segment, SegmentKind::Log, *at)?;
-        layer.store.set_place(*at, place);
+    // All of the loan or none of it: each place is made the layer's (its
+    // header written) before any is set in the store, so nothing reads or
+    // writes a place of a loan that may yet be given back. One whose header
+    // the pool refuses is given back by `taken`; then those made before it
+    // are given back as a give-back of the log's segments gives them back,
+    // and the rest as they were lent, and the layer owes nothing for it:
+    // the next borrow asks for the whole tail again.
+    let mut made = Vec::with_capacity(wanted.len());
+    let mut lent = lent.into_iter();
+    for at in &wanted {
+        let Some(segment) = lent.next() else { break };
+        match taken(shared, &layer.name, segment, SegmentKind::Log, *at) {
+            Ok(place) => made.push((*at, place)),
+            Err(error) => {
+                let rest: Vec<_> = lent.map(|segment| (segment.on, segment.at)).collect();
+                tracing::info!(layer = %layer.name, made = made.len(), rest = rest.len(), "a loan one of whose places was not made the layer's is given back whole");
+                if !made.is_empty() {
+                    shared.give_back_log(
+                        &any,
+                        made.into_iter()
+                            .map(|(at, place)| ((place.name, place.at), at))
+                            .collect(),
+                    );
+                }
+                if !rest.is_empty() {
+                    shared.tell(Told::GivenBack {
+                        layer: any,
+                        segments: rest,
+                    });
+                }
+                return Err(error);
+            }
+        }
+    }
+    for (at, place) in made {
+        layer.store.set_place(at, place);
     }
     layer
         .owed
@@ -6362,12 +6395,45 @@ fn write_whole_map(
     Ok((places, end, extents.len()))
 }
 
+/// For a test: the dirs under which frozen layers' whole maps are not
+/// written, in any engine of this process: those layers stay sealed in the
+/// pool, not whole, across a stop and the start after it. By dir, so that
+/// one test's hold reaches no other test's layers.
+#[cfg(feature = "testing")]
+static WHOLE_HELD: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "testing")]
+fn whole_held(dir: &std::path::Path) -> bool {
+    WHOLE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|root| dir.starts_with(root))
+}
+
+/// Holds back, while `held`, the whole map of every frozen layer whose copy
+/// lies under `root` (a test's own dir), in every engine of this process.
+#[cfg(feature = "testing")]
+pub fn hold_whole_under(root: &std::path::Path, held: bool) {
+    let mut roots = WHOLE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    roots.retain(|kept| kept != root);
+    if held {
+        roots.push(root.to_path_buf());
+    }
+}
+
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     if layer
         .short_of_frozen
         .load(std::sync::atomic::Ordering::Acquire)
     {
         tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
+        return Ok(());
+    }
+    #[cfg(feature = "testing")]
+    if whole_held(layer.store.dir()) {
         return Ok(());
     }
     // Whole in the pool once its map is written there: a power loss costs

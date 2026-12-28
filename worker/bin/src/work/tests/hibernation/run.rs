@@ -319,3 +319,61 @@ async fn a_capture_asked_while_the_start_is_tried_again_is_of_the_run_to_come() 
     );
     staged.down().await;
 }
+
+/// A capture agreed after the worker's marker is of the machine's new run,
+/// and is taken, however late the worker reads the view it cuts from: the
+/// window between the marker's return and that read is held open, and the
+/// capture agreed and held by the worker's node inside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_agreed_after_the_marker_is_taken_however_late_the_cut_is_made() {
+    let mut staged = Staged::up(69).await;
+    staged.machine("mch-cut", SMALL).await;
+    let paused = crate::real::pause_cuts_of(&staged.real);
+    staged.stop_worker().await;
+    kill_vmm(&staged, "mch-cut").await;
+    staged.start_worker();
+    let reached = tokio::time::timeout(PATIENCE, async {
+        while !paused.reached.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the worker's marker is agreed and its cut waits"
+    );
+    staged
+        .propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: "mch-cut".into(),
+                point: "pnt-cut-after".into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: "dsk-pnt-cut-after".into(),
+                    live: "lyr-pnt-cut-after".into(),
+                }],
+            },
+        ))
+        .await;
+    until_its_node_holds(&staged, "the capture", holds_point("pnt-cut-after")).await;
+    paused.go.add_permits(1 << 20);
+    let point = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(point) = point_of(&staged, "pnt-cut-after")
+                .filter(|point| point.ready || point.failed.is_some())
+            {
+                return point;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the point is taken or failed");
+    assert!(
+        point.ready && point.failed.is_none(),
+        "a capture agreed after the marker is taken: {point:?}"
+    );
+    staged.down().await;
+}

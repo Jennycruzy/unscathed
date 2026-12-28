@@ -1996,6 +1996,12 @@ mod slowed {
             self.0.seen_agreed()
         }
 
+        fn cut_at_marker(
+            &self,
+        ) -> impl std::future::Future<Output = Option<crate::cluster::Cut>> + Send {
+            self.0.cut_at_marker()
+        }
+
         fn state(&self) -> Arc<State> {
             self.0.state()
         }
@@ -2018,6 +2024,10 @@ mod slowed {
 
         fn states_ended_here(&self) -> Vec<crate::names::PointId> {
             self.0.states_ended_here()
+        }
+
+        fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+            self.0.memory_ended_here()
         }
 
         fn refers_to(&self, layer: &AnyLayer) -> bool {

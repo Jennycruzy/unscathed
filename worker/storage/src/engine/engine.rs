@@ -869,8 +869,8 @@ impl Engine {
         until_resumed: bool,
         overtaken: bool,
     ) -> Result<Arc<Disk>, EngineError> {
-        let warmed = self.asking_again(volume, ASKED_AGAIN_MOST, |last| {
-            self.warm_as_once(volume, until_resumed, last, overtaken)
+        let warmed = self.asking_again(volume, ASKED_AGAIN_MOST, |last, frozen_again| {
+            self.warm_as_once(volume, until_resumed, last, frozen_again, overtaken)
         });
         if warmed.is_err() {
             self.forget_empty_slot(volume);
@@ -887,7 +887,7 @@ impl Engine {
         &self,
         volume: &VolumeName,
         most: Duration,
-        mut open: impl FnMut(bool) -> Result<T, EngineError>,
+        mut open: impl FnMut(bool, bool) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         let most = most.min(
             *self
@@ -905,12 +905,18 @@ impl Engine {
             .filter_map(|(_, pool)| pool.patience())
             .fold(most, Duration::max);
         let started = Instant::now();
+        let mut frozen_again = true;
         let mut lacked: Option<(LayerName, Vec<u32>)> = None;
         loop {
             // On the last try a frozen layer that lacks a place opens warned,
             // as it always did; a live one is refused.
             let last = started.elapsed() >= most;
-            match open(last) {
+            // A frozen layer read from the pool short of what this worker
+            // pushed is asked again for as long as the pools' patience lasts
+            // (`frozen_again`), and once more after it with no asking again,
+            // so that it is read short then, never refused for good.
+            let again = frozen_again && started.elapsed() < not_whole_most;
+            match open(last, again) {
                 Err(EngineError::Unplaced { layer, segments }) if !last => {
                     if lacked.is_none() {
                         tracing::warn!(%volume, %layer, ?segments, "a live layer's map reaches segments of its log that no place in the worker's answer holds: the volume is asked again");
@@ -929,6 +935,13 @@ impl Engine {
                 // view of the record behind, a read the pool answered absent
                 // once), and only one that still reads back short at the
                 // last try is refused, told the worker once.
+                Err(EngineError::LogNotWhole { .. })
+                    if again && started.elapsed() >= not_whole_most =>
+                {
+                    // Past the deadline: one more try, a frozen read taken
+                    // short; a live refusal is refused again on it.
+                    frozen_again = false;
+                }
                 Err(EngineError::LogNotWhole { .. }) if started.elapsed() < not_whole_most => {
                     if self.shared.pause(ASKED_AGAIN_EVERY) {
                         return Err(EngineError::Stopped);
@@ -1021,6 +1034,7 @@ impl Engine {
         volume: &VolumeName,
         until_resumed: bool,
         last: bool,
+        frozen_again: bool,
         overtaken: bool,
     ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
@@ -1136,7 +1150,7 @@ impl Engine {
         for together in chain.frozen.chunks(READ_AHEAD) {
             let mut read = self.read_ahead_of_opening(together, &segments);
             for name in together {
-                frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
+                frozen.push(self.frozen_layer(name, &segments, read.remove(name), frozen_again)?);
             }
         }
         if !last {
@@ -2046,7 +2060,7 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
-        self.frozen_layer(name, segments, None)
+        self.frozen_layer(name, segments, None, false)
     }
 
     /// Learns, for a layer already open here whole that lacks places its
@@ -2101,13 +2115,20 @@ impl Engine {
         Ok(())
     }
 
+    /// `ask_again`: before a warm's last try, a read from the pool short of
+    /// what this worker pushed is refused and asked again (LogNotWhole), the
+    /// copy put back as it was; at the last try, or outside a warm, it is
+    /// read short.
     fn frozen_layer(
         &self,
         name: &LayerName,
         segments: &[Segment],
         read: Option<Result<Read, EngineError>>,
+        ask_again: bool,
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.frozen_layer_once(name, segments, read))
+        self.opening(name, || {
+            self.frozen_layer_once(name, segments, read, ask_again)
+        })
     }
 
     fn frozen_layer_once(
@@ -2115,6 +2136,7 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
         read: Option<Result<Read, EngineError>>,
+        ask_again: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             if layer.phase() == Phase::Live {
@@ -2177,11 +2199,77 @@ impl Engine {
         let layer = if self.set_aside_unless_fits(name, &found, true, None)? {
             match self.recovered(name, &found, Phase::Sealed)? {
                 Recovered::Opened(layer) => layer,
+                // The copy is held, not set aside, until the pool's read is
+                // taken: put back where the read fails, and where the read
+                // ends short of what this worker pushed, its parts past that
+                // end are kept to be looked at (they may be the only bytes of
+                // that tail) before it goes.
                 Recovered::PoolGoesOn(why) => {
-                    let dir = self.shared.layers_root.join(escaped(name.as_str()));
-                    let pushed = pushed_through(&dir, name);
-                    self.set_aside(name, &why)?;
-                    self.replayed(name, &found, end, Phase::Sealed, pushed)?
+                    let held = self.hold(name)?;
+                    let pushed = held.as_deref().and_then(|held| pushed_through(held, name));
+                    match self.replayed(name, &found, end, Phase::Sealed, pushed) {
+                        Ok(layer) => {
+                            if let Some(held) = held {
+                                let (_, reached) = layer.pushed_and_end();
+                                if let Some(through) = pushed.filter(|through| reached < *through)
+                                    && ask_again
+                                {
+                                    // Short of what this worker pushed: asked
+                                    // again while the pool's patience lasts (a
+                                    // store may hide what it has a while), the
+                                    // copy put back as it was meanwhile.
+                                    layer.store.fetches_ended();
+                                    let removed = remove_layer_dir(&layer);
+                                    let back = self.put_held_back(name, &held);
+                                    removed.and(back)?;
+                                    return Err(EngineError::LogNotWhole {
+                                        layer: name.clone(),
+                                        end: reached,
+                                        why: format!(
+                                            "this worker pushed it through {through}, and the pool reads back to {reached}"
+                                        ),
+                                    });
+                                }
+                                if let Some(through) = pushed.filter(|through| reached < *through) {
+                                    // Kept safe, or the held copy is put back and the open
+                                    // fails: it is never let go of before what is kept
+                                    // of it is safe.
+                                    let kept = match super::store::keep_past(
+                                        &held,
+                                        layer.store.dir(),
+                                        layer.store.ordinal(reached),
+                                    ) {
+                                        Ok(kept) => kept,
+                                        Err(error) => {
+                                            tracing::error!(layer = %name, %error, "the parts of this worker's copy of a frozen layer past where the pool's read ended could not be kept safe: the copy is put back as it was, and the layer is not opened");
+                                            layer.store.fetches_ended();
+                                            // The copy is put back whether the
+                                            // removal went or not: never left held.
+                                            let removed = remove_layer_dir(&layer);
+                                            let back = self.put_held_back(name, &held);
+                                            removed.and(back)?;
+                                            return Err(error.into());
+                                        }
+                                    };
+                                    tracing::error!(layer = %name, reached, through, kept = ?kept, "a frozen layer read from the pool reads back short of what this worker pushed of it: the parts of this worker's copy from where the read ended are kept under these names, to be looked at, removed a week from now or when the worker's disk is short of room");
+                                }
+                                self.drop_held(name, held, Some(why))?;
+                            }
+                            layer
+                        }
+                        Err(error) => {
+                            if let Some(held) = held {
+                                // Put back whether the removal went or not.
+                                let removed = remove_dir(
+                                    &self.shared.layers_root.join(escaped(name.as_str())),
+                                    name,
+                                );
+                                let back = self.put_held_back(name, &held);
+                                removed.and(back)?;
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
             }
         } else if mine && !found.log.is_empty() {
@@ -2721,15 +2809,20 @@ impl Engine {
             self.shared.segment,
             layer_tag,
         )
-        .map_err(|failure| super::layer::checkpoints_unread(name, failure))?;
+        .map_err(|failure| ended(&store, super::layer::checkpoints_unread(name, failure)))?;
         let mut reading = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
-        reading.through_end(&store)?;
+        reading
+            .through_end(&store)
+            .map_err(|failure| ended(&store, failure))?;
         // The copy is read back only as far as it was made safe, which its
         // batches' checksums tell. Where the pool has the batch that comes
         // next, it has every batch before it too (the push goes in order),
         // and more of the layer than the copy: as after a power loss here.
         // The layer is then read from the pool in the copy's place.
-        if reading.goes_on_in(&follow::Pooled::new(&found.log, self.shared.segment, None))? {
+        if reading
+            .goes_on_in(&follow::Pooled::new(&found.log, self.shared.segment, None))
+            .map_err(|failure| ended(&store, failure))?
+        {
             let at = reading.at;
             drop(reading);
             store.fetches_ended();
@@ -2781,9 +2874,13 @@ impl Engine {
         // batches are not read, and are cut away below with all past the end.
         // What the pool had of them was read from it above.
         if phase == Phase::Live {
-            let past = store.parts_with_batches_past(end, layer_tag)?;
+            let past = store
+                .parts_with_batches_past(end, layer_tag)
+                .map_err(|failure| ended(&store, failure))?;
             if !past.is_empty() {
-                let aside = store.set_aside_past(&past)?;
+                let aside = store
+                    .set_aside_past(&past)
+                    .map_err(|failure| ended(&store, failure))?;
                 match ended_short {
                     true => {
                         tracing::error!(layer = %name, end, parts = ?past, aside = ?aside, "the read back of this layer's log on this worker's disk stopped at a part that ends early, and parts after it begin with batches of this layer, or cannot be read: the disk goes on from where that part ends. Those parts may hold writes made after it that the pool has not (lost to the disk, as a power loss may take them), or be left from an older life of the layer; they are not read, and are kept aside under these names to be looked at, removed a week from now or when the worker's disk is short of room")
@@ -2797,7 +2894,9 @@ impl Engine {
         // Where the copy's log ends, nothing past it is left to be read on
         // into once the layer carries on.
         if phase == Phase::Live {
-            store.cut_past(end)?;
+            store
+                .cut_past(end)
+                .map_err(|failure| ended(&store, failure))?;
         }
         if phase == Phase::Live && end % segment > BLOCK_U64 {
             let last = store.ordinal(end - 1);
@@ -3224,7 +3323,7 @@ impl Engine {
         }
         tracing::warn!(%volume, layer = %missing, own = ?own, "a volume whose chain names a layer no storage server made is let go as it is: what this server wrote of it is made whole, and the layer nobody made is not asked for; the disk opens nowhere until that layer is recorded empty: `virtax-control layers --not-whole` lists it, and `virtax-control empty` records it whole once no worker holds the disk");
         if let Some(own) = own {
-            let layer = self.frozen_layer(&own, segments, None)?;
+            let layer = self.frozen_layer(&own, segments, None, false)?;
             self.give_up_unused(&[layer])?;
         }
         self.tell_dropped(volume, letting)?;
@@ -4713,6 +4812,14 @@ fn pushes_end(layer: &Layer, until: Instant) {
         }
         layer.wait_changed(Duration::from_millis(20));
     }
+}
+
+/// What `failure` refuses an open with, once every fetch of `store`, which
+/// the open made and does not take, has ended: nothing then writes in its
+/// dir when the open is tried again or the dir is removed.
+fn ended(store: &LayerStore, failure: impl Into<EngineError>) -> EngineError {
+    store.fetches_ended();
+    failure.into()
 }
 
 fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {

@@ -327,6 +327,27 @@ pub fn shown_saved<'a>(
         .context("the state holds no processor")
 }
 
+/// The helper processor that puts a machine's memory back in sight is made
+/// on x86-64 alone (`vm::refill`): there is none here to set.
+pub fn follow(_helper: &VcpuFd, _first: &VcpuFd) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// As [`follow`]: nothing to set here.
+pub fn follow_clock(_helper: &VcpuFd, _first: &VcpuFd) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// As [`follow`]: nothing to set here.
+pub fn clock_again(_vm: &VmFd, _still: &Still) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// As [`follow`]: nothing to set here.
+pub fn clock_set_again(_vm: &VmFd) -> anyhow::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

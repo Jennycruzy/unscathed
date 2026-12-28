@@ -6040,3 +6040,242 @@ fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A pool volume that, once armed, lets one segment's header be written and
+/// then refuses the next `refusals` header writes (a write at a segment's
+/// start) of the places a loan comes from, as a pool that turns away writes for a while; the header write
+/// after those waits until let go of, so a test sees the layer as the
+/// refusal left it.
+struct HeadersRefused {
+    pool: Arc<dyn PoolIo>,
+    armed: AtomicBool,
+    passed: AtomicU64,
+    refusals: u64,
+    refused: AtomicU64,
+    /// The places a loan comes from: those free once the pool is filled to
+    /// the reserve. Only their headers are let pass or refused.
+    reserve: Mutex<BTreeSet<u64>>,
+    holding: AtomicBool,
+    waiting: AtomicBool,
+}
+
+impl HeadersRefused {
+    fn refuses(&self, at: u64) -> bool {
+        if !at.is_multiple_of(SEGMENT) {
+            return false;
+        }
+        if self.holding.load(Ordering::SeqCst) {
+            self.waiting.store(true, Ordering::SeqCst);
+            while self.holding.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return false;
+        }
+        if !self.armed.load(Ordering::SeqCst)
+            || !self.reserve.lock().expect("reserve").contains(&at)
+        {
+            return false;
+        }
+        if self.passed.fetch_add(1, Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let refused = self.refused.fetch_add(1, Ordering::SeqCst) + 1;
+        if refused >= self.refusals {
+            self.armed.store(false, Ordering::SeqCst);
+            self.holding.store(true, Ordering::SeqCst);
+        }
+        true
+    }
+}
+
+impl through::Through for HeadersRefused {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if self.refuses(at) {
+            return Err(PoolFailure(String::from("the pool refuses a header")));
+        }
+        self.pool.write(at, data)
+    }
+}
+
+through!(HeadersRefused);
+
+/// The ordinals and the count lent of each loan `traced` says, in order.
+fn loans(traced: &[String]) -> Vec<(String, usize)> {
+    traced
+        .iter()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("lend [")?;
+            let (ordinals, rest) = rest.split_once(']')?;
+            let (_, lent) = rest.rsplit_once("lent ")?;
+            Some((ordinals.to_owned(), lent.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// A layer lent its tail at a pool turned short in one step, whose pool
+/// refuses the header of one of the lent segments every time it is written,
+/// after the one before it was made: a loan is all or none, so once the
+/// refusal is met the layer owes nothing and holds none of the loan's
+/// places, the next loan is of the whole tail again and lands whole, and
+/// once the layer has pushed and repaid what it borrowed the reserve is
+/// whole again.
+fn a_loan_with_a_refused_header(attempt: u32) -> bool {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    let live = LayerName::from("v-0");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let refusing = Arc::new(HeadersRefused {
+        pool: place.base(),
+        armed: AtomicBool::new(false),
+        passed: AtomicU64::new(0),
+        refusals: 4,
+        refused: AtomicU64::new(0),
+        reserve: Mutex::new(BTreeSet::new()),
+        holding: AtomicBool::new(false),
+        waiting: AtomicBool::new(false),
+    });
+    let held = Arc::new(WritesHeld::new(Arc::clone(&refusing) as Arc<dyn PoolIo>));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a loan with a refused header",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 1, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    both_slots_placed_and_all_pushed(&source);
+    held.hold();
+    for round in 0..5u64 {
+        model.write(&disk, 0, &pattern(round + 50, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    let loans_before = loans(&source.traced(&live)).len();
+    *refusing.reserve.lock().expect("reserve") = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| segment.usage == Use::Free)
+        .map(|segment| segment.at)
+        .collect();
+    refusing.armed.store(true, Ordering::SeqCst);
+    held.let_go();
+    let since = Instant::now();
+    while !refusing.waiting.load(Ordering::SeqCst) {
+        if since.elapsed() > Duration::from_secs(120) {
+            refusing.armed.store(false, Ordering::SeqCst);
+            refusing.holding.store(false, Ordering::SeqCst);
+            hand_back(&place, usize::MAX);
+            assert!(
+                source.settle(Duration::from_secs(60)),
+                "an attempt never refused settles once its pool is not short: {:?}",
+                stats(&source, "v-0")
+            );
+            return false;
+        }
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The layer as the refusal left it, the next header write waiting: the
+    // loan the refusal met, and the one asked for after it, if that is what
+    // waits.
+    let lent_since: Vec<(String, usize)> = loans(&source.traced(&live))
+        .into_iter()
+        .skip(loans_before)
+        .collect();
+    let after = stats(&source, "v-0");
+    let log_places: Vec<u32> = source
+        .log_places(&live)
+        .into_iter()
+        .map(|(ordinal, _, _)| ordinal)
+        .collect();
+    refusing.holding.store(false, Ordering::SeqCst);
+    let Some((ordinals, lent)) = lent_since
+        .first()
+        .cloned()
+        .filter(|(ordinals, _)| ordinals.contains(','))
+    else {
+        // A loan of one segment has no rest: the attempt counts only when a
+        // loan of more than one met the refusal.
+        settle(&source);
+        let _ = repaid(&source, "v-0");
+        eprintln!("attempt {attempt}: the loan that met the refusal was of one segment; again");
+        return false;
+    };
+    let wanted: Vec<u32> = ordinals
+        .split(", ")
+        .map(|ordinal| ordinal.parse().expect("an ordinal"))
+        .collect();
+    let held_of_the_loan: Vec<&u32> = log_places
+        .iter()
+        .filter(|ordinal| wanted.contains(ordinal))
+        .collect();
+    // The next loan, once the pool takes headers again.
+    let since = Instant::now();
+    let next = loop {
+        if let Some(next) = loans(&source.traced(&live)).get(loans_before + 1).cloned() {
+            break next;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "a loan is asked for again once the pool takes headers again: {:?}",
+            stats(&source, "v-0")
+        );
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(5));
+    };
+    settle(&source);
+    let now = repaid(&source, "v-0");
+    let owes_nothing = after.owed == 0;
+    let holds_none = held_of_the_loan.is_empty();
+    let next_whole = next == (ordinals.clone(), wanted.len());
+    assert!(
+        owes_nothing && holds_none && next_whole,
+        "after the refused loan of [{ordinals}] (lent {lent}): owes nothing {owes_nothing} (owed {}), holds none of its places {holds_none} (it holds {held_of_the_loan:?} of them), the next loan is the whole loan again {next_whole} ({next:?})",
+        after.owed
+    );
+    assert!(
+        wanted.iter().all(|ordinal| source
+            .log_places(&live)
+            .iter()
+            .any(|(placed, _, _)| placed == ordinal)
+            || stats(&source, "v-0").given_back.contains(ordinal)),
+        "the next loan lands whole: {:?}",
+        source.log_places(&live)
+    );
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "all it borrowed is given back: {now:?}");
+    model.check(&disk);
+    assert!(
+        reserve_whole(&place),
+        "the reserve is whole again: {} free of {KEPT} kept, v-0 holds {} places in the record; {now:?}",
+        free(&place),
+        held_places(&place, "v-0"),
+    );
+    true
+}
+
+#[test]
+fn a_loan_one_of_whose_headers_the_pool_refuses_leaves_none_of_its_places_held() {
+    for attempt in 0..10 {
+        if a_loan_with_a_refused_header(attempt) {
+            return;
+        }
+    }
+    panic!("no loan of more than one segment met the refusal in ten attempts");
+}

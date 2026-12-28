@@ -214,6 +214,9 @@ impl Forwarding {
             }
         };
         strip(&mut parts.headers, upgrading);
+        if parts.version == Version::HTTP_2 {
+            join_cookies(&mut parts.headers);
+        }
         if let Some(host) = host {
             parts.headers.insert(header::HOST, host);
         }
@@ -263,11 +266,7 @@ impl Forwarding {
                 let upstream = hyper::upgrade::on(&mut response);
                 // The stream holds the connection's place in the node's
                 // count for as long as it is open.
-                let admitted = self.admitted.clone();
-                tokio::spawn(async move {
-                    join(downstream, upstream, held).await;
-                    drop(admitted);
-                });
+                tokio::spawn(join(downstream, upstream, held, self.admitted.clone()));
             }
             // A response for another name is answered as one for the
             // connection's own: to its end by the machine it went to, also
@@ -421,6 +420,11 @@ where
         .http2()
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW);
+    // Until the caller has taken the last of an answer, the connection is
+    // not idle: a write that waits for the caller to read holds it, for the
+    // idle time from when it began to wait. A caller that takes nothing for
+    // that long has the connection closed, its answer under way or not.
+    let outside = under.writing(outside);
     let serving = server.serve_connection_with_upgrades(TokioIo::new(outside), service);
     tokio::select! {
         biased;
@@ -441,6 +445,29 @@ fn upgrading(request: &Request<Incoming>) -> Upgrading {
         Upgrading::Yes
     } else {
         Upgrading::No
+    }
+}
+
+/// Joins the Cookie fields of a request that came over HTTP/2, where a
+/// caller may send each cookie in a field of its own, into one, in the order
+/// they came, as HTTP/1.1 has them (RFC 9113, 8.2.3).
+fn join_cookies(headers: &mut HeaderMap) {
+    let mut fields = headers.get_all(header::COOKIE).iter();
+    let Some(first) = fields.next() else {
+        return;
+    };
+    let mut joined = first.as_bytes().to_vec();
+    let mut more = false;
+    for field in fields {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(field.as_bytes());
+        more = true;
+    }
+    if !more {
+        return;
+    }
+    if let Ok(joined) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, joined);
     }
 }
 
@@ -569,6 +596,7 @@ async fn join(
     downstream: hyper::upgrade::OnUpgrade,
     upstream: hyper::upgrade::OnUpgrade,
     held: Option<Watch>,
+    admitted: super::bounds::Admitted,
 ) {
     let (outside, machine) = match tokio::try_join!(downstream, upstream) {
         Ok(both) => both,
@@ -577,8 +605,24 @@ async fn join(
             return;
         }
     };
-    let mut outside = TokioIo::new(outside);
-    let mut machine = TokioIo::new(machine);
+    carried(TokioIo::new(outside), TokioIo::new(machine), held, admitted).await;
+}
+
+/// An upgraded connection's bytes carried both ways until an end closes it,
+/// its host lets the caller go, or its caller takes nothing of what is sent
+/// it for a while ([`super::bounds::UnderWay::stalled`]); a quiet one is
+/// kept. Its place in the node's count is given back then.
+async fn carried<O, M>(
+    outside: O,
+    mut machine: M,
+    held: Option<Watch>,
+    admitted: super::bounds::Admitted,
+) where
+    O: AsyncRead + AsyncWrite + Unpin,
+    M: AsyncRead + AsyncWrite + Unpin,
+{
+    let under = super::bounds::UnderWay::new();
+    let mut outside = under.writing(outside);
     let copied = tokio::io::copy_bidirectional_with_sizes(
         &mut outside,
         &mut machine,
@@ -590,10 +634,14 @@ async fn join(
         lost = lost(held.as_ref()) => {
             tracing::info!(reason = %lost, "ending an upgraded connection");
         }
+        () = under.stalled(super::bounds::BETWEEN_REQUESTS) => {
+            tracing::debug!("an upgraded connection whose caller takes nothing is closed");
+        }
         copied = copied => if let Err(error) = copied {
             tracing::debug!(%error, "an upgraded connection broke");
         },
     }
+    drop(admitted);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -703,3 +751,6 @@ fn vouched_browser(
         HeaderValue::from_str(&said).expect("base64 is a header's value"),
     )
 }
+
+#[cfg(test)]
+mod carried_tests;

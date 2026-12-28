@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
-use crate::names::{ImageDigest, LayerName, MachineId, NodeName, VolumeName};
+use crate::names::{ImageDigest, LayerName, MachineId, NodeName, PointId, VolumeName};
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
@@ -81,6 +81,15 @@ pub enum ImageAgreed {
     Named { layer: LayerName, maker: bool },
 }
 
+/// What a cut of held captures is made from ([`Cluster::cut_at_marker`]):
+/// the view once it holds the marker, and the points agreed after the
+/// marker that it may hold too. A point agreed after the marker is of the
+/// machine's new run.
+pub struct Cut {
+    pub view: Arc<State>,
+    pub after: std::collections::BTreeSet<PointId>,
+}
+
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
 
@@ -119,6 +128,14 @@ pub trait Cluster: Send + Sync + 'static {
     /// to its state. Their places are given back once this worker's write of
     /// the state has ended.
     fn states_ended_here(&self) -> Vec<crate::names::PointId> {
+        Vec::new()
+    }
+
+    /// The layers of memory this worker holds places for that nothing of the
+    /// record refers to: no machine's regions, no point and no other layer
+    /// name them, so no one is to finish them. Their places are given back
+    /// once nothing here can still write them.
+    fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
         Vec::new()
     }
 
@@ -280,6 +297,20 @@ pub trait Cluster: Send + Sync + 'static {
     /// view is the record's own, at once.
     fn seen_agreed(&self) -> impl Future<Output = bool> + Send {
         std::future::ready(true)
+    }
+
+    /// Proposes a marker as [`Cluster::seen_agreed`] does and answers what
+    /// a cut of held captures is made from: this worker's view once it holds
+    /// the marker, and the points agreed after the marker that the view may
+    /// hold by then, which the cut leaves out. None when the marker is not
+    /// seen. Where the view is the record's own, the view at once.
+    fn cut_at_marker(&self) -> impl Future<Output = Option<Cut>> + Send {
+        async move {
+            self.seen_agreed().await.then(|| Cut {
+                view: self.state(),
+                after: std::collections::BTreeSet::new(),
+            })
+        }
     }
 
     /// Every layer and point's state the cluster's record pins to this
@@ -829,6 +860,34 @@ impl Cluster for Local {
             }
             AnyLayer::Memory(_) | AnyLayer::State(_) => true,
         }
+    }
+
+    #[cfg(test)]
+    fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+        let state = self.state();
+        let named: std::collections::BTreeSet<&crate::names::MemoryLayerName> = state
+            .machines
+            .values()
+            .flat_map(|machine| &machine.regions)
+            .chain(
+                state
+                    .points
+                    .values()
+                    .filter_map(|point| point.taken.as_ref())
+                    .flat_map(|taken| &taken.memory),
+            )
+            .flat_map(|region| &region.layers)
+            .collect();
+        state
+            .memory
+            .iter()
+            .filter(|(name, layer)| {
+                !layer.whole
+                    && !named.contains(name)
+                    && layer.segments.iter().any(|placed| placed.by == self.node)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     #[cfg(test)]

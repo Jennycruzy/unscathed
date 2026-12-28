@@ -41,6 +41,7 @@ members = [
     "worker/try/stand-in",
     "worker/vmm",
     "worker/vmm/try/channel-guest",
+    "worker/vmm/try/prefault",
 ]
 exclude = ["ingress/ebpf", "worker/ebpf"]
 

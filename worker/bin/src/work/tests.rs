@@ -26,6 +26,7 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_memory;
 mod ended_starting;
 mod ended_states;
 mod fabric;
@@ -981,6 +982,14 @@ impl Memory for FakeMemory {
                 .map(|(region, (_, own))| (region.clone(), own.clone()))
                 .collect(),
         ))
+    }
+
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let module = self.0.lock().unwrap();
+        if module.held_fails.contains(layer) {
+            return Err(anyhow!("the module was not asked about {layer}: EIO"));
+        }
+        Ok(module.layers.contains(layer) || module.regions.values().any(|(_, own)| own == layer))
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
@@ -2387,6 +2396,9 @@ struct Here {
     /// Never says its sizes, which it tells last of what it holds, as a
     /// storage server that is not up yet.
     never_sized: bool,
+    /// How long after the conversation opens it tells what it holds
+    /// released, and its sizes after it.
+    tells_released_late: Option<Duration>,
     /// The places each read on up to a point was given, as the worker that
     /// writes the disk named them.
     followed_with: Vec<Vec<(String, u64)>>,
@@ -3068,20 +3080,11 @@ impl StorageLink for FakeStorage {
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
-        let lets_go = storage.here.lock().unwrap().lets_go;
-        if !storage.here.lock().unwrap().never_sized {
-            saying
-                .send(told(wire::told::Told::Sizes(wire::TellSizes {
-                    pools: Vec::new(),
-                    keeps_logs: !old_build,
-                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
-                    fresh: store.is_some_and(|(_, fresh)| fresh),
-                    answers_known_store: false,
-                    keeps_pins: false,
-                    lets_go,
-                })))
-                .await
-                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        // What it holds released is told late, after this long, and then
+        // before its sizes, as a storage server tells it.
+        let late = storage.here.lock().unwrap().tells_released_late;
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
         }
         let released = storage.here.lock().unwrap().released_on_connect.clone();
         for volume in released {
@@ -3098,6 +3101,21 @@ impl StorageLink for FakeStorage {
                     volume,
                     live,
                     ..Default::default()
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        let lets_go = storage.here.lock().unwrap().lets_go;
+        if !storage.here.lock().unwrap().never_sized {
+            saying
+                .send(told(wire::told::Told::Sizes(wire::TellSizes {
+                    pools: Vec::new(),
+                    keeps_logs: !old_build,
+                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+                    fresh: store.is_some_and(|(_, fresh)| fresh),
+                    answers_known_store: false,
+                    keeps_pins: false,
+                    lets_go,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
