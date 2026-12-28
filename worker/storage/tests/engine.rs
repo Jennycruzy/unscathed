@@ -10723,6 +10723,11 @@ fn a_place_kept_for_a_put_and_found_here_as_another_layers_keeps_what_that_layer
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(64 * MIB);
     let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    // Nothing of worker-0's asks the record for room while C is granted S:
+    // the record grants the lowest free segment to whoever asks first, and
+    // a checkpoint or a cleaning of v-0 here would take S before C.
+    engine.hold_checkpoints(true);
+    engine.hold_cleaning(true);
     {
         let mut state = place.record.state.lock().expect("record");
         for segment in &mut state.segments {
@@ -10750,27 +10755,35 @@ fn a_place_kept_for_a_put_and_found_here_as_another_layers_keeps_what_that_layer
         c_disk.flush().expect("a flush there");
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            let granted = place
-                .record
-                .state
-                .lock()
-                .expect("record")
-                .segments
-                .iter()
-                .any(|segment| segment.at == s && segment.layer() == Some(&c));
+            let (granted, usage) = {
+                let state = place.record.state.lock().expect("record");
+                let at_s: Vec<&Segment> = state
+                    .segments
+                    .iter()
+                    .filter(|segment| segment.at == s)
+                    .collect();
+                (
+                    at_s.iter().any(|segment| segment.layer() == Some(&c)),
+                    at_s.iter()
+                        .map(|segment| (segment.on.clone(), segment.usage.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            };
             let now = stats(&other, "c-0");
             if granted && now.pushed >= now.end {
                 break;
             }
             assert!(
                 Instant::now() < until,
-                "S granted to C there, its write pushed"
+                "S granted to C there, its write pushed: S is {usage:?}, C's log {now:?}"
             );
             thread::sleep(Duration::from_millis(5));
         }
         settle(&other);
         let _ = other.stop();
     }
+    engine.hold_checkpoints(false);
+    engine.hold_cleaning(false);
     // C comes here: what worker-1 held for it, worker-0 holds.
     {
         let mut state = place.record.state.lock().expect("record");
