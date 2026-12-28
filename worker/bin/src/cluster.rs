@@ -571,6 +571,12 @@ impl Local {
         self.rules.store(11, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Has the cluster at `rules` from now on.
+    #[cfg(test)]
+    pub fn at_rules(&self, rules: u32) {
+        self.rules.store(rules, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Has the cluster at the fourteenth rules from now on.
     #[cfg(test)]
     pub fn at_the_fourteenth_rules(&self) {

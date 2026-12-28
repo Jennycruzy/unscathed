@@ -49,6 +49,9 @@ pub(super) static MOVE_PEERS_KEPT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet
 /// The first chunk of every call of a last a fake worker-1 took, by every
 /// test: the machine, and the part and parts it named.
 static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+/// When the fake worker the machine moved to stopped reading a machine's
+/// last sent again, by the machine.
+static STALLED_AT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
@@ -269,6 +272,22 @@ impl crate::proto::workers_server::Workers for TakesPages {
                     .lock()
                     .unwrap()
                     .push((chunk.machine.clone(), chunk.part, chunk.parts));
+                // Takes the call and reads nothing more of it, ever, as a
+                // worker whose connection answers its pings while its handler
+                // stands still: a last sent again stalls so.
+                let sent_before = LASTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(of, part, _)| *of == chunk.machine && *part == 0)
+                    .count();
+                if chunk.machine.contains("stalls-again") && sent_before > 1 {
+                    STALLED_AT
+                        .lock()
+                        .unwrap()
+                        .insert(chunk.machine.clone(), Instant::now());
+                    std::future::pending::<()>().await;
+                }
             }
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
@@ -309,6 +328,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
             sends_again,
             ..
         } = request.into_inner();
+        if machine.contains("stalls-again") && STALLED_AT.lock().unwrap().contains_key(&machine) {
+            // Once its last sent again stalled, it answers no call either.
+            std::future::pending::<()>().await;
+        }
         if machine.contains("cannot-open") {
             CANNOT_RUN_SINCE
                 .lock()
