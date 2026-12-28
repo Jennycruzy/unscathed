@@ -787,8 +787,8 @@ impl Hosts {
         } else {
             0
         };
-        // SAFETY: crate::oom::set_own, prctl, setgroups, setgid, setuid,
-        // capset, chdir and close_range are async-signal-safe and touch nothing of the
+        // SAFETY: crate::oom::set_own, prctl, setrlimit, setgroups, setgid,
+        // setuid, capset, chdir and close_range are async-signal-safe and touch nothing of the
         // parent's memory; `into` is NUL-terminated and moved into the
         // closure, and the capability header and data live on the child's
         // own stack across the call.
@@ -828,6 +828,16 @@ impl Hosts {
                     }
                 }
                 if libc::chdir(into.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // A host service locks at most HOST_SERVICE_MEMLOCK of memory,
+                // whatever the worker may lock itself; set before its user,
+                // as a hard limit, so that it cannot raise it.
+                let memlock = libc::rlimit {
+                    rlim_cur: HOST_SERVICE_MEMLOCK,
+                    rlim_max: HOST_SERVICE_MEMLOCK,
+                };
+                if libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const memlock) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 // No descriptor of the worker's beyond the service's standard
@@ -881,6 +891,10 @@ impl Hosts {
 }
 
 const CAP_NET_BIND_SERVICE: u32 = 10;
+/// How much memory a host service may lock: what a host without a word of
+/// its own gives a process, whatever the worker's own unit lets it lock.
+const HOST_SERVICE_MEMLOCK: libc::rlim_t = 8 * 1024 * 1024;
+
 /// linux/capability.h's `_LINUX_CAPABILITY_VERSION_3`.
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 

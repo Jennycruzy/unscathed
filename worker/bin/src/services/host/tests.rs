@@ -10,6 +10,7 @@ pwd > "$OUT/pwd.$$"
 cat /proc/self/oom_score_adj > "$OUT/oom.$$"
 id -u > "$OUT/uid.$$"
 id -G > "$OUT/groups.$$"
+echo "$(ulimit -Sl) $(ulimit -Hl)" > "$OUT/memlock.$$"
 if [ -n "$KEEP" ]; then echo "$$" >> "$VIRTAX_DATA/kept"; fi
 if [ -n "$SETUID" ]; then "$SETUID" -u > "$OUT/setuid.$$" 2>&1; fi
 if [ -n "$FUSE" ]; then mkdir "$OUT/m.$$"; python3 "$FUSE" "$OUT/m.$$" > "$OUT/fuse.$$" 2>&1; fi
@@ -2329,5 +2330,32 @@ async fn as_root_no_descriptor_of_the_workers_reaches_a_service() {
     assert!(
         !reached.contains(&leaked),
         "a descriptor of the worker's reaches the service: {reached:?}"
+    );
+}
+
+/// A host service may lock 8 MiB of memory, soft and hard, whatever the
+/// worker may lock: this test's own process, as the worker's unit, may lock
+/// any amount.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_host_service_locks_at_most_8_mib_whatever_the_worker_may() {
+    let any = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: `any` is a live rlimit the call reads.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const any) };
+    assert_eq!(set, 0, "root may lock any amount");
+    let trial = as_root_trial();
+    let stop = CancellationToken::new();
+    trial
+        .hosts_as(Arc::new(Nobody))
+        .keep(&[trial.service("")], &stop);
+    trial.until_started(1).await;
+    stop.cancel();
+    assert_eq!(
+        trial.started("memlock")[0].trim(),
+        "8192 8192",
+        "in KiB, soft and hard"
     );
 }
