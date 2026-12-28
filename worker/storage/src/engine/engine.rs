@@ -4370,10 +4370,39 @@ type GivenUp = (Arc<Layer>, Option<std::path::PathBuf>);
 /// go: its pushes waited for (see [`pushes_end`]), then its dir set aside
 /// deleted.
 fn gone_from_here(layer: &Layer, aside: Option<std::path::PathBuf>) {
+    #[cfg(feature = "testing")]
+    {
+        let lingers = GIVEN_UP_LINGERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(prefix, _)| layer.name.as_str().starts_with(prefix.as_str()))
+            .map(|(_, lingers)| *lingers);
+        if let Some(lingers) = lingers {
+            std::thread::sleep(lingers);
+        }
+    }
     pushes_end(layer);
     if let Some(aside) = aside {
         super::room::deleted(&[aside]);
     }
+}
+
+/// For a test: the layers, by the start of their names, whose remains wait
+/// this long once given up here before their pushes are waited for, as a
+/// push that does not end would hold them.
+#[cfg(feature = "testing")]
+static GIVEN_UP_LINGERS: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+
+/// Has what is left of each layer whose name begins with `prefix`, given up
+/// here, wait `lingers` first, as a push that does not end would hold it,
+/// for a test; None for none.
+#[cfg(feature = "testing")]
+pub fn given_up_lingers(lingering: Option<(&str, Duration)>) {
+    *GIVEN_UP_LINGERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        lingering.map(|(prefix, lingers)| (prefix.to_owned(), lingers));
 }
 
 /// Waits, a layer being given up here (dropped), until its push threads

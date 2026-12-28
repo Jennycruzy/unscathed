@@ -148,3 +148,39 @@ fn a_whole_layers_copy_let_go_on_purpose_says_nothing() {
     );
     assert!(!frozen.exists(), "the copy is gone");
 }
+
+/// A layer given up here whose push does not end at once (a pool write
+/// that does not answer): the wait for it holds no warm of another volume.
+#[test]
+fn a_give_up_waiting_for_a_push_holds_no_warm_of_another_volume() {
+    let place = Place::small();
+    place
+        .record
+        .put("qzh", SIZE, &[], Some("qzh-0"), Some("worker-0"));
+    place
+        .record
+        .put("qzo", SIZE, &[], Some("qzo-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("qzh")).expect("warm");
+    scribble(&mut Model::new(SIZE), &disk, 73, 4);
+    drop(disk);
+    virtax_storage::engine::given_up_lingers(Some(("qzh", Duration::from_secs(4))));
+    let dropping = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.drop_volume(&VolumeName::from("qzh")))
+    };
+    // The drop has reached what follows its give-up before the other warm.
+    thread::sleep(Duration::from_millis(1500));
+    let began = Instant::now();
+    let other = engine.warm(&VolumeName::from("qzo")).expect("warm another");
+    let took = began.elapsed();
+    let dropped = dropping.join().expect("the drop");
+    virtax_storage::engine::given_up_lingers(None);
+    dropped.expect("dropped");
+    drop(other);
+    let _ = engine.stop();
+    assert!(
+        took < Duration::from_secs(1),
+        "a warm of another volume waited {took:?} for a give-up's push"
+    );
+}
