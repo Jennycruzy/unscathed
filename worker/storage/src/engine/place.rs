@@ -543,6 +543,10 @@ impl Pools {
                 SegmentKind::Checkpoint => &mut found.checkpoint,
             };
             found.read.insert((place.name.clone(), place.at));
+            // Its header was read, so it is in the pool: a write into its
+            // first piece after a start (a checkpoint slot's, a map's, written
+            // again in place) never takes that piece as empty.
+            place.pool.written(place.at, BLOCK_U64);
             if header.kind == SegmentKind::Checkpoint && kind.contains_key(&header.ordinal) {
                 found.checkpoint_twice.push((header.ordinal, place));
                 continue;

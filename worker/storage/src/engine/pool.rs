@@ -136,6 +136,13 @@ pub trait PoolIo: Send + Sync {
     /// Nothing, for a pool that refuses no write.
     fn held_by(&self, _holds: virtax_bucket::Holds) {}
 
+    /// Notes `[at, at + len)` as written in the pool by this worker's
+    /// pushes that were answered: a pool that keeps what it knows of its
+    /// objects apart from their bytes (a bucket) takes the pieces holding
+    /// it as written, though it keeps nothing of them now. Nothing, for the
+    /// others.
+    fn written(&self, _at: u64, _len: u64) {}
+
     /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
     /// back that no worker reads any more: not at all (false) when it has
     /// been written to here since. Nothing, for a pool that keeps its bytes
@@ -563,6 +570,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn held_by(&self, holds: virtax_bucket::Holds) {
         virtax_bucket::BucketPool::held_by(self, holds);
+    }
+
+    fn written(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::written(self, at, len);
     }
 
     fn forget(&self, at: u64, len: u64) {
