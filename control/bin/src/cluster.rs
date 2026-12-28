@@ -313,10 +313,7 @@ impl Service for Api {
                 Some(to) => Some(Raise {
                     to,
                     waits_for: Vec::new(),
-                    due: self
-                        .raise_due(to)
-                        .await
-                        .map(prost_types::Timestamp::from),
+                    due: self.raise_due(to).await.map(prost_types::Timestamp::from),
                 }),
                 None => None,
             },
