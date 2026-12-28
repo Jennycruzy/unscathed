@@ -685,18 +685,6 @@ impl Stream {
         spans
     }
 
-    /// Tells each pool holding `[from, from + len)` of the stream in `places`
-    /// that those bytes are written there: what a header read says the stream
-    /// holds, so that a read of it never takes an object found missing as
-    /// zeros.
-    pub fn note_written(&self, places: &BTreeMap<u32, PoolPlace>, from: u64, len: u64) {
-        for (ordinal, within, len) in self.spans(from, len) {
-            if let Some(place) = places.get(&ordinal) {
-                place.pool.written(place.at + within, len);
-            }
-        }
-    }
-
     pub fn read(
         &self,
         places: &BTreeMap<u32, PoolPlace>,
@@ -865,60 +853,6 @@ const HEADER_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis
 #[cfg(test)]
 mod every_answer_tests {
     use super::*;
-
-    /// A stream noted written where its header says it reaches (a map's or
-    /// a checkpoint's body), read by a pool that knows nothing of it while
-    /// the bucket answers a piece of it missing once: read whole once the
-    /// piece is there, never zeros, appending and not.
-    #[test]
-    fn a_stream_noted_written_reads_whole_never_zeros_while_missing() {
-        const MIB: u64 = 1 << 20;
-        for appending in [false, true] {
-            let objects = Arc::new(match appending {
-                true => crate::bucket::MemoryObjects::appending(),
-                false => crate::bucket::MemoryObjects::default(),
-            });
-            let started = || -> Arc<dyn PoolIo> {
-                let mut settings = crate::bucket::Settings::new("test/pool-a", 64 * MIB, 4 * MIB);
-                settings.piece = MIB;
-                settings.request = std::time::Duration::from_millis(300);
-                settings.patience = std::time::Duration::from_secs(2);
-                Arc::new(crate::bucket::BucketPool::new(
-                    Arc::new(Arc::clone(&objects)),
-                    settings,
-                ))
-            };
-            let layout = Stream { segment: 4 * MIB };
-            let data: Vec<u8> = (0..(6 * MIB) as usize)
-                .map(|at| (at % 251) as u8 + 1)
-                .collect();
-            let places = |pool: &Arc<dyn PoolIo>| -> BTreeMap<u32, PoolPlace> {
-                (0..2u32)
-                    .map(|ordinal| {
-                        let place = PoolPlace::local(
-                            Arc::clone(pool),
-                            PoolName::from("pool-a"),
-                            u64::from(ordinal) * 4 * MIB,
-                        );
-                        (ordinal, place)
-                    })
-                    .collect()
-            };
-            let before = started();
-            layout
-                .write(&places(&before), 0, &data, SegmentKind::Map)
-                .expect("written");
-            before.flush().expect("flushed");
-            drop(before);
-            let after = started();
-            let read_by = places(&after);
-            layout.note_written(&read_by, 0, data.len() as u64);
-            objects.missing_next(1);
-            let mut read = vec![0; data.len()];
-            layout.read(&read_by, 0, &mut read).expect("read");
-            assert!(read == data, "the stream whole (appending: {appending})");
-        }
-    }
 
     /// Places whose headers read as never written are read again together,
     /// against one deadline: two that never come back cost one patience, not

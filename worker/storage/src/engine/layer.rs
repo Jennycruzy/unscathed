@@ -3242,11 +3242,22 @@ fn decoded(
         return Ok(None);
     };
     let mut body = vec![0; len];
+    // A head of this layer whose body does not read back whole (a checkpoint
+    // cut before its last piece was made safe): no checkpoint here, and the
+    // other slot is read, as two slots are kept for.
+    let not_whole = || {
+        tracing::warn!(
+            slot,
+            at = header.log_end,
+            "a checkpoint slot's head names a body that does not read back whole: no checkpoint is taken from it, and the other slot is read"
+        );
+        Ok(None)
+    };
     if read(BLOCK_U64, &mut body)?.is_none() {
-        return Ok(None);
+        return not_whole();
     }
     let Ok(extents) = decode_extents(&header, &body) else {
-        return Ok(None);
+        return not_whole();
     };
     Ok(Some(Checkpoint {
         extents,
@@ -3473,13 +3484,7 @@ pub fn newest_checkpoint(
             layer_tag,
             slot as u8,
             layout.held(places),
-            |from, into| {
-                // Past its head, as long as the head says: written there.
-                if from >= BLOCK_U64 {
-                    layout.note_written(places, from, into.len() as u64);
-                }
-                read_slot(layout, places, from, into)
-            },
+            |from, into| read_slot(layout, places, from, into),
         )?);
     }
     Ok(found.into_iter().max_by_key(|checkpoint| checkpoint.seq))
