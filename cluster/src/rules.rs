@@ -221,7 +221,10 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// joined (a known control node keeps what it holds), and such a node's DNS
 /// listener goes; the zones' name servers, the hosts' records and the
 /// gateways on them are made again. The raise refuses nothing, and repairs
-/// nothing else: a worker drained before it stays drained.
+/// nothing else: a worker drained before it stays drained. From them too
+/// an ingress node opens each API connection it copies to a control node
+/// with a header naming its caller, vouched for with the node key, which a
+/// control node of an older build could not read.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.

@@ -45,7 +45,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use configuration::{Common, Configuration, IngressConfig, Overcommit, Own, WorkerConfig};
-pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
+pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker, known_by};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
 pub use proposer::{Helds, NotProposed, Proposer, Said, Seen, Usage, Usages, never_proposed};

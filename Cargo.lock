@@ -5573,6 +5573,7 @@ dependencies = [
  "anyhow",
  "fjall",
  "hkdf",
+ "hmac 0.13.0",
  "libc",
  "openraft",
  "opentelemetry",
@@ -5665,6 +5666,7 @@ dependencies = [
  "hickory-proto",
  "http",
  "http-body-util",
+ "hyper-util",
  "instant-acme",
  "libc",
  "prost",
@@ -5847,6 +5849,7 @@ name = "virtax-ingress"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "getrandom 0.4.3",
