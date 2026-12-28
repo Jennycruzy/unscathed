@@ -9700,8 +9700,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .is_some_and(|running| running.boots == 0) =>
             {
                 tracing::info!(%id, "the vmm here holds the machine for a start that did not finish: it is ended, and the machine is started again; nothing of it is reported stopped");
-                self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
-                    .await?;
+                // One that cannot be ended stays this machine's
+                // (give_up_machine keeps it): the next pass comes here again.
+                if let Err(error) = self.give_up_machine(id, Leaving::Stays, VmmLog::Kept).await {
+                    tracing::warn!(%id, "the vmm left by a start that did not finish is not ended yet: it is ended at a later pass, and the machine started then: {error:#}");
+                    return Err(error);
+                }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
                 // No end the machine's init tells is reported after the
