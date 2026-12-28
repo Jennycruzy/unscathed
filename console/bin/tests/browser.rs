@@ -13,7 +13,10 @@ use virtax_program::testing::{Running, loopback};
 
 /// What each begin was told of its browser: the browser named, and what was
 /// said of it.
-static TOLD: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+/// The browser named, its vouch and the console's peer, as one begin was told.
+type Told = (Option<String>, Option<String>, Option<String>);
+
+static TOLD: Mutex<Vec<Told>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
 struct Control;
@@ -31,9 +34,11 @@ impl a::access_server::Access for Control {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned)
         };
-        TOLD.lock()
-            .expect("told")
-            .push((header("virtax-browser"), header("virtax-browser-vouch")));
+        TOLD.lock().expect("told").push((
+            header("virtax-browser"),
+            header("virtax-browser-vouch"),
+            header("virtax-browser-via"),
+        ));
         Ok(Response::new(a::BeginAnswer {
             attempt: "attempt-1".to_owned(),
             at: "https://provider.virtax.test/authorize".to_owned(),
@@ -138,11 +143,15 @@ async fn a_sign_in_names_its_browser_with_what_the_console_says_of_it() {
     assert_eq!(
         told,
         [
-            (Some(browser.to_string()), Some(said)),
-            (None, None),
-            (None, None),
+            (
+                Some(browser.to_string()),
+                Some(said),
+                Some("127.0.0.1".to_owned())
+            ),
+            (None, None, None),
+            (None, None, None),
         ],
-        "the browser and its vouch as the ingress node gave them, and nothing of its own"
+        "the browser and its vouch as the ingress node gave them, with the console's own peer, and nothing of the caller's own"
     );
     assert!(console.stop().await.success());
 }

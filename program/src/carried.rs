@@ -205,6 +205,30 @@ async fn header(stream: &mut TcpStream) -> io::Result<(SocketAddr, SocketAddr, O
     Ok((caller, called, None))
 }
 
+/// How many connections were refused since it was last said, and when.
+static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REFUSED_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Says a refused connection at debug, and how many were refused at info
+/// at most once a minute: anyone who reaches the port can make one.
+fn refused_said(error: &io::Error) {
+    use std::sync::atomic::Ordering;
+    tracing::debug!(%error, "a connection is refused");
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let before = REFUSED_SAID.load(Ordering::Relaxed);
+    if now.saturating_sub(before) >= 60
+        && REFUSED_SAID
+            .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let refused = REFUSED.swap(0, Ordering::Relaxed);
+        tracing::info!(refused, last = %error, "connections were refused since this was last said");
+    }
+}
+
 /// Serves `router` at `at` as [`crate::serve_tcp_within`] does, each
 /// connection taken as [`carried`] takes it: one refused is closed, and the
 /// others go on being taken.
@@ -248,7 +272,7 @@ pub async fn serve_carried_within(
                         Ok(carried) => {
                             let _ = taken.send(Ok(carried)).await;
                         }
-                        Err(error) => tracing::info!(%error, "a connection is refused"),
+                        Err(error) => refused_said(&error),
                     }
                 });
             }

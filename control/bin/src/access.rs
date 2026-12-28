@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -159,10 +158,12 @@ impl Api {
         let state = self.state();
         let common = self.cluster.common();
         let vouch = virtax_cluster::proof::Vouch::new(&common.node_key);
-        let node =
-            |address: IpAddr| crate::by_address::asks_for_others(&common.controls, &state, address);
+        let nodes = crate::by_address::Nodes {
+            controls: &common.controls,
+            state: &state,
+        };
         let carried = virtax_cluster::rules::fourteenth(&state);
-        let Some(caller) = crate::by_address::caller(request, &vouch, carried, node) else {
+        let Some(caller) = crate::by_address::caller(request, &vouch, carried, &nodes) else {
             return Ok(None);
         };
         let now = SystemTime::now();

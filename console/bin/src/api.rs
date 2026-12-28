@@ -241,10 +241,17 @@ pub const BROWSER: &str = "virtax-browser";
 /// [`BROWSER`], in base64: a control node believes the browser only by it.
 pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
 
-/// A browser as the ingress node named it: the two headers, as they came.
+/// The call's header with this console's own peer, the node that carried
+/// the browser's request here: control believes the browser only when that
+/// is an ingress node, as the console cannot tell.
+pub const BROWSER_VIA: &str = "virtax-browser-via";
+
+/// A browser as the ingress node named it: the two headers, as they came,
+/// and the console's own peer, which carried them.
 pub struct Browser {
     pub named: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
     pub said: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    pub via: std::net::IpAddr,
 }
 
 impl Api {
@@ -297,9 +304,12 @@ impl Api {
         let mut grpc = self.ready().await?;
         let mut request = Request::new(request);
         prove(&mut request, proof)?;
-        if let Some(Browser { named, said }) = browser {
+        if let Some(Browser { named, said, via }) = browser
+            && let Ok(via) = via.to_canonical().to_string().parse()
+        {
             request.metadata_mut().insert(BROWSER, named);
             request.metadata_mut().insert(BROWSER_VOUCH, said);
+            request.metadata_mut().insert(BROWSER_VIA, via);
         }
         {
             use tracing_opentelemetry::OpenTelemetrySpanExt;

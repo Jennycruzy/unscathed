@@ -35,19 +35,34 @@ impl Caller {
     }
 }
 
-/// The call's header that names the browser a console asks for.
+/// The call's header that names the browser a console asks for, as the
+/// ingress node that carried its request named it.
 pub const BROWSER: &str = "virtax-browser";
 
-/// The call's header that carries what the console, a node of the cluster,
+/// The call's header with what that ingress node, a node of the cluster,
 /// says of [`BROWSER`]: a [`virtax_cluster::proof::Vouch`], in base64.
 pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
 
-/// The browser a console asks for, when what it says of it holds.
+/// The call's header with the console's own peer: the node that carried the
+/// browser's request to it, which must be an ingress node.
+pub const BROWSER_VIA: &str = "virtax-browser-via";
+
+/// The browser a console asks for, when the node that carried its request
+/// to the console is an ingress node (`ingress`) and what it says of the
+/// browser holds.
 pub fn browser(
     metadata: &tonic::metadata::MetadataMap,
     vouch: &virtax_cluster::proof::Vouch,
+    ingress: impl Fn(IpAddr) -> bool,
 ) -> Option<IpAddr> {
     use base64::Engine as _;
+    let via: IpAddr = metadata.get(BROWSER_VIA)?.to_str().ok()?.parse().ok()?;
+    if !ingress(via) {
+        if once_a_while(&SAID_PEER) {
+            tracing::warn!(%via, "a console names a browser that no ingress node carried to it: it is not believed");
+        }
+        return None;
+    }
     let browser: IpAddr = metadata.get(BROWSER)?.to_str().ok()?.parse().ok()?;
     let said = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(metadata.get(BROWSER_VOUCH)?.as_bytes())
@@ -60,29 +75,104 @@ pub fn browser(
     .then_some(browser)
 }
 
-/// The caller of `request` as it is counted: the browser a console vouched
-/// for; or, by the fourteenth rules or newer (`carried`), the caller of the
-/// connection, an ingress node's own vouched for, unless it is a node of the
-/// cluster (`node`). None when its caller cannot be known so: before the
-/// fourteenth rules an ingress node's copy cannot be told from a caller of
-/// its own, and a node asks for others.
+/// The nodes of the cluster a caller is told apart from: the control nodes
+/// the configuration names, and the ingress members.
+pub struct Nodes<'a> {
+    pub controls: &'a [virtax_cluster::Control],
+    pub state: &'a virtax_cluster::state::State,
+}
+
+impl Nodes<'_> {
+    pub fn control(&self, address: IpAddr) -> bool {
+        is_at(
+            self.controls.iter().map(|control| control.at.as_str()),
+            address,
+        )
+    }
+
+    pub fn ingress(&self, address: IpAddr) -> bool {
+        let ingresses = self
+            .state
+            .table::<virtax_cluster::state::Members>()
+            .in_order()
+            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                virtax_cluster::proto::learner::Kind::Ingress(ingress) => Some(ingress.at.as_str()),
+                virtax_cluster::proto::learner::Kind::Worker(_) => None,
+            });
+        is_at(ingresses, address)
+    }
+
+    /// Whether `address` is a node's that asks for others: a control node's
+    /// or an ingress node's. A worker asks for nobody: its machines reach
+    /// the API under its address as anyone outside does, so it is counted as
+    /// any caller, and it may vouch for nobody.
+    pub fn asks_for_others(&self, address: IpAddr) -> bool {
+        self.control(address) || self.ingress(address)
+    }
+}
+
+fn is_at<'a>(ats: impl IntoIterator<Item = &'a str>, address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    ats.into_iter().any(|at| {
+        at.parse::<std::net::SocketAddr>()
+            .map(|at| at.ip())
+            .or_else(|_| at.parse::<IpAddr>())
+            .is_ok_and(|at| at.to_canonical() == address)
+    })
+}
+
+/// Whether the header of a connection carried from `named.from` is
+/// believed: only from a node that asks for others, and only with what a
+/// node of the cluster says of that very connection.
+pub fn believe_carried(
+    nodes: &Nodes<'_>,
+    vouch: &virtax_cluster::proof::Vouch,
+    named: &virtax_program::carried::Named,
+    said: &[u8],
+) -> bool {
+    if !nodes.asks_for_others(named.from.ip()) {
+        if once_a_while(&SAID_PEER) {
+            tracing::warn!(from = %named.from, "a header from a peer that is neither a control nor an ingress node: it is not believed and the connection is closed");
+        }
+        return false;
+    }
+    let carried = virtax_cluster::proof::Vouched::Carried {
+        caller: named.caller,
+        called: named.called,
+        from: named.from,
+        to: named.to,
+    };
+    believed(vouch, &carried, said)
+}
+
+/// The caller of `request` as it is counted: the browser a console beside
+/// this node names (its peer is loopback, this node's own address or a
+/// control node's) as an ingress node vouched for it; or, by the fourteenth
+/// rules or newer (`carried`), the caller of the connection, an ingress
+/// node's own vouched for, unless it is a node that asks for others. None
+/// when its caller cannot be known so: before the fourteenth rules an
+/// ingress node's copy cannot be told from a caller of its own.
 pub fn caller<T>(
     request: &tonic::Request<T>,
     vouch: &virtax_cluster::proof::Vouch,
     carried: bool,
-    node: impl Fn(IpAddr) -> bool,
+    nodes: &Nodes<'_>,
 ) -> Option<Caller> {
-    if let Some(browser) = browser(request.metadata(), vouch) {
+    let peer = request.remote_addr()?.ip().to_canonical();
+    let beside = peer.is_loopback()
+        || request.local_addr().map(|local| local.ip().to_canonical()) == Some(peer)
+        || nodes.control(peer);
+    if beside && let Some(browser) = browser(request.metadata(), vouch, |via| nodes.ingress(via)) {
         return Some(Caller::of(browser));
     }
-    let peer = request.remote_addr()?.ip().to_canonical();
-    (carried && !node(peer)).then(|| Caller::of(peer))
+    (carried && !nodes.asks_for_others(peer)).then(|| Caller::of(peer))
 }
 
 /// The last time, in seconds since the epoch, that a node's clock off this
 /// one's was said, and a vouch no node made.
 static SAID_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SAID_NOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAID_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How often each of those is said at most, in seconds.
 const SAID_EVERY: u64 = 60;
@@ -130,32 +220,6 @@ pub fn believed(
             false
         }
     }
-}
-
-/// Whether `address` is a node's that asks for others: a control node's or
-/// an ingress node's, as the configuration and the cluster name them. A
-/// worker asks for nobody: its machines reach the API under its address as
-/// anyone outside does, so it is counted as any caller.
-pub fn asks_for_others(
-    controls: &[virtax_cluster::Control],
-    state: &virtax_cluster::state::State,
-    address: IpAddr,
-) -> bool {
-    let controls = controls.iter().map(|control| control.at.as_str());
-    let ingresses = state
-        .table::<virtax_cluster::state::Members>()
-        .in_order()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            virtax_cluster::proto::learner::Kind::Ingress(ingress) => Some(ingress.at.as_str()),
-            virtax_cluster::proto::learner::Kind::Worker(_) => None,
-        });
-    let address = address.to_canonical();
-    controls.chain(ingresses).any(|at| {
-        at.parse::<std::net::SocketAddr>()
-            .map(|at| at.ip())
-            .or_else(|_| at.parse::<IpAddr>())
-            .is_ok_and(|at| at.to_canonical() == address)
-    })
 }
 
 #[derive(Default)]
@@ -326,90 +390,13 @@ mod tests {
         assert!(kept <= 2, "{kept} kept");
     }
 
-    fn asked(from: &str, browser: Option<(&str, Vec<u8>)>) -> tonic::Request<()> {
-        let mut request = tonic::Request::new(());
-        request
-            .extensions_mut()
-            .insert(tonic::transport::server::TcpConnectInfo {
-                local_addr: None,
-                remote_addr: Some(from.parse().expect("an address")),
-            });
-        if let Some((browser, said)) = browser {
-            use base64::Engine as _;
-            let said = base64::engine::general_purpose::STANDARD_NO_PAD.encode(said);
-            request
-                .metadata_mut()
-                .insert(BROWSER, browser.parse().expect("a header"));
-            request
-                .metadata_mut()
-                .insert(BROWSER_VOUCH, said.parse().expect("a header"));
-        }
-        request
-    }
-
-    #[test]
-    fn a_caller_is_the_browser_vouched_for_else_from_rules_14_the_connection_s_unless_a_node() {
-        let key: virtax_cluster::configuration::NodeKey = toml::Value::String("node".to_owned())
-            .try_into()
-            .expect("a key");
-        let vouch = virtax_cluster::proof::Vouch::new(&key);
-        let node =
-            |address: IpAddr| address == "198.51.100.1".parse::<IpAddr>().expect("an address");
-        let one = Caller::of("203.0.113.9".parse().expect("an address"));
-        let browser = "192.0.2.7".parse().expect("an address");
-        let said = vouch
-            .of(
-                &virtax_cluster::proof::Vouched::Browser(browser),
-                std::time::SystemTime::now(),
-            )
-            .to_vec();
-
-        assert_eq!(
-            caller(&asked("203.0.113.9:1", None), &vouch, true, node),
-            Some(one)
-        );
-        assert_eq!(
-            caller(&asked("203.0.113.9:1", None), &vouch, false, node),
-            None
-        );
-        assert_eq!(
-            caller(&asked("198.51.100.1:1", None), &vouch, true, node),
-            None
-        );
-        for carried in [true, false] {
-            assert_eq!(
-                caller(
-                    &asked("198.51.100.1:1", Some(("192.0.2.7", said.clone()))),
-                    &vouch,
-                    carried,
-                    node
-                ),
-                Some(Caller::of(browser))
-            );
-        }
-        assert_eq!(
-            caller(
-                &asked("203.0.113.9:1", Some(("192.0.2.8", said.clone()))),
-                &vouch,
-                true,
-                node
-            ),
-            Some(one),
-            "a vouch for another browser names none"
-        );
-        assert_eq!(
-            caller(
-                &asked("198.51.100.1:1", Some(("192.0.2.7", vec![0; 40]))),
-                &vouch,
-                true,
-                node
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_control_or_an_ingress_node_asks_for_others_and_a_worker_never() {
+    /// A cluster of one control node (198.51.100.1), an ingress member
+    /// (198.51.100.2) and a worker (198.51.100.3), all with the key "node".
+    fn cluster() -> (
+        [virtax_cluster::Control; 1],
+        virtax_cluster::state::State,
+        virtax_cluster::proof::Vouch,
+    ) {
         use virtax_cluster::proto::{Ingress, Learner, Member, Worker, learner};
         let member = |kind| Member {
             node: Some(Learner { kind: Some(kind) }),
@@ -430,7 +417,153 @@ mod tests {
             name: "ctl-0".to_owned().into(),
             at: "198.51.100.1".to_owned().into(),
         }];
-        let asks = |at: &str| asks_for_others(&controls, &state, at.parse().expect("an address"));
+        let key: virtax_cluster::configuration::NodeKey = toml::Value::String("node".to_owned())
+            .try_into()
+            .expect("a key");
+        (controls, state, virtax_cluster::proof::Vouch::new(&key))
+    }
+
+    /// A call from `from` to 10.0.0.1:7400, naming `browser` with `said`,
+    /// as carried to the console from `via`.
+    fn asked(from: &str, browser: Option<(&str, Vec<u8>, &str)>) -> tonic::Request<()> {
+        let mut request = tonic::Request::new(());
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: Some("10.0.0.1:7400".parse().expect("an address")),
+                remote_addr: Some(from.parse().expect("an address")),
+            });
+        if let Some((browser, said, via)) = browser {
+            use base64::Engine as _;
+            let said = base64::engine::general_purpose::STANDARD_NO_PAD.encode(said);
+            let metadata = request.metadata_mut();
+            metadata.insert(BROWSER, browser.parse().expect("a header"));
+            metadata.insert(BROWSER_VOUCH, said.parse().expect("a header"));
+            metadata.insert(BROWSER_VIA, via.parse().expect("a header"));
+        }
+        request
+    }
+
+    #[test]
+    fn a_caller_is_the_browser_an_ingress_node_vouched_for_through_a_console_beside_else_the_connection_s()
+     {
+        let (controls, state, vouch) = cluster();
+        let nodes = Nodes {
+            controls: &controls,
+            state: &state,
+        };
+        let at = |text: &str| -> IpAddr { text.parse().expect("an address") };
+        let browser = at("192.0.2.7");
+        let said = vouch
+            .of(
+                &virtax_cluster::proof::Vouched::Browser(browser),
+                std::time::SystemTime::now(),
+            )
+            .to_vec();
+        let named = |via: &'static str| Some(("192.0.2.7", said.clone(), via));
+        let caller =
+            |from: &str, browser, carried| caller(&asked(from, browser), &vouch, carried, &nodes);
+
+        assert_eq!(
+            caller("203.0.113.9:1", None, true),
+            Some(Caller::of(at("203.0.113.9")))
+        );
+        assert_eq!(caller("203.0.113.9:1", None, false), None, "below rules 14");
+        assert_eq!(caller("198.51.100.1:1", None, true), None, "a control node");
+        assert_eq!(
+            caller("198.51.100.2:1", None, true),
+            None,
+            "an ingress node"
+        );
+        // A console beside this node, on loopback, its own address or a control node's.
+        for console in ["127.0.0.1:1", "10.0.0.1:1", "198.51.100.1:1"] {
+            for carried in [true, false] {
+                assert_eq!(
+                    caller(console, named("198.51.100.2"), carried),
+                    Some(Caller::of(browser)),
+                    "{console}"
+                );
+            }
+        }
+        // A worker holds the key too: its own vouch names nobody, from it or
+        // carried by it to a console, and its call is counted as its own.
+        assert_eq!(
+            caller("198.51.100.3:1", named("198.51.100.2"), true),
+            Some(Caller::of(at("198.51.100.3"))),
+            "a browser named by a worker calling directly"
+        );
+        assert_eq!(
+            caller("127.0.0.1:1", named("198.51.100.3"), true),
+            Some(Caller::of(at("127.0.0.1"))),
+            "a browser a worker carried to the console"
+        );
+        assert_eq!(
+            caller(
+                "127.0.0.1:1",
+                Some(("192.0.2.8", said.clone(), "198.51.100.2")),
+                true
+            ),
+            Some(Caller::of(at("127.0.0.1"))),
+            "a vouch for another browser names none"
+        );
+        assert_eq!(
+            caller(
+                "127.0.0.1:1",
+                Some(("192.0.2.7", vec![0; 40], "198.51.100.2")),
+                true
+            ),
+            Some(Caller::of(at("127.0.0.1"))),
+            "a vouch no node made"
+        );
+    }
+
+    #[test]
+    fn a_header_is_believed_only_from_a_control_or_an_ingress_node() {
+        let (controls, state, vouch) = cluster();
+        let nodes = Nodes {
+            controls: &controls,
+            state: &state,
+        };
+        let named = |from: &str| virtax_program::carried::Named {
+            caller: "203.0.113.9:50000".parse().expect("an address"),
+            called: "198.51.100.10:443".parse().expect("an address"),
+            from: from.parse().expect("an address"),
+            to: "198.51.100.1:7400".parse().expect("an address"),
+        };
+        let said = |named: &virtax_program::carried::Named| {
+            vouch.of(
+                &virtax_cluster::proof::Vouched::Carried {
+                    caller: named.caller,
+                    called: named.called,
+                    from: named.from,
+                    to: named.to,
+                },
+                std::time::SystemTime::now(),
+            )
+        };
+        for (from, believed) in [
+            ("198.51.100.2:41000", true),
+            ("198.51.100.1:41000", true),
+            ("198.51.100.3:41000", false),
+            ("203.0.113.5:41000", false),
+        ] {
+            let named = named(from);
+            assert_eq!(
+                believe_carried(&nodes, &vouch, &named, &said(&named)),
+                believed,
+                "{from}: the worker's own vouch is the key's as much as an ingress node's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_control_or_an_ingress_node_asks_for_others_and_a_worker_never() {
+        let (controls, state, _) = cluster();
+        let nodes = Nodes {
+            controls: &controls,
+            state: &state,
+        };
+        let asks = |at: &str| nodes.asks_for_others(at.parse().expect("an address"));
         assert!(asks("198.51.100.1"), "a control node");
         assert!(asks("198.51.100.2"), "an ingress node");
         assert!(asks("::ffff:198.51.100.2"), "an ingress node, mapped");

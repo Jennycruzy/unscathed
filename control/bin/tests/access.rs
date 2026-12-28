@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -1169,6 +1171,64 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
             }
         }
 
+        // The ingress node is one of the cluster's; a worker holds the node key too.
+        let worker = Ipv4Addr::new(127, b, c, d.wrapping_add(2).max(2));
+        let operator = common::operator(&config).await;
+        for (name, kind) in [
+            (
+                "ingress-0",
+                virtax_cluster::proto::learner::Kind::Ingress(virtax_cluster::proto::Ingress {
+                    name: "ingress-0".to_owned(),
+                    at: ingress.to_string(),
+                }),
+            ),
+            (
+                "worker-0",
+                virtax_cluster::proto::learner::Kind::Worker(virtax_cluster::proto::Worker {
+                    name: "worker-0".to_owned(),
+                    at: worker.to_string(),
+                }),
+            ),
+        ] {
+            ClusterClient::with_interceptor(from(at, ingress).await, operator.clone())
+                .join(cluster::JoinRequest {
+                    node: Some(virtax_cluster::proto::Learner { kind: Some(kind) }),
+                    applies: Some(virtax_cluster::APPLIES),
+                })
+                .await
+                .unwrap_or_else(|status| panic!("{name} joins: {status}"));
+        }
+
+        // A worker's own header, vouched for with the key it holds, is not believed:
+        // its connection is closed, and its own calls are counted as its own.
+        let refused = match carrying(at, worker, vouched.clone()).await {
+            Ok(channel) => AccessClient::new(channel)
+                .begin(access::BeginRequest {})
+                .await
+                .err(),
+            Err(_) => None,
+        };
+        assert!(
+            refused
+                .as_ref()
+                .is_none_or(|status| !refused_as_too_many(status)),
+            "{refused:?}"
+        );
+        for n in 0..32 {
+            AccessClient::new(from(at, worker).await)
+                .begin(access::BeginRequest {})
+                .await
+                .unwrap_or_else(|status| panic!("the worker's begin {} failed: {status}", n + 1));
+        }
+        let refused = AccessClient::new(from(at, worker).await)
+            .begin(access::BeginRequest {})
+            .await
+            .unwrap_err();
+        assert!(
+            refused_as_too_many(&refused),
+            "the worker's 33rd, counted as its own: {refused:?}"
+        );
+
         // Through an ingress node: the caller it names, vouched for, is counted, not the
         // connection's own address.
         let mut carried = AccessClient::new(
@@ -1190,7 +1250,7 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
         AccessClient::new(from(at, ingress).await)
             .begin(access::BeginRequest {})
             .await
-            .expect("the ingress node's own address is another caller");
+            .expect("an ingress node's own call is not counted by its address");
 
         // A header that no node vouched for, or vouched for another address, is not
         // believed: its connection is closed.
@@ -1245,8 +1305,10 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
             &virtax_cluster::proof::Vouched::Browser(browser.into()),
             SystemTime::now(),
         ));
-        let console = from(at, ingress).await;
-        let begin = |vouched: &str| {
+        // The console calls from loopback, beside this node, and names the node that
+        // carried the browser's request to it.
+        let console = from(at, Ipv4Addr::new(127, b, c, d.wrapping_add(3).max(3))).await;
+        let begin_via = |vouched: &str, via: Ipv4Addr| {
             let mut request = tonic::Request::new(access::BeginRequest {});
             request
                 .metadata_mut()
@@ -1255,7 +1317,11 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
                 .metadata_mut()
                 .insert("virtax-browser-vouch", vouched.parse().unwrap());
             request
+                .metadata_mut()
+                .insert("virtax-browser-via", via.to_string().parse().unwrap());
+            request
         };
+        let begin = |vouched: &str| begin_via(vouched, ingress);
         for n in 0..32 {
             AccessClient::new(console.clone())
                 .begin(begin(&vouched))
@@ -1270,6 +1336,10 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
             refused_as_too_many(&refused),
             "the browser's 33rd: {refused:?}"
         );
+        AccessClient::new(console.clone())
+            .begin(begin_via(&vouched, worker))
+            .await
+            .expect("a browser a worker carried to the console is no browser");
         let forged = base64::engine::general_purpose::STANDARD_NO_PAD.encode([0; 40]);
         AccessClient::new(console)
             .begin(begin(&forged))

@@ -336,17 +336,20 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     let api_at = SocketAddr::new(own.listen, virtax_control_api::PORT);
     let api_also = own.api_listen.filter(|at| *at != api_at);
     // A connection an ingress node carries names its caller in a header,
-    // believed only with what a node of the cluster says of it.
-    let believe: virtax_program::carried::Believe =
+    // believed only from a control or an ingress node, with what a node of
+    // the cluster says of that very connection.
+    let believe: virtax_program::carried::Believe = {
+        let api = api.clone();
         Arc::new(move |named: &virtax_program::carried::Named, said: &[u8]| {
-            let carried = virtax_cluster::proof::Vouched::Carried {
-                caller: named.caller,
-                called: named.called,
-                from: named.from,
-                to: named.to,
+            let state = api.state();
+            let common = api.cluster.common();
+            let nodes = crate::by_address::Nodes {
+                controls: &common.controls,
+                state: &state,
             };
-            crate::by_address::believed(&vouch, &carried, said)
-        });
+            crate::by_address::believe_carried(&nodes, &vouch, named, said)
+        })
+    };
     let served = tokio::try_join!(
         virtax_program::carried::serve_carried_within(
             api_server(),

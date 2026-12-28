@@ -23,10 +23,10 @@ struct SignedIn {
 }
 
 /// The browser asking, as the ingress node that carried its request names
-/// it, with what it says of it: handed on as it came, for control to judge.
-/// None when no ingress node named one, as for a request that reached the
-/// console by another way.
-fn browser(headers: &HeaderMap) -> Option<crate::api::Browser> {
+/// it, with what it says of it: handed on as it came, with this console's
+/// own peer (`via`), for control to judge whether an ingress node carried
+/// it. None when no node named one, or this console's peer is not known.
+fn browser(headers: &HeaderMap, via: Option<std::net::IpAddr>) -> Option<crate::api::Browser> {
     let header = |name: &str| {
         headers
             .get(name)?
@@ -38,13 +38,23 @@ fn browser(headers: &HeaderMap) -> Option<crate::api::Browser> {
     Some(crate::api::Browser {
         named: header(crate::api::BROWSER)?,
         said: header(crate::api::BROWSER_VOUCH)?,
+        via: via?,
     })
 }
 
-pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Response {
+pub async fn sign_in(
+    State(console): State<Console>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let via = peer.map(|axum::Extension(axum::extract::ConnectInfo(peer))| peer.ip());
     let begun = match console
         .api
-        .call_for(Asked::own(Own::Begin, json!({})), None, browser(&headers))
+        .call_for(
+            Asked::own(Own::Begin, json!({})),
+            None,
+            browser(&headers, via),
+        )
         .await
     {
         Ok(begun) => begun,

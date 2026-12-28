@@ -175,7 +175,7 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
 const ORDER_FREE: &[(&str, &str, &str)] = &[
     (
         "control/bin/src/by_address.rs",
-        "asks_for_others",
+        "ingress",
         "asks whether any ingress node is at the caller's address",
     ),
     (
