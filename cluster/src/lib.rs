@@ -401,30 +401,32 @@ impl Cluster {
         .ok_or_else(|| tonic::Status::unavailable("the control node asked does not lead"))
     }
 
-    /// Where this node's copy must reach to hold every change agreed before
-    /// this was asked: the leader's read index, asked of the leader, answered
-    /// here when this node leads. Unimplemented from a leader whose build
-    /// does not answer it; unavailable when no leader can be asked or it
-    /// cannot confirm that it leads.
-    pub async fn read_index(&self) -> Result<Position, tonic::Status> {
+    /// How far the cluster has agreed, as the leader knows it while it is
+    /// sure that it leads: answered here when this node leads, asked of the
+    /// leader otherwise. Unimplemented, as it came, from a leader whose build
+    /// does not answer it; [`NotProposed::NoLeader`] for anything else that
+    /// leaves it unknown: no leader known, none that answers within
+    /// [`raft::SURE_WITHIN`] once reached, or one not sure that it leads.
+    pub async fn agreed_up_to(&self) -> Result<Position, tonic::Status> {
         if let Some(raft) = self.raft.as_ref().filter(|raft| raft.is_leader()) {
-            return raft::read_index(raft).await;
+            return raft::agreed_up_to(raft).await;
         }
-        let leader = self
-            .leader()
-            .ok_or_else(|| tonic::Status::unavailable("no control node leads"))?;
+        let no_leader = || NotProposed::NoLeader.status();
+        let leader = self.leader().ok_or_else(no_leader)?;
         let channel = virtax_program::tcp_channel(leader.at.as_str(), ports::NODES)
-            .map_err(|error| tonic::Status::unavailable(format!("{error:#}")))?;
+            .map_err(|_| no_leader())?;
         let mut nodes =
             proto::nodes_client::NodesClient::with_interceptor(channel, self.proof.carry());
-        let answer = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            nodes.read_index(proto::ReadIndexRequest {}),
+        match tokio::time::timeout(
+            raft::SURE_WITHIN,
+            nodes.agreed_up_to(proto::AgreedUpToRequest {}),
         )
         .await
-        .map_err(|_| tonic::Status::deadline_exceeded("the leader does not answer"))??
-        .into_inner();
-        Ok(Position(answer.at))
+        {
+            Ok(Ok(answer)) => Ok(Position(answer.into_inner().at)),
+            Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Err(status),
+            Ok(Err(_)) | Err(_) => Err(no_leader()),
+        }
     }
 
     /// When the leader raises the rules, asked of the leader: (to, due) as it

@@ -1,6 +1,6 @@
-//! Where a node's copy must reach to hold every change agreed before it
-//! asked: the leader's read index, asked of the leader by a node that does
-//! not lead, answered by the leader itself.
+//! How far the cluster has agreed, as the leader knows it while it is sure
+//! that it leads: asked of the leader by a node that does not lead, answered
+//! by the leader itself, and NoLeader from a node asked that does not lead.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -115,7 +115,8 @@ fn has(cluster: &Cluster, id: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_node_s_read_index_holds_what_the_leader_agreed_before_it_was_asked() {
+async fn every_node_learns_how_far_the_cluster_agreed_up_to_what_the_leader_agreed_before_it_asked()
+{
     tokio::time::timeout(Duration::from_secs(120), async {
         let keep = tempfile::tempdir().expect("a directory");
         let common = common(&addresses(41, 3));
@@ -148,22 +149,48 @@ async fn every_node_s_read_index_holds_what_the_leader_agreed_before_it_was_aske
             let id = format!("net-{round}");
             let at = propose(&nodes[leader].cluster, network(&id)).await;
             for node in &nodes {
-                let read = node.cluster.read_index().await.expect("a read index");
+                let up_to = node
+                    .cluster
+                    .agreed_up_to()
+                    .await
+                    .expect("how far the cluster agreed");
                 assert!(
-                    read >= at,
-                    "{read:?} is before {at:?}, agreed before it was asked"
+                    up_to >= at,
+                    "{up_to:?} is before {at:?}, agreed before it was asked"
                 );
                 node.cluster
                     .repository()
-                    .reached(read)
+                    .reached(up_to)
                     .await
                     .expect("the node reaches it");
                 assert!(
                     has(&node.cluster, &id),
-                    "{id} is held once the node reached {read:?}"
+                    "{id} is held once the node reached {up_to:?}"
                 );
             }
         }
+
+        let follower = (leader + 1) % 3;
+        let at = common.controls[follower].at.as_str().to_owned();
+        let channel = virtax_program::tcp_channel(&at, ports::NODES).expect("a channel");
+        let proof = virtax_cluster::proof::NodeProof::new(Some(&common.node_key))
+            .expect("a key a call can carry");
+        let refused = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+            channel,
+            proof.carry(),
+        )
+        .agreed_up_to(virtax_cluster::proto::AgreedUpToRequest {})
+        .await
+        .expect_err("a follower does not answer it");
+        assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+        assert_eq!(
+            refused
+                .metadata()
+                .get("virtax-proposed")
+                .map(|said| said.as_bytes().to_vec()),
+            Some(b"no".to_vec()),
+            "a follower answers NoLeader: {refused:?}"
+        );
 
         for node in nodes {
             node.stop.cancel();

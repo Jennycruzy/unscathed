@@ -27,15 +27,16 @@ service Nodes {
   // heard it since it began to lead: asked by a control node that does not
   // lead, to answer with. Never agreed.
   rpc Seen(SeenRequest) returns (SeenAnswer);
-  // Where a node's copy must reach to hold every change agreed before it was
-  // asked: the leader's read index, its leadership confirmed by a quorum.
-  // Asked of the leader by a control node that does not lead. Never agreed.
-  rpc ReadIndex(ReadIndexRequest) returns (ReadIndexAnswer);
+  // How far the cluster has agreed, as the leader knows it while it is sure
+  // that it leads: everything agreed before this question is at or before
+  // that position. Asked of the leader by a control node that does not lead;
+  // a node that does not lead answers NoLeader. Never agreed.
+  rpc AgreedUpTo(AgreedUpToRequest) returns (AgreedUpToAnswer);
 }
 
-message ReadIndexRequest {}
+message AgreedUpToRequest {}
 
-message ReadIndexAnswer {
+message AgreedUpToAnswer {
   uint64 at = 1;
 }
 

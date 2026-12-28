@@ -53,19 +53,15 @@ impl Api {
     }
 
     /// Waits until this node's copy holds every change agreed before this was
-    /// asked, as far as the leader's read index says. A leader whose build
-    /// does not answer it is not waited for: until the roll is through, what
-    /// is read is this node's copy as it is.
+    /// asked, as far as the leader says the cluster has agreed. Only a leader
+    /// whose build does not answer that (Unimplemented) is not waited for:
+    /// until the roll is through, what is read is this node's copy as it is.
+    /// Anything else that leaves it unknown is NoLeader, and nothing is read.
     pub async fn caught_up(&self) -> Result<(), Status> {
-        let at = match self.cluster.read_index().await {
+        let at = match self.cluster.agreed_up_to().await {
             Ok(at) => at,
             Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(()),
-            Err(status) => {
-                return Err(Status::unavailable(format!(
-                    "this control node cannot tell what the cluster has agreed: {}",
-                    status.message()
-                )));
-            }
+            Err(_) => return Err(failure::no_leader()),
         };
         self.cluster
             .repository()

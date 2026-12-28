@@ -1488,15 +1488,15 @@ impl nodes_server::Nodes for Nodes {
         ))))
     }
 
-    async fn read_index(
+    async fn agreed_up_to(
         &self,
-        _request: Request<crate::proto::ReadIndexRequest>,
-    ) -> Result<Response<crate::proto::ReadIndexAnswer>, Status> {
+        _request: Request<crate::proto::AgreedUpToRequest>,
+    ) -> Result<Response<crate::proto::AgreedUpToAnswer>, Status> {
         let Some(raft) = self.proposer.raft.as_ref().filter(|raft| raft.is_leader()) else {
-            return Err(Status::unavailable("the control node asked does not lead"));
+            return Err(NotProposed::NoLeader.status());
         };
-        let at = crate::raft::read_index(raft).await?;
-        Ok(Response::new(crate::proto::ReadIndexAnswer { at: at.0 }))
+        let at = crate::raft::agreed_up_to(raft).await?;
+        Ok(Response::new(crate::proto::AgreedUpToAnswer { at: at.0 }))
     }
 
     async fn usage_reports(
