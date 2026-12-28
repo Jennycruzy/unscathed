@@ -3287,10 +3287,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 drop(markers);
                 let _ = shared.wake.send(());
             });
-            let seen = shared.parts.cluster.seen_agreed().await;
-            // The cut is the view as the marker's return is seen: a capture
-            // agreed after the marker is of the new run, and is taken.
-            let view = shared.parts.cluster.state();
+            // The cut is the view once it holds the marker, without the
+            // captures agreed after the marker that it holds by then: those
+            // are of the new run, and are taken.
+            let cut = shared.parts.cluster.cut_at_marker().await;
+            let seen = cut.is_some();
             {
                 let mut markers = lock(&shared.markers);
                 markers.on_its_way = None;
@@ -3303,9 +3304,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             .filter(|(_, covered)| **covered == marker)
                             .map(|(id, _)| id.clone())
                             .collect();
-                        for id in covered {
-                            let open = open_points(&view, &id);
-                            markers.at_marker.insert(id, open);
+                        if let Some(cut) = &cut {
+                            for id in covered {
+                                let open: Vec<PointId> = open_points(&cut.view, &id)
+                                    .into_iter()
+                                    .filter(|point| !cut.after.contains(point))
+                                    .collect();
+                                markers.at_marker.insert(id, open);
+                            }
                         }
                     }
                     false => markers.covers.retain(|_, covered| *covered != marker),
