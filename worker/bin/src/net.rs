@@ -1178,6 +1178,77 @@ mod tests {
         );
     }
 
+    /// An ingress node the cluster knows by a host name, as an ingress node
+    /// may be, carries the answers of the public ports it holds once its name
+    /// has resolved: this worker has a host route to it and a reply route
+    /// through it, at the address its name last gave. Until then, neither.
+    #[test]
+    fn an_ingress_node_named_by_its_host_name_carries_the_answers_of_its_public_ports() {
+        let mut state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![machine("mch_a", "worker-0", "10.64.0.2")],
+            ),
+            vec![
+                worker("worker-0", "10.1.0.1"),
+                cluster::Member {
+                    node: Some(cluster::Learner {
+                        kind: Some(cluster::learner::Kind::Ingress(cluster::Ingress {
+                            name: "ingress-0".into(),
+                            at: "ingress-0.example".into(),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+            ],
+        );
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(cluster::Range {
+            held: vec![cluster::range::Held {
+                address: "203.0.113.7".into(),
+                by: "ingress-0".into(),
+            }],
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Ports>(cluster::PublicPort {
+            address: "203.0.113.7".into(),
+            port: 443,
+            protocol: cluster::Protocol::Tcp.into(),
+            to: Some(cluster::Target {
+                machine: "mch_a".into(),
+                net: "eth0".into(),
+                port: 8443,
+            }),
+            ..Default::default()
+        });
+        let tap = |_: &str, _: &str| String::from("tap");
+        let unresolved = routes(&state, 1, &"worker-0".into(), &tap, &Resolved::default());
+        assert!(
+            unresolved.replies.is_empty(),
+            "no reply route before the name resolves"
+        );
+        assert!(unresolved.hosts.is_empty(), "nor a host route");
+        let resolved = Resolved::knowing("ingress-0.example", &[Ipv4Addr::new(10, 1, 0, 9)]);
+        let routes = routes(&state, 1, &"worker-0".into(), &tap, &resolved);
+        assert_eq!(
+            routes.replies,
+            vec![ReplyRoute {
+                address: Ipv4Addr::new(10, 64, 0, 2),
+                protocol: Transport::Tcp,
+                port: 8443,
+                ingress: Ipv4Addr::new(10, 1, 0, 9),
+                public: Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443)),
+            }]
+        );
+        assert_eq!(
+            routes
+                .hosts
+                .iter()
+                .map(|host| (host.underlay, host.kind))
+                .collect::<Vec<_>>(),
+            [(Ipv4Addr::new(10, 1, 0, 9), HostKind::Ingress)]
+        );
+    }
+
     #[test]
     fn the_gateway_is_the_first_address_of_the_range_after_its_own() {
         let gateway = |range: &str| gateway(range.parse().expect("a block"));
