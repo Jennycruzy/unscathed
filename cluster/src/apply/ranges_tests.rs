@@ -959,3 +959,205 @@ fn from_the_fourteenth_rules_a_node_that_leaves_holds_no_address() {
         );
     }
 }
+
+/// At the raise to the fourteenth rules an address held by a node that left
+/// before it is held by none, and the hosts' records are made again; an
+/// address a member or a known control node holds stays held.
+#[test]
+fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_others() {
+    let mut state = State::from(proto::State {
+        rules: 13,
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<crate::state::ControlBuilds>(crate::state::ControlBuild {
+        node: String::from("ctl-0"),
+        build: String::from("build"),
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<crate::state::ControlApplies>(crate::state::ControlApplied::new(
+        String::from("ctl-0"),
+        crate::APPLIES,
+    ));
+    for name in ["i1", "i2"] {
+        done::<proto::Member>(run(
+            &mut state,
+            Change::Join(proto::JoinNode {
+                name: String::from(name),
+                at: String::from("10.0.0.9"),
+                kind: proto::NodeKind::Ingress as i32,
+                applies: Some(crate::APPLIES),
+                has: None,
+            }),
+        ));
+    }
+    let hold = |state: &mut State, node: &str, range: &str, address: &str| {
+        done::<proto::Noted>(run(
+            state,
+            Change::HoldAddresses(proto::HoldAddresses {
+                node: String::from(node),
+                held: vec![proto::RangeHeld {
+                    range: String::from(range),
+                    address: String::from(address),
+                    r#use: proto::RangeUse::Hosts as i32,
+                    blocks: vec![format!("{address}/32")],
+                    only: Vec::new(),
+                }],
+                dns: None,
+            }),
+        ));
+    };
+    hold(&mut state, "i1", "gone", "198.51.100.1");
+    hold(&mut state, "i2", "member", "198.51.100.2");
+    hold(&mut state, "ctl-0", "control", "198.51.100.3");
+    done::<proto::Left>(run(
+        &mut state,
+        Change::Leave(proto::LeaveNode {
+            node: String::from("i1"),
+        }),
+    ));
+    done::<proto::Member>(run(
+        &mut state,
+        Change::Health(proto::FoundHealth {
+            node: String::from("i2"),
+            found: proto::Found::Alive as i32,
+        }),
+    ));
+    let built = run(
+        &mut state,
+        Change::Built(proto::Built {
+            node: String::from("i2"),
+            build: String::from("build14"),
+            applies: Some(crate::APPLIES),
+            size: None,
+        }),
+    );
+    assert!(matches!(built, Outcome::Done(_)), "{built:?}");
+    let held = |state: &State| -> Vec<(String, String)> {
+        let mut held: Vec<(String, String)> = state
+            .table::<Ranges>()
+            .in_order()
+            .flat_map(|range| range.held.iter())
+            .map(|held| (held.address.clone(), held.by.clone()))
+            .collect();
+        held.sort();
+        held
+    };
+    let pair = |address: &str, by: &str| (String::from(address), String::from(by));
+    assert_eq!(
+        held(&state),
+        [
+            pair("198.51.100.1", "i1"),
+            pair("198.51.100.2", "i2"),
+            pair("198.51.100.3", "ctl-0")
+        ],
+        "at the thirteenth a node that leaves goes on holding"
+    );
+    done::<proto::Noted>(run(
+        &mut state,
+        Change::RaiseRules(proto::RaiseRules {
+            to: 14,
+            judged: Vec::new(),
+        }),
+    ));
+    assert_eq!(
+        held(&state),
+        [pair("198.51.100.2", "i2"), pair("198.51.100.3", "ctl-0")],
+        "the raise frees what the node that left held, and nothing else"
+    );
+}
+
+/// At the raise to the fourteenth rules a node that is no member stops
+/// answering DNS too: a node that left at the thirteenth and held again with
+/// a listener loses its listener at the raise, and the zones' name servers
+/// and their records are made again without it.
+#[test]
+fn the_raise_to_the_fourteenth_takes_the_dns_listener_of_a_node_that_is_no_member() {
+    let mut state = State::from(proto::State {
+        rules: 13,
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<crate::state::Zones>(proto::Zone {
+        id: String::from("z-1"),
+        domain: String::from("example.org"),
+        name: String::from("example"),
+        ..Default::default()
+    });
+    done::<proto::Member>(run(
+        &mut state,
+        Change::Join(proto::JoinNode {
+            name: String::from("i1"),
+            at: String::from("10.0.0.9"),
+            kind: proto::NodeKind::Ingress as i32,
+            applies: Some(crate::APPLIES),
+            has: None,
+        }),
+    ));
+    let hold = |state: &mut State| {
+        done::<proto::Noted>(run(
+            state,
+            Change::HoldAddresses(proto::HoldAddresses {
+                node: String::from("i1"),
+                held: vec![proto::RangeHeld {
+                    range: String::from("edge"),
+                    address: String::from("198.51.100.1"),
+                    r#use: proto::RangeUse::Hosts as i32,
+                    blocks: vec![String::from("198.51.100.1/32")],
+                    only: Vec::new(),
+                }],
+                dns: Some(proto::Dns {
+                    address: String::from("198.51.100.1"),
+                    name: String::from("ns1.example.org"),
+                }),
+            }),
+        ));
+    };
+    let zone = |state: &State| -> (Vec<String>, usize) {
+        let zone = state
+            .table::<crate::state::Zones>()
+            .get(&String::from("z-1"))
+            .expect("the zone")
+            .clone();
+        let records = zone
+            .records
+            .iter()
+            .filter(|record| record.name == "ns1.example.org")
+            .count();
+        (zone.name_servers, records)
+    };
+    hold(&mut state);
+    assert_eq!(zone(&state).0, ["ns1.example.org"]);
+    assert!(zone(&state).1 > 0, "the name server's address is said");
+    done::<proto::Left>(run(
+        &mut state,
+        Change::Leave(proto::LeaveNode {
+            node: String::from("i1"),
+        }),
+    ));
+    hold(&mut state);
+    assert!(
+        state
+            .table::<Listeners>()
+            .get(&String::from("i1"))
+            .is_some(),
+        "at the thirteenth a node that left listens again with its next hold"
+    );
+    assert_eq!(zone(&state).0, ["ns1.example.org"]);
+    done::<proto::Noted>(run(
+        &mut state,
+        Change::RaiseRules(proto::RaiseRules {
+            to: 14,
+            judged: Vec::new(),
+        }),
+    ));
+    assert!(
+        state
+            .table::<Listeners>()
+            .get(&String::from("i1"))
+            .is_none()
+    );
+    assert_eq!(
+        zone(&state),
+        (Vec::new(), 0),
+        "no zone names a name server nobody answers for"
+    );
+}

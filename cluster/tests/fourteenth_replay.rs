@@ -40,6 +40,12 @@ use virtax_machine::proto as model;
 const SEEDS: [u64; 2] = [3, 6];
 const STEPS: usize = 300;
 const WRITE: &str = "VIRTAX_WRITE_FOURTEENTH_REPLAY";
+/// The ingress node that leaves holding an address before the raise.
+const GONE: &str = "ingress-gone";
+/// The generator's ingress node that holds addresses from the start, as a
+/// real log below the fourteenth rules may hold one, and joins and leaves at
+/// random: at the raise of both seeds it is no member.
+const NEVER_JOINED: &str = "i1";
 
 fn here() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fourteenth-replay")
@@ -93,6 +99,35 @@ fn made(seed: u64) -> (Vec<proto::Change>, usize) {
             })),
         });
     }
+    // An ingress node that holds an address of a hosts range and leaves at
+    // the thirteenth, holding it still: what the raise frees.
+    log.push(proto::Change {
+        change: Some(Change::Join(proto::JoinNode {
+            name: String::from(GONE),
+            at: String::from("10.0.0.99"),
+            kind: proto::NodeKind::Ingress as i32,
+            applies: Some(proto::Applies { from: 5, to: 13 }),
+            has: None,
+        })),
+    });
+    log.push(proto::Change {
+        change: Some(Change::HoldAddresses(proto::HoldAddresses {
+            node: String::from(GONE),
+            held: vec![proto::RangeHeld {
+                range: String::from("gone-web"),
+                address: String::from("203.0.113.99"),
+                r#use: proto::RangeUse::Hosts as i32,
+                blocks: vec![String::from("203.0.113.99/32")],
+                only: Vec::new(),
+            }],
+            dns: None,
+        })),
+    });
+    log.push(proto::Change {
+        change: Some(Change::Leave(proto::LeaveNode {
+            node: String::from(GONE),
+        })),
+    });
     let raised = log.len();
     log.push(proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules {
@@ -332,4 +367,112 @@ fn at_the_fourteenth_no_worker_leaves_a_disk_nobody_s() {
         left_holding > 0,
         "the generator makes a dead worker leave holding a disk"
     );
+}
+
+/// The fourteenth raise's step, on the kept log: it changes the rules, frees
+/// every address held by a node that is neither a member nor a known
+/// control node, takes such a node's DNS listener, and makes the zones, the
+/// hosts' records and the gateways on those addresses again; every other
+/// field of the state is as it was.
+#[test]
+fn at_the_raise_only_the_addresses_held_by_no_member_are_freed() {
+    use prost_reflect::{DynamicMessage, ReflectMessage};
+    use virtax_cluster::state::{ControlBuilds, Members, Ranges};
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    let state_kind = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state's descriptor");
+    let may_differ = ["rules", "ranges", "hosts", "zones", "gateways", "listeners"];
+    let held_pairs = |state: &adapter::Held| -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = state
+            .table::<Ranges>()
+            .in_order()
+            .flat_map(|range| range.held.iter())
+            .map(|held| (held.address.clone(), held.by.clone()))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    for seed in SEEDS {
+        let (_, raised) = made(seed);
+        let log = kept_log(seed);
+        let (mut before, mut after) = (None, None);
+        run::run(&shape, &generator::start(13, seed), &log, |at, _, state| {
+            let whole = canonical::canonical(&shape, &adapter::whole(state));
+            if at + 1 == raised {
+                let known: Vec<String> = state
+                    .table::<Members>()
+                    .in_order()
+                    .filter_map(|member| {
+                        virtax_cluster::state::member_name(member).map(String::from)
+                    })
+                    .chain(
+                        state
+                            .table::<ControlBuilds>()
+                            .in_order()
+                            .map(|built| built.node.clone()),
+                    )
+                    .collect();
+                let kept: Vec<(String, String)> = held_pairs(state)
+                    .into_iter()
+                    .filter(|(_, by)| known.contains(by))
+                    .collect();
+                let freed = held_pairs(state).len() - kept.len();
+                assert!(
+                    held_pairs(state)
+                        .iter()
+                        .any(|(_, by)| by == NEVER_JOINED && !known.contains(by)),
+                    "seed {seed}: the generator's {NEVER_JOINED}, no member, holds an address before the raise"
+                );
+                before = Some((whole, kept, freed));
+            } else if at == raised {
+                let listening: Vec<String> = state
+                    .table::<virtax_cluster::state::Listeners>()
+                    .in_order()
+                    .map(|listener| listener.node.clone())
+                    .filter(|node| {
+                        state.table::<Members>().get(node).is_none()
+                            && state.table::<ControlBuilds>().get(node).is_none()
+                    })
+                    .collect();
+                assert!(
+                    listening.is_empty(),
+                    "seed {seed}: no node that is no member answers DNS after the raise: {listening:?}"
+                );
+                after = Some((whole, held_pairs(state)));
+            }
+        });
+        let (before, kept, freed) = before.expect("before the raise");
+        let (after, held_after) = after.expect("after it");
+        assert!(
+            freed > 0,
+            "seed {seed}: the log has a node that left holding an address"
+        );
+        assert_eq!(
+            held_after, kept,
+            "seed {seed}: what is held after the raise"
+        );
+        assert!(
+            held_after
+                .iter()
+                .all(|(_, by)| by != GONE && by != NEVER_JOINED),
+            "seed {seed}: what the node that left and the one that is no member held is freed"
+        );
+        let before = DynamicMessage::decode(state_kind.clone(), before.as_slice()).expect("reads");
+        let after = DynamicMessage::decode(state_kind.clone(), after.as_slice()).expect("reads");
+        let changed: Vec<String> = before
+            .descriptor()
+            .fields()
+            .filter(|field| before.get_field(field) != after.get_field(field))
+            .map(|field| field.name().to_owned())
+            .collect();
+        assert!(
+            changed
+                .iter()
+                .all(|name| may_differ.contains(&name.as_str())),
+            "seed {seed}: the raise changed {changed:?}"
+        );
+        eprintln!("seed {seed}: {freed} freed; fields the raise changed: {changed:?}");
+    }
 }

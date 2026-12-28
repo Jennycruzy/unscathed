@@ -2484,6 +2484,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     }
     let below_the_tenth = !crate::rules::tenth(state);
     let below_the_eleventh = !crate::rules::eleventh(state);
+    let below_the_fourteenth = !crate::rules::fourteenth(state);
     crate::rules::fifth::raised_to(state, raise.to);
     if below_the_tenth && crate::rules::tenth(state) {
         holds_nothing::at_the_raise(state);
@@ -2491,7 +2492,61 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     if below_the_eleventh && crate::rules::eleventh(state) {
         eleventh::at_the_raise(state, raise);
     }
+    if below_the_fourteenth && crate::rules::fourteenth(state) {
+        held_by_nodes_only(state);
+    }
     noted()
+}
+
+/// The fourteenth raise's step: at the raise, an address held by a node that
+/// is no member is held by none (one that left before the raise, or one that
+/// never joined); a known control node keeps what it holds. Such a node's
+/// DNS listener goes too. The zones' name servers, the hosts' records and the
+/// gateways on those addresses are made again, as a leave from the
+/// fourteenth rules leaves them.
+fn held_by_nodes_only(state: &mut State) {
+    let known = |node: &String| {
+        state.table::<Members>().get(node).is_some()
+            || state.table::<ControlBuilds>().get(node).is_some()
+    };
+    let rows: Vec<proto::Range> = state
+        .table::<Ranges>()
+        .in_order()
+        .filter(|range| range.held.iter().any(|held| !known(&held.by)))
+        .map(|range| {
+            let mut range = range.clone();
+            range.held.retain(|held| known(&held.by));
+            range
+        })
+        .collect();
+    let silenced: Vec<String> = state
+        .table::<Listeners>()
+        .in_order()
+        .map(|listener| listener.node.clone())
+        .filter(|node| !known(node))
+        .collect();
+    if rows.is_empty() && silenced.is_empty() {
+        return;
+    }
+    let freed: BTreeSet<String> = state
+        .table::<Ranges>()
+        .in_order()
+        .flat_map(|range| range.held.iter())
+        .filter(|held| !known(&held.by))
+        .map(|held| held.address.clone())
+        .collect();
+    for row in rows {
+        let Ok(_) = state.put::<Ranges>(row);
+    }
+    // Nor does it answer DNS: its listener goes, and the zones' name servers
+    // are made again without it.
+    let before = listeners(state);
+    for node in &silenced {
+        state.delete::<Listeners>(node);
+    }
+    public::refresh_name_servers(state, &before, None);
+    public::refresh_hosts(state);
+    public::gateways_held_again(state, &freed);
 }
 
 /// A machine the cluster moved, and which the worker it moved to has not run,

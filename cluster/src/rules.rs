@@ -216,9 +216,12 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// no room asked, since room is judged only at a pin change: where it does
 /// not fit it shows as waiting and short, and the next pin change to that
 /// worker counts the larger set and may be refused NoRoomToPin, until a
-/// caller unpins or frees room. The raise refuses nothing, and repairs
-/// nothing: a worker drained before it stays drained, and an address a node
-/// that left before it still holds stays held.
+/// caller unpins or frees room. At the raise, addresses held by a node that
+/// is no member are held by none: one that left before it, or one that never
+/// joined (a known control node keeps what it holds), and such a node's DNS
+/// listener goes; the zones' name servers, the hosts' records and the
+/// gateways on them are made again. The raise refuses nothing, and repairs
+/// nothing else: a worker drained before it stays drained.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.
