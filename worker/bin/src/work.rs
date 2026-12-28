@@ -89,6 +89,13 @@ const STATE_AGAIN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
+/// How often a worker looks for the layers of memory it holds places for
+/// that no one finishes: as often as it asks the storage server what it
+/// keeps, whose answer the give-back waits for.
+#[cfg(not(test))]
+const ENDED_MEMORY_EVERY: Duration = LOCAL_EVERY;
+#[cfg(test)]
+const ENDED_MEMORY_EVERY: Duration = Duration::ZERO;
 const STILL_AFTER: Duration = Duration::from_secs(10);
 /// The longest a machine may be held still for a move, when neither the move
 /// nor the common configuration says.
@@ -547,12 +554,64 @@ impl Served {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Held(BTreeMap<MachineId, HeldMachine>);
 
+/// Where the names allotted to the nets' devices on this worker are kept,
+/// beside its record of what it holds.
+fn taps_path(held: &Path) -> PathBuf {
+    held.with_file_name("taps.json")
+}
+
+/// The device a build before made for a net of a machine this worker holds,
+/// under the name it gave it then, is that net's own: so a machine running
+/// through an upgrade keeps it. Only a name this worker's record lists for
+/// that very machine is taken so.
+fn adopt_taps(
+    held: &Held,
+    state: &crate::state::State,
+    taps: &crate::taps::Taps,
+    there: crate::taps::There<'_>,
+) {
+    for id in held.0.keys() {
+        if let Some(machine) = state.machines.get(id) {
+            adopt_nets(
+                held,
+                id,
+                machine.shape.nets.iter().map(|net| &net.name.0),
+                taps,
+                there,
+            );
+        }
+    }
+}
+
+/// As [`adopt_taps`], for the nets `nets` of machine `id`: as when a vmm
+/// found running at the worker's start says which nets its machine has.
+fn adopt_nets<'a>(
+    held: &Held,
+    id: &MachineId,
+    nets: impl Iterator<Item = &'a String>,
+    taps: &crate::taps::Taps,
+    there: crate::taps::There<'_>,
+) {
+    let Some(entry) = held.0.get(id) else {
+        return;
+    };
+    for net in nets {
+        if let Err(error) = taps.allot(&id.0, net, &entry.taps, there) {
+            tracing::warn!(%id, %net, "{error:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "work/adopt_tests.rs"]
+mod adopt_tests;
+
 /// The nets of `wanted` with their taps under `taps`, addresses and scopes:
 /// what a move, a going back and a redirect carry for each net. A net whose
 /// scope names no routed network is left out, and said: it is never moved
 /// or pointed anywhere under a scope guessed for it.
 pub(crate) fn nets_with_scopes(
-    taps: &str,
+    taps: &crate::taps::Taps,
     id: &MachineId,
     wanted: &Machine,
 ) -> Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)> {
@@ -687,6 +746,11 @@ struct Running {
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether the vmm may hold a run of the machine that the cluster no
+    /// longer has: found at this worker's start, or resumed here since it
+    /// was made. A start or a wake whose resume has not gone through holds
+    /// nothing of a run.
+    outlived: bool,
 }
 
 /// The asks of how an oci machine's command ended, made of its init while
@@ -1104,6 +1168,9 @@ struct Shared<C, P> {
     in_background: Mutex<BTreeSet<Background>>,
     /// When the host's outside table was last looked at.
     outside_looked: Mutex<Option<Instant>>,
+    /// When the connections machines opened from published ports were last
+    /// looked at for those gone by the host's own measure.
+    own_swept: Mutex<Option<Instant>>,
     /// Whether the last look could not read the table back: said once,
     /// until a look reads it again.
     outside_unread: AtomicBool,
@@ -1382,6 +1449,10 @@ pub struct Worker<C, P> {
     /// The points whose state's places were last given back, and when: not
     /// given back again before the cluster has had time to agree it.
     states_given_back: BTreeMap<PointId, Instant>,
+    /// The layers of memory whose places were last given back, and when, as
+    /// the states' are; and when they were last looked for.
+    memory_given_back: BTreeMap<MemoryLayerName, Instant>,
+    memory_looked: Option<Instant>,
     absent: Option<Absent>,
     woken: tokio::sync::mpsc::UnboundedReceiver<()>,
     /// The vmms found here that did not say what they hold: looked at again
@@ -2134,6 +2205,54 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Lets go, once a minute at most and with no lock on the network, of
+    /// the connections machines opened from published ports that are gone
+    /// by the host's own measure ([`virtax_network::sweep_own_openings`]):
+    /// a full record takes most of a second to walk. First, once after the
+    /// load that made the record, it takes in what the record of openings
+    /// has of the machines' own (an upgrade), with no lock either.
+    fn sweep_own_openings(&self) {
+        let (Some(network), Some((_, pins))) = (&self.parts.network, &self.to_forget) else {
+            return;
+        };
+        let seeding = network
+            .lock()
+            .expect("the network is not poisoned")
+            .own_seeding_due();
+        if seeding {
+            let began = Instant::now();
+            match virtax_network::seed_own_openings(pins) {
+                Ok(taken) => tracing::info!(
+                    taken,
+                    took_ms = began.elapsed().as_millis(),
+                    "connections machines opened from published ports before this build are kept as their own"
+                ),
+                Err(error) => tracing::warn!(
+                    "the connections machines opened from published ports before this build are not taken in: {error:#}"
+                ),
+            }
+        }
+        {
+            let mut swept = lock(&self.own_swept);
+            if swept.is_some_and(|at| at.elapsed() < OWN_SWEPT_EVERY) {
+                return;
+            }
+            *swept = Some(Instant::now());
+        }
+        let began = Instant::now();
+        match virtax_network::sweep_own_openings(pins, &virtax_network::OwnBounds::of_this_host()) {
+            Ok(0) => {}
+            Ok(gone) => tracing::info!(
+                gone,
+                took_ms = began.elapsed().as_millis(),
+                "connections machines opened from published ports, gone by the host's own measure, are let go"
+            ),
+            Err(error) => tracing::warn!(
+                "the connections machines opened from published ports are not looked at: tried again in a minute: {error:#}"
+            ),
+        }
+    }
+
     /// Compares the host with what the network last applied, and reads the
     /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
     /// network's lock, the host is asked with no lock held, and the lock is
@@ -2420,8 +2539,13 @@ enum Background {
     GiveUpUnused,
     SweepLeftOver,
     ForgetConnections,
+    SweepOwnOpenings,
     LookAtTheHost,
 }
+
+/// How often the connections machines opened from published ports are
+/// looked at for those gone: the walk reads every one of them.
+const OWN_SWEPT_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the host's outside table is read back: what something else on
 /// the host wiped is written again within this, at the cost of one nft run.
@@ -2448,6 +2572,7 @@ fn found_running(
         given: Given::default(),
         after: After::default(),
         library_checked: Arc::default(),
+        outlived: true,
         ends: None,
         told_begin: Arc::default(),
         replaced: Arc::default(),
@@ -3732,6 +3857,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held_path = parts.paths.held.clone();
         let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
+        parts
+            .paths
+            .taps
+            .table()
+            .keep_at(&taps_path(&parts.paths.held), Arc::new(durable::Disk))?;
+        let there = |tap: &str| parts.processes.has_tap(tap);
+        adopt_taps(&held, &parts.cluster.state(), &parts.paths.taps, &there);
+        let released = parts.paths.taps.table().release_unheld(
+            |machine| held.0.contains_key(&MachineId::from(machine)),
+            &there,
+        );
+        if let Err(error) = released {
+            tracing::warn!("{error:#}");
+        }
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
@@ -3769,6 +3908,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 in_background: Mutex::default(),
                 outside_looked: Mutex::default(),
+                own_swept: Mutex::default(),
                 outside_unread: AtomicBool::new(false),
                 routed: Mutex::default(),
                 speaker: None,
@@ -3849,6 +3989,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asked: None,
             asked_local: Instant::now(),
             states_given_back: BTreeMap::new(),
+            memory_given_back: BTreeMap::new(),
+            memory_looked: None,
             absent: None,
             woken,
             unanswered: BTreeSet::new(),
@@ -4724,11 +4866,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                                     .expect("the network is not poisoned")
                                     .untap(&tap)
                             });
-                            if let Err(error) = untapped {
-                                tracing::warn!(%id, %tap, "the tap of the vmm built ahead stays: {error:#}");
+                            match untapped {
+                                Ok(()) => self.shared.parts.paths.taps.release(&tap),
+                                Err(error) => {
+                                    tracing::warn!(%id, %tap, "the tap of the vmm built ahead stays: {error:#}");
+                                }
                             }
                         }
-                        None => self.shared.parts.processes.remove_tap(&tap),
+                        None => {
+                            self.shared.parts.processes.remove_tap(&tap);
+                            self.shared.parts.paths.taps.release(&tap);
+                        }
                     }
                 }
             }
@@ -4737,6 +4885,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.found.insert(id.clone());
                 if let Some(found) = &mut self.found_running {
                     found.push((id.clone(), has.nets.clone()));
+                }
+                {
+                    let held = lock(&self.shared.held);
+                    adopt_nets(
+                        &held,
+                        &id,
+                        has.nets.iter().map(|net| &net.name.0),
+                        &self.shared.parts.paths.taps,
+                        &|tap| self.shared.parts.processes.has_tap(tap),
+                    );
                 }
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
@@ -5430,6 +5588,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.route();
         self.shared
             .in_the_background(Background::ForgetConnections, Shared::forget_connections);
+        self.shared
+            .in_the_background(Background::SweepOwnOpenings, Shared::sweep_own_openings);
         if ticked {
             self.shared
                 .in_the_background(Background::LookAtTheHost, Shared::look_at_the_host);
@@ -5442,6 +5602,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             });
         self.forget_layers(&state);
         self.give_back_ended_states();
+        self.give_back_ended_memory();
         if let Err(error) = self.stock() {
             tracing::error!("{error:#}");
         }
@@ -6484,6 +6645,91 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             tracing::info!(%point, places = segments.len(), "a point no one finishes any more has its state's places given back: nothing of it is on its way to the pool");
             self.states_given_back.insert(point, Instant::now());
+            cluster.register(Change::GivenBack {
+                layer,
+                segments,
+                by: cluster.node().clone(),
+            });
+        }
+    }
+
+    /// Gives back, from the ninth rules, the places this worker holds for a
+    /// layer of memory no one finishes any more: nothing of the record
+    /// refers to it. That is what keeps a point's memory: a capture's, a
+    /// hibernation's or a merge's layer is named by a row of the record
+    /// before any place of it is held (its Taken is registered before its
+    /// save, and grants ride the same ordered queue), so a layer still to
+    /// be reported whole is never one no row names. The rest only spares
+    /// work in hand: the host module does not have it, no save of it is
+    /// ordered here or waits for its answer, no region this worker holds
+    /// names it, nothing here uses or expects it, no grant of it waits to
+    /// be agreed, and the storage server has said, on its present
+    /// conversation, that it neither saves nor keeps it. A capture cut
+    /// short by a reset leaves such places, at any start before this one
+    /// as well: they are looked for at every start and every LOCAL_EVERY
+    /// after.
+    fn give_back_ended_memory(&mut self) {
+        let cluster = Arc::clone(&self.shared.parts.cluster);
+        if cluster.rules() < 9 {
+            return;
+        }
+        if self
+            .memory_looked
+            .is_some_and(|at| at.elapsed() < ENDED_MEMORY_EVERY)
+        {
+            return;
+        }
+        self.memory_looked = Some(Instant::now());
+        let ended = cluster.memory_ended_here();
+        self.memory_given_back
+            .retain(|layer, at| ended.contains(layer) && at.elapsed() < GRANTS_AGREED);
+        if ended.is_empty() {
+            return;
+        }
+        let mut named: BTreeSet<MemoryLayerName> = lock(&self.shared.held)
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .cloned()
+            .collect();
+        named.extend(lock(&self.shared.using).marks.keys().cloned());
+        named.extend(
+            lock(&self.shared.expecting)
+                .values()
+                .flat_map(|expected| expected.layers.iter().cloned()),
+        );
+        let saving = lock(&self.shared.saving).clone();
+        let heard = &self.shared.parts.link.heard;
+        for name in ended {
+            if self.memory_given_back.contains_key(&name)
+                || named.contains(&name)
+                || saving.contains(&name)
+            {
+                continue;
+            }
+            let layer = crate::state::AnyLayer::Memory(name.clone());
+            let ordered = !heard
+                .unanswered(&|order| matches!(order, Order::Save(saved) if *saved == name))
+                .is_empty();
+            if ordered || !cluster.granted_to(&layer).is_empty() || !heard.told_not_written(&layer)
+            {
+                continue;
+            }
+            match self.shared.parts.memory.knows(&name) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    tracing::debug!(%name, "whether the host module has a layer of memory no one finishes is not known; its places stay held for now: {error:#}");
+                    continue;
+                }
+            }
+            let segments = cluster.held_here(&layer);
+            if segments.is_empty() {
+                continue;
+            }
+            tracing::info!(layer = %name, places = segments.len(), "a layer of memory no one finishes any more has its places given back: nothing here writes it");
+            self.memory_given_back.insert(name, Instant::now());
             cluster.register(Change::GivenBack {
                 layer,
                 segments,
@@ -9183,8 +9429,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let mut nets = Vec::new();
         let mut tap_indexes = BTreeMap::new();
+        let listed = lock(&self.held)
+            .0
+            .get(id)
+            .map(|entry| entry.taps.clone())
+            .unwrap_or_default();
         for net in &machine.shape.nets {
-            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+            // The device made here for the net is the one allotted to it,
+            // which every later look at the net finds.
+            let tap = self
+                .parts
+                .paths
+                .taps
+                .allot(&id.0, &net.name.0, &listed, &|tap| {
+                    self.parts.processes.has_tap(tap)
+                })?;
             let address: std::net::Ipv4Addr = net
                 .address
                 .parse()
@@ -9454,11 +9713,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             tracing::warn!(%id, %address, "the net is not sent back: {error:#}");
                         }
                     }
-                    if let Err(error) = tap.parse().and_then(|tap| network.untap(&tap)) {
-                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                    match tap.parse().and_then(|tap| network.untap(&tap)) {
+                        Ok(()) => self.parts.paths.taps.release(tap),
+                        Err(error) => tracing::warn!(%tap, "the tap stays: {error:#}"),
                     }
                 }
-                None => self.parts.processes.remove_tap(tap),
+                None => {
+                    self.parts.processes.remove_tap(tap);
+                    self.parts.paths.taps.release(tap);
+                }
             }
         }
         tracing::info!(%id, from = %expected.from, "a machine that was on its way here is not coming");
@@ -9525,6 +9788,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         if local == Some(Phase::Running) && wanted.on.as_ref() == Some(&self.node()) {
             self.resume_held(id).await;
+        }
+        if local == Some(Phase::Paused)
+            && matches!(wanted.phase, Phase::Stopped | Phase::Hibernated)
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.outlived)
+        {
+            return self.end_outlived(id, wanted).await;
         }
         if local == Some(Phase::Paused)
             && matches!(
@@ -9693,6 +9965,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await?;
                 for (tap, _, _) in self.nets_of(id, wanted) {
                     self.untap(&tap);
+                }
+            }
+            // A vmm that holds the machine and never started it (no boot of
+            // it): a start this worker did not finish before it stopped, the
+            // vmm left as it was. Nothing of the machine stopped: it is wanted
+            // running and is started again; the vmm is ended, the disks kept.
+            (Some(Phase::Stopped | Phase::Hibernated), Phase::Running | Phase::Paused)
+                if self
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.boots == 0) =>
+            {
+                tracing::info!(%id, "the vmm here holds the machine for a start that did not finish: it is ended, and the machine is started again; nothing of it is reported stopped");
+                // One that cannot be ended stays this machine's
+                // (give_up_machine keeps it): the next pass comes here again.
+                if let Err(error) = self.give_up_machine(id, Leaving::Stays, VmmLog::Kept).await {
+                    tracing::warn!(%id, "the vmm left by a start that did not finish is not ended yet: it is ended at a later pass, and the machine started then: {error:#}");
+                    return Err(error);
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
@@ -9936,6 +10226,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// `run`, bottom first, without its lowest layer while that one holds
+    /// more pages than the others together: a merge then costs what was
+    /// written since the last one, not all the machine holds. It is taken in
+    /// again once the others hold as much, and kept where leaving it would
+    /// leave a single layer to merge. What the module cannot say of a layer
+    /// leaves the run whole.
+    async fn without_its_base(&self, run: Vec<MemoryLayerName>) -> Vec<MemoryLayerName> {
+        if run.len() < 3 {
+            return run;
+        }
+        let asked = run.clone();
+        let held = self
+            .with_memory(move |memory| {
+                asked
+                    .iter()
+                    .map(|layer| memory.held(layer))
+                    .collect::<anyhow::Result<Vec<u64>>>()
+            })
+            .await;
+        match held {
+            Ok(held) if held[0] > held[1..].iter().sum::<u64>() => {
+                tracing::info!(base = %run[0], base_bytes = held[0], others_bytes = held[1..].iter().sum::<u64>(), "the lowest layer of the run holds more than the others together: it is left as it is, and only those above it are merged");
+                run[1..].to_vec()
+            }
+            Ok(_) => run,
+            Err(error) => {
+                tracing::warn!(
+                    "what the layers to merge hold is not known; they are merged whole: {error:#}"
+                );
+                run
+            }
+        }
+    }
+
     async fn merge_one(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
         let Some(held) = lock(&self.held).0.get(id).cloned() else {
             return Ok(());
@@ -9949,6 +10273,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         else {
             return Ok(());
         };
+        let run = self.without_its_base(run).await;
         let merged = MemoryLayerName::from(fresh(&id.0));
         let made = {
             let (name, run, merged) = (region.name.clone(), run.clone(), merged.clone());
@@ -10038,16 +10363,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: beside,
                 });
             }
+            // A save the pool refused is not ordered again at once: the merge
+            // fails, and is tried again after MERGE_AGAIN, as when this pass
+            // waited for it.
+            if let Some((_, why)) =
+                self.parts.link.heard.failure(
+                    &|order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
+                )
+            {
+                bail!("its merged layer of memory was not saved to the pool: {why}");
+            }
             for layer in &unsaved {
                 self.order_save(layer);
             }
-            self.until_cluster(
-                SAVING,
-                "its merged layer of memory to be in the pool",
-                |order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
-                |_| self.whole(&unsaved),
-            )
-            .await?;
+            // Named in their place by a later pass, once the pool has it
+            // whole: nothing the machine is wanted to be waits for the pool
+            // meanwhile, and no merge begins until then. A pass after this
+            // worker started again finds the record as left here and goes on
+            // from it.
+            if !self.whole(&unsaved) {
+                return Ok(false);
+            }
         }
         self.parts.cluster.register(Change::Regions {
             machine: id.clone(),
@@ -10271,6 +10607,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             runs::paused_said(&self.shared.runs, id);
         }
         if resuming {
+            if let Some(running) = self.running.as_mut() {
+                running.outlived = true;
+            }
             match &ordered {
                 Ok(()) => {
                     let ran = self
@@ -11389,6 +11728,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )),
             after: After::default(),
             library_checked: Arc::default(),
+            outlived: false,
             ends: None,
             told_begin: Arc::default(),
             replaced: Arc::default(),
@@ -11524,6 +11864,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
+                outlived: false,
                 ends: None,
                 told_begin: Arc::default(),
                 replaced: Arc::default(),
@@ -12746,27 +13087,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await
                     .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
-            let sent = tokio::time::timeout(
-                at_most.saturating_sub(still.elapsed()),
-                straight::send_last(
-                    &peers,
-                    reader.share(),
-                    straight::units(&runs),
-                    &id.0,
-                    taken.state.0.clone(),
-                    self.takes(to),
-                    &self.attempt,
-                    self.again,
-                ),
+            let sent = straight::send_last(
+                &peers,
+                reader.share(),
+                straight::units(&runs),
+                &id.0,
+                taken.state.0.clone(),
+                self.takes(to),
+                &self.attempt,
+                self.again,
+                Some(tokio::time::Instant::now() + at_most.saturating_sub(still.elapsed())),
             )
             .await;
             module_calls::let_go(reader).await;
-            let (sent, ready_us) = sent.map_err(|_| {
-                anyhow!(
-                    "{to} did not take the last of the machine within {} s; it runs on here",
-                    at_most.as_secs_f64()
-                )
-            })??;
+            let (sent, ready_us) =
+                sent.map_err(|error| match error.downcast_ref::<straight::Late>() {
+                    Some(_) => anyhow!(
+                        "{to} did not take the last of the machine within {} s; it runs on here",
+                        at_most.as_secs_f64()
+                    ),
+                    None => error,
+                })?;
             last = Some((collected, sent, ready_us, still.elapsed()));
             self.until_cluster(
                 at_most.saturating_sub(still.elapsed()),

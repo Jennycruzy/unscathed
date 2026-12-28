@@ -26,6 +26,7 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_memory;
 mod ended_starting;
 mod ended_states;
 mod fabric;
@@ -49,6 +50,9 @@ pub(super) static MOVE_PEERS_KEPT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet
 /// The first chunk of every call of a last a fake worker-1 took, by every
 /// test: the machine, and the part and parts it named.
 static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+/// When the fake worker the machine moved to stopped reading a machine's
+/// last sent again, by the machine.
+static STALLED_AT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
@@ -269,6 +273,22 @@ impl crate::proto::workers_server::Workers for TakesPages {
                     .lock()
                     .unwrap()
                     .push((chunk.machine.clone(), chunk.part, chunk.parts));
+                // Takes the call and reads nothing more of it, ever, as a
+                // worker whose connection answers its pings while its handler
+                // stands still: a last sent again stalls so.
+                let sent_before = LASTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(of, part, _)| *of == chunk.machine && *part == 0)
+                    .count();
+                if chunk.machine.contains("stalls-again") && sent_before > 1 {
+                    STALLED_AT
+                        .lock()
+                        .unwrap()
+                        .insert(chunk.machine.clone(), Instant::now());
+                    std::future::pending::<()>().await;
+                }
             }
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
@@ -309,6 +329,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
             sends_again,
             ..
         } = request.into_inner();
+        if machine.contains("stalls-again") && STALLED_AT.lock().unwrap().contains_key(&machine) {
+            // Once its last sent again stalled, it answers no call either.
+            std::future::pending::<()>().await;
+        }
         if machine.contains("cannot-open") {
             CANNOT_RUN_SINCE
                 .lock()
@@ -560,6 +584,8 @@ struct Module {
     /// Layers `held` fails for, as an ask that fails does, whether or not the
     /// module has them.
     held_fails: BTreeSet<MemoryLayerName>,
+    /// What a layer holds, in bytes, as `held` answers it, where a test says.
+    held_bytes: BTreeMap<MemoryLayerName, u64>,
     /// What the module was asked and what was read, in order.
     seen: Vec<Seen>,
     /// The ask for what was written, counted from 0, that fails as one whose
@@ -958,6 +984,14 @@ impl Memory for FakeMemory {
         ))
     }
 
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let module = self.0.lock().unwrap();
+        if module.held_fails.contains(layer) {
+            return Err(anyhow!("the module was not asked about {layer}: EIO"));
+        }
+        Ok(module.layers.contains(layer) || module.regions.values().any(|(_, own)| own == layer))
+    }
+
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         let (answer, takes) = {
             let mut module = self.0.lock().unwrap();
@@ -967,6 +1001,8 @@ impl Memory for FakeMemory {
                 && !module.regions.values().any(|(_, own)| own == layer)
             {
                 Err(anyhow!("no such layer of memory {layer}"))
+            } else if let Some(bytes) = module.held_bytes.get(layer) {
+                Ok(*bytes)
             } else {
                 Ok(match module.written.is_empty() {
                     true => 0,
@@ -1592,6 +1628,7 @@ impl Vmm for FakeVmm {
             }
             held.restored = Some(request.state);
         }
+        self.0.lock().unwrap().boots += 1;
         match request.paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -1632,6 +1669,10 @@ impl Vmm for FakeVmm {
             drop(held);
             return self.to(machine::Phase::Stopped);
         }
+        // A boot of the machine, as a vmm counts each install of one (a start
+        // or a restore): a vmm that holds a machine and was never asked to
+        // start it has none.
+        self.0.lock().unwrap().boots += 1;
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -2850,9 +2891,10 @@ impl FakeStorage {
                 }))]
             }
             O::Freeze(freeze)
-                if freeze.if_written
-                    && !self.here.lock().unwrap().freezes_whatever
-                    && !self.here.lock().unwrap().written.contains(&freeze.volume) =>
+                if freeze.if_written && {
+                    let here = self.here.lock().unwrap();
+                    !here.freezes_whatever && !here.written.contains(&freeze.volume)
+                } =>
             {
                 let live = self
                     .lives
@@ -2989,6 +3031,7 @@ impl FakeStorage {
                         told(wire::told::Told::Behind(wire::TellBehind {
                             volume: volume.clone(),
                             live: live.clone(),
+                            why: String::new(),
                         }))
                     })
                     .collect()
@@ -3029,6 +3072,7 @@ impl StorageLink for FakeStorage {
                 .send(told(wire::told::Told::Behind(wire::TellBehind {
                     volume,
                     live,
+                    why: String::new(),
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
@@ -6212,7 +6256,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
@@ -8144,7 +8188,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         arriving: None,
     };
     let id = MachineId::from("m");
-    let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
+    let nets = crate::work::nets_with_scopes(&crate::taps::Taps::from("vx-"), &id, &machine);
     let scopes: Vec<(std::net::Ipv4Addr, virtax_network::Scope)> = nets
         .iter()
         .map(|(_, address, scope)| (*address, *scope))
