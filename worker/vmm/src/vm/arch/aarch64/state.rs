@@ -331,6 +331,11 @@ pub fn follow_clock(_helper: &VcpuFd, _first: &VcpuFd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// As [`follow`]: nothing to set here.
+pub fn clock_again(_vm: &VmFd, _still: &Still) -> anyhow::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

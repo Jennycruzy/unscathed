@@ -45,8 +45,9 @@ mod machine {
     pub use super::psci::Psci;
     pub use super::shown::{NotShown, Shown};
     pub use super::state::{
-        Host, Still, follow, follow_clock, msrs_carried, msrs_here, processor_as, restore_chips,
-        restore_processor, run_on, save_chips, save_processor, shown_here, shown_saved, still,
+        Host, Still, clock_again, follow, follow_clock, msrs_carried, msrs_here, processor_as,
+        restore_chips, restore_processor, run_on, save_chips, save_processor, shown_here,
+        shown_saved, still,
     };
     use super::{boot as loading, cpu, gic, gic_v2, layout, psci, v2m};
     use crate::fitting::{Boot, InterruptController};

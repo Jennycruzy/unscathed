@@ -1105,13 +1105,25 @@ fn set_back(
     still: &arch::Still,
 ) -> anyhow::Result<()> {
     arch::run_on(vm, processors, still)?;
-    if let (Some(helper), Some(first)) = (helper, processors.first())
-        && let Err(error) = arch::follow_clock(helper, first)
-    {
-        tracing::warn!(
-            error = format!("{error:#}"),
-            "the processor that puts this machine's memory back in sight does not count time as its processors do: the machine's clock may be kept less well"
-        );
+    if let (Some(helper), Some(first)) = (helper, processors.first()) {
+        match arch::follow_clock(helper, first) {
+            // Set again once the helper counts as processor 0: KVM works its
+            // masterclock out at a set of the clock, and otherwise asks it of
+            // the processor whose write matched them all, here the helper,
+            // which never runs.
+            Ok(()) => {
+                if let Err(error) = arch::clock_again(vm, still) {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "the machine's clock is not set again once the processor that puts its memory back in sight counts as its processors do: it may be kept less well"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                "the processor that puts this machine's memory back in sight does not count time as its processors do: the machine's clock may be kept less well"
+            ),
+        }
     }
     Ok(())
 }
