@@ -15,7 +15,7 @@ use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
@@ -30,6 +30,17 @@ const CHUNK: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(10);
 const MOST_SOCKET_NAME: usize = 107;
 const WAIT: Duration = Duration::from_secs(30);
+/// How many connections of one listen wait at once to be taken: one more
+/// arriving then waits outside init, in the kernel's queue of the listen,
+/// until one of them is taken or given up.
+const WAITING_MOST: usize = 64;
+/// How many connections of all of a machine's listens wait at once to be
+/// taken: one more, to any listen, waits outside init as one more than a
+/// listen's own most does.
+const WAITING_IN_A_MACHINE: usize = 256;
+/// How long a listen that cannot take a connection waits before it tries
+/// again, as when nothing more can be opened.
+const TAKE_AGAIN: Duration = Duration::from_millis(100);
 const SOCKET_MODE: u32 = 0o600;
 /// The lowest port a user other than root listens on, whatever the machine's
 /// kernel allows, as OpenSSH's server holds it.
@@ -780,7 +791,16 @@ pub async fn tunnel(
 
 pub struct Waiting {
     next: AtomicU64,
-    connections: Mutex<HashMap<String, Connection>>,
+    connections: Mutex<HashMap<String, (Connection, Places)>>,
+    /// The places of all of the machine's listens together.
+    room: Arc<Semaphore>,
+}
+
+/// The places a waiting connection holds until it is taken or given up: one
+/// of its listen's, and one of the machine's.
+struct Places {
+    _listen: OwnedSemaphorePermit,
+    _machine: OwnedSemaphorePermit,
 }
 
 impl Waiting {
@@ -791,18 +811,26 @@ impl Waiting {
         Arc::new(Self {
             next: AtomicU64::new(start << 20),
             connections: Mutex::new(HashMap::new()),
+            room: Arc::new(Semaphore::new(WAITING_IN_A_MACHINE)),
         })
     }
 
-    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, Connection>> {
+    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Connection, Places)>> {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn keep(self: &Arc<Self>, connection: Connection) -> String {
+    /// A place among all of the machine's listens, once one is free.
+    async fn place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.room).acquire_owned().await.ok()
+    }
+
+    /// Keeps `connection` to be taken, holding its `places` until it is
+    /// taken or given up.
+    fn keep(self: &Arc<Self>, connection: Connection, places: Places) -> String {
         let id = format!("{:x}", self.next.fetch_add(1, Ordering::Relaxed));
-        self.connections().insert(id.clone(), connection);
+        self.connections().insert(id.clone(), (connection, places));
         let waiting = Arc::clone(self);
         let forgotten = id.clone();
         tokio::spawn(async move {
@@ -813,7 +841,9 @@ impl Waiting {
     }
 
     fn take(&self, id: &str) -> Option<Connection> {
-        self.connections().remove(id)
+        self.connections()
+            .remove(id)
+            .map(|(connection, _places)| connection)
     }
 }
 
@@ -1034,15 +1064,32 @@ pub async fn listen(
     };
     let waiting = machine.waiting();
     let (send, receive) = mpsc::channel(16);
+    let room = Arc::new(Semaphore::new(WAITING_MOST));
     tokio::spawn(async move {
         loop {
+            let taken = tokio::select! {
+                taken = Arc::clone(&room).acquire_owned() => taken,
+                () = send.closed() => break,
+            };
+            let Ok(taken) = taken else { break };
+            let in_machine = tokio::select! {
+                in_machine = waiting.place() => in_machine,
+                () = send.closed() => break,
+            };
+            let Some(in_machine) = in_machine else { break };
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
                 () = send.closed() => break,
             };
             match accepted {
                 Ok((connection, from)) => {
-                    let connection = waiting.keep(connection);
+                    let connection = waiting.keep(
+                        connection,
+                        Places {
+                            _listen: taken,
+                            _machine: in_machine,
+                        },
+                    );
                     if send
                         .send(Ok(ListenAnswer { connection, from }))
                         .await
@@ -1051,7 +1098,14 @@ pub async fn listen(
                         break;
                     }
                 }
-                Err(error) => tracing::warn!(%error, "cannot take a connection"),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot take a connection");
+                    drop((taken, in_machine));
+                    tokio::select! {
+                        () = tokio::time::sleep(TAKE_AGAIN) => {}
+                        () = send.closed() => break,
+                    }
+                }
             }
         }
         drop(listener);
@@ -1106,5 +1160,55 @@ mod given {
         let file = tmp.path().join("file");
         std::fs::write(&file, b"").expect("a file");
         given_to(&file, owner).expect_err("only a socket is given");
+    }
+}
+
+#[cfg(test)]
+mod places {
+    use std::sync::Arc;
+
+    use tokio::net::UnixStream;
+    use tokio::sync::Semaphore;
+
+    use super::{Connection, Places, WAIT, WAITING_IN_A_MACHINE, Waiting};
+
+    /// A connection nobody takes is given up after [`WAIT`], and with it its
+    /// place in its listen and its place in the machine.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_given_up_frees_its_place_in_its_listen_and_in_the_machine() {
+        let waiting = Waiting::new();
+        let listen = Arc::new(Semaphore::new(1));
+        let (connection, _other) = UnixStream::pair().expect("a pair");
+        let places = Places {
+            _listen: Arc::clone(&listen)
+                .try_acquire_owned()
+                .expect("the listen's place"),
+            _machine: waiting.place().await.expect("the machine's place"),
+        };
+        let id = waiting.keep(Connection::Unix(connection), places);
+        assert_eq!(listen.available_permits(), 0);
+        assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE - 1);
+        tokio::time::sleep(WAIT + std::time::Duration::from_secs(1)).await;
+        assert!(waiting.take(&id).is_none(), "it was given up");
+        assert_eq!(listen.available_permits(), 1);
+        assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE);
+    }
+
+    /// A connection taken lets go of both places at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_taken_frees_its_places_at_once() {
+        let waiting = Waiting::new();
+        let listen = Arc::new(Semaphore::new(1));
+        let (connection, _other) = UnixStream::pair().expect("a pair");
+        let places = Places {
+            _listen: Arc::clone(&listen)
+                .try_acquire_owned()
+                .expect("the listen's place"),
+            _machine: waiting.place().await.expect("the machine's place"),
+        };
+        let id = waiting.keep(Connection::Unix(connection), places);
+        assert!(waiting.take(&id).is_some());
+        assert_eq!(listen.available_permits(), 1);
+        assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE);
     }
 }
