@@ -422,6 +422,21 @@ message State {
   // From rules 9: what each worker last said it has of what is pinned to
   // it, by worker, in the order they first said it.
   repeated PinnedSaid pins_held = 68;
+  // From rules 14: while a machine arrives, what each of its two workers
+  // last said it waits for, by machine; the record's alone.
+  repeated WaitingSaid waiting_said = 69;
+}
+
+// What a machine's workers said it waits for while it arrives, in the order
+// they said it: the last stands as the machine's `waiting`.
+message WaitingSaid {
+  string machine = 1;
+  repeated WaitingWords words = 2;
+}
+
+message WaitingWords {
+  string by = 1;
+  string why = 2;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

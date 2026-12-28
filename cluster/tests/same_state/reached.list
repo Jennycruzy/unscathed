@@ -248,6 +248,8 @@ virtax.cluster.UpdateStore
 virtax.cluster.UpdateZone
 virtax.cluster.Volume
 virtax.cluster.WaitingPairing
+virtax.cluster.WaitingSaid
+virtax.cluster.WaitingWords
 virtax.cluster.WakeForHost
 virtax.cluster.WakeMachine
 virtax.cluster.Worker

@@ -1601,7 +1601,8 @@ impl nodes_server::Nodes for Nodes {
             .table::<crate::state::Listeners>()
             .get(&request.from)
             .and_then(|listener| listener.dns.clone());
-        if leading && (held != self.holds(&request.from) || config.dns != listens) {
+        let may_hold = crate::apply::may_hold(&self.repository.agreed().1, &request.from);
+        if leading && may_hold && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {
                 change: Some(crate::proto::change::Change::HoldAddresses(
                     crate::proto::HoldAddresses {
