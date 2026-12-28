@@ -2277,3 +2277,183 @@ fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A quiet layer whose tail part fails a sync, with no write after it: the
+/// segment its log ends in is ended early, so the push passes the part and a
+/// checkpoint is written within seconds, not when writes have filled the
+/// segment. The layer goes on in the next segment, and reads as written
+/// after a power loss.
+#[test]
+fn a_quiet_layers_failed_tail_part_is_ended_early_and_its_checkpoints_come_back() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    // Past the first segment, the log ending in the second.
+    for index in 0..6u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    settle(&engine);
+    let before = stats(&engine, "v-0");
+    // The tail's sync fails, its pages dirty: nothing is written after.
+    fail_syncs(&root, true);
+    engine.write_out();
+    fail_syncs(&root, false);
+    let since = Instant::now();
+    loop {
+        assert!(engine.checkpoint_turn(&volume));
+        let now = stats(&engine, "v-0");
+        if now.checkpoint > before.checkpoint {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "a checkpoint is written within seconds of the failed sync: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    // It goes on in the next segment.
+    model.write(&disk, 8 * MIB, &pattern(50, MIB as usize));
+    settle(&engine);
+    assert_eq!(differing(&model, &disk), 0, "it reads as written here");
+    drop(disk);
+    power_lost(&root, engine, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// What a segment holds, past its header block, as a batch of
+/// writes of this test lay it: three writes of a MiB and one of the
+/// rest fill the first segment of a `Place::small` exactly.
+const LAST_OF_A_SEGMENT: usize = 4 * MIB as usize - 4096 - 3 * (MIB as usize + 4096) - 4096;
+
+/// The first segment filled exactly, its last batch ending at the segment's
+/// end; then a freeze with the pool taking none of the push's writes, and a
+/// stop before the frozen layer is whole. Opened again, the frozen layer
+/// reaches where its freeze recorded it ends, is told whole, and reads as
+/// written.
+#[test]
+fn a_freeze_of_a_log_that_filled_its_segment_exactly_is_told_whole_after_a_stop() {
+    let place = Place::small();
+    let _root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    for index in 0..3u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    model.write(&disk, 3 * MIB, &pattern(4, LAST_OF_A_SEGMENT));
+    settle(&engine);
+    assert_eq!(
+        stats(&engine, "v-0").end,
+        4 * MIB + 4096,
+        "the first segment is filled exactly"
+    );
+    gated.hold();
+    drop(disk);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze, its end recorded on this worker's disk");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let _ = engine.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(engine.stop(), "the engine's threads have ended");
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm again");
+    let since = Instant::now();
+    while !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "the frozen layer is told whole"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(differing(&model, &disk), 0, "it reads as written");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A tail part whose sync failed, its segment ended early; then a freeze
+/// with the pool taking none of the push's writes, and a stop before the
+/// frozen layer is whole. Where the freeze recorded the layer ends is the
+/// end of its last batch, which a replay reaches: opened again, it is told
+/// whole and reads as written.
+#[test]
+fn a_freeze_after_a_failed_tail_was_ended_early_is_told_whole_after_a_stop() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    for index in 0..6u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    settle(&engine);
+    fail_syncs(&root, true);
+    engine.write_out();
+    fail_syncs(&root, false);
+    let since = Instant::now();
+    while stats(&engine, "v-0").end != 8 * MIB + 4096 {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the failed tail's segment is ended early"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    settle(&engine);
+    gated.hold();
+    drop(disk);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze, its end recorded on this worker's disk");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let _ = engine.stop_within(Duration::ZERO);
+    gated.fail();
+    assert!(engine.stop(), "the engine's threads have ended");
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm again");
+    let since = Instant::now();
+    while !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "the frozen layer is told whole"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(differing(&model, &disk), 0, "it reads as written");
+    drop(disk);
+    let _ = engine.stop();
+}

@@ -2642,12 +2642,26 @@ impl Layer {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Seals the layer and answers where it ends: the end of its last batch.
+    /// A log whose segment was ended early ([`end_failed_tail`]) sits at the
+    /// next segment's header with nothing there, and a replay reaches only
+    /// the last batch before it, so that is where it ends.
     pub fn seal(&self) -> u64 {
         let mut log = self.log();
         if log.phase == Phase::Live {
             log.phase = Phase::Sealing;
         }
-        log.end
+        let segment = self.store.segment_size();
+        let tail = self.store.ordinal(log.end);
+        match log.end % segment == BLOCK_U64 && tail > 0 {
+            true => log
+                .ends
+                .get(&(tail - 1))
+                .copied()
+                .filter(|last| !last.is_multiple_of(segment))
+                .unwrap_or(log.end),
+            false => log.end,
+        }
     }
 
     pub fn sealed(&self) {
@@ -3729,6 +3743,30 @@ fn soon(shared: &Shared, held: &Checkpoints) -> bool {
         .is_some_and(|apart| held.begun.is_some_and(|begun| begun.elapsed() < apart))
 }
 
+/// Ends the segment a live log ends in where its part of the copy failed a
+/// sync, as a batch that does not fit it ends it: the log goes on in the
+/// next segment, so the push passes the part once it has put what the part
+/// holds, and no checkpoint or give-back waits for writes to fill it. A
+/// quiet layer has its checkpoints back within an idle look. Whether it did.
+fn end_failed_tail(layer: &Layer, log: &mut Log, segment: u64) -> bool {
+    if !layer.store.sync_failed() || log.phase != Phase::Live || log.released || log.dropped {
+        return false;
+    }
+    let tail = layer.store.ordinal(log.end);
+    if log.ends.contains_key(&tail) || !layer.store.failed_parts().contains(&tail) {
+        return false;
+    }
+    tracing::warn!(layer = %layer.name, part = tail, end = log.end, "the segment this layer's log ends in is ended early, as its part of this worker's copy failed a sync: the log goes on in the next one, and the push passes the part once it has put it");
+    log.ends.insert(tail, log.end);
+    layer
+        .filled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(tail);
+    log.end = (u64::from(tail) + 1) * segment + BLOCK_U64;
+    true
+}
+
 /// The parts of `layer`'s copy that failed a sync and that the push has not
 /// passed whole yet; none when there are none.
 fn failed_ahead(shared: &Shared, layer: &Layer) -> Option<Vec<u32>> {
@@ -3906,6 +3944,9 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 }
                 if log.pushed.is_multiple_of(segment) {
                     log.pushed += BLOCK_U64;
+                    continue;
+                }
+                if end_failed_tail(layer, &mut log, segment) {
                     continue;
                 }
                 let ordinal = layer.store.ordinal(log.pushed);
