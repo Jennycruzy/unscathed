@@ -128,10 +128,12 @@ impl Api {
     /// arm64 worker with every interrupt controller it gives said, a GICv3
     /// for one that says none.
     fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
+        let state = self.state();
         members
             .into_iter()
             .map(|mut member| {
                 member.held = self.cluster.held_by(member_name(&member));
+                member.holding = virtax_cluster::apply::holding(&state, member_name(&member));
                 gives_said(&mut member);
                 member
             })

@@ -1428,6 +1428,41 @@ fn settle_drains(state: &mut State) {
 /// it holds no disk but those it said lost, and no machine that moved from
 /// it is still on its way (until the machine runs where it went, its move may
 /// be undone back to it).
+/// From the fourteenth rules, what the drain of `worker`, a member that is
+/// draining, still waits for: the disks it holds and has not let go, but
+/// one it said lost, and the machines moved from it still on their way, each
+/// in id order. None for any other member, and below the fourteenth rules.
+pub fn holding(state: &State, worker: &str) -> Option<proto::Holding> {
+    let worker = String::from(worker);
+    let member = state.table::<Members>().get(&worker)?;
+    if !crate::rules::fourteenth(state)
+        || !crate::state::is_worker(member)
+        || member.membership() != proto::Membership::Draining
+    {
+        return None;
+    }
+    let mut disks: Vec<String> = state
+        .table::<Volumes>()
+        .on::<VolumeByHolder>(&worker)
+        .filter(|volume| volume.lost.as_ref() != Some(&worker))
+        .map(|volume| volume.name.clone())
+        .collect();
+    disks.sort();
+    let mut arriving: Vec<String> = state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| {
+            machine
+                .arriving
+                .as_ref()
+                .is_some_and(|arriving| arriving.from == worker)
+        })
+        .map(|machine| machine.id.clone())
+        .collect();
+    arriving.sort();
+    Some(proto::Holding { disks, arriving })
+}
+
 fn lets_nothing_go(state: &State, worker: &String) -> bool {
     // A disk the worker said lost it can never let go: it does not hold the
     // drain, and the worker does not leave while it holds it.

@@ -94,6 +94,16 @@ message Member {
   // From rules 8: what the member's host has, as it last said; a worker
   // that has not said is x86-64.
   optional virtax.machine.Has has = 23;
+  // From rules 14, for a worker that is draining: what its drain still
+  // waits for, worked out by control when it answers; never in the record.
+  optional Holding holding = 24;
+}
+
+message Holding {
+  // The disks the worker holds and has not let go, but one it said lost.
+  repeated string disks = 1;
+  // The machines moved from it that are still on their way.
+  repeated string arriving = 2;
 }
 
 message WorkerPool {
