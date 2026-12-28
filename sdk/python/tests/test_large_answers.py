@@ -26,3 +26,23 @@ def test_a_list_past_64_mib_is_read_whole() -> None:
     with serving() as (fake, at), virtax.Client(at) as client:
         fake.answer("virtax.control.machine.Machine/List", answer)
         assert len(client.machine.list()) == count
+
+
+def test_a_message_past_what_a_side_reads_is_exhausted() -> None:
+    """gRPC gives a message past what a side reads as OUT_OF_RANGE, which the control API itself never sends: it is
+    exhausted, as in every SDK."""
+    import grpc
+
+    from .fake import Failing, serving
+
+    with serving() as (fake, at), virtax.Client(at) as client:
+        fake.answer(
+            "virtax.control.machine.Machine/List",
+            Failing(grpc.StatusCode.OUT_OF_RANGE, "Received message larger than max (4194305 vs. 4194304)"),
+        )
+        try:
+            client.machine.list()
+        except virtax.Exhausted:
+            pass
+        else:
+            raise AssertionError("an answer past what is read")

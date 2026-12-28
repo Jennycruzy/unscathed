@@ -30,3 +30,21 @@ test("a list past 4 MiB is read whole", async () => {
   const listed = await client.machine.list();
   expect(listed.length).toBe(count);
 });
+
+test("a message past what a side reads is exhausted, as in every SDK", async () => {
+  // gRPC gives a message past what a side reads as OUT_OF_RANGE, which the control API itself never sends.
+  const grpc = await import("@grpc/grpc-js");
+  cluster = await control({
+    handlers: {
+      "Machine.List": () => {
+        throw Object.assign(new Error("Received message larger than max (4194305 vs 4194304)"), { code: grpc.status.OUT_OF_RANGE, details: "Received message larger than max (4194305 vs 4194304)", metadata: new grpc.Metadata() });
+      },
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const refused = await client.machine.list().then(
+    () => undefined,
+    (error: unknown) => (error as { failure?: { class?: string } }).failure?.class,
+  );
+  expect(refused).toBe("exhausted");
+});
