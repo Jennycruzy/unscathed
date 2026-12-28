@@ -6173,28 +6173,33 @@ fn write_whole_map(
     Ok((places, end, extents.len()))
 }
 
-/// For a test: the frozen layers, by the start of their names, whose whole
-/// map is not written, in any engine of this process: they stay sealed in
-/// the pool, not whole, across a stop and the start after it.
+/// For a test: the dirs under which frozen layers' whole maps are not
+/// written, in any engine of this process: those layers stay sealed in the
+/// pool, not whole, across a stop and the start after it. By dir, so that
+/// one test's hold reaches no other test's layers.
 #[cfg(feature = "testing")]
-static WHOLE_HELD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static WHOLE_HELD: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(feature = "testing")]
-fn whole_held(name: &str) -> bool {
+fn whole_held(dir: &std::path::Path) -> bool {
     WHOLE_HELD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|prefix| name.starts_with(prefix.as_str()))
+        .iter()
+        .any(|root| dir.starts_with(root))
 }
 
-/// Holds back the whole map of every frozen layer whose name begins with
-/// `prefix`, in every engine of this process, for a test; None for none.
+/// Holds back, while `held`, the whole map of every frozen layer whose copy
+/// lies under `root` (a test's own dir), in every engine of this process.
 #[cfg(feature = "testing")]
-pub fn hold_whole_of(prefix: Option<&str>) {
-    *WHOLE_HELD
+pub fn hold_whole_under(root: &std::path::Path, held: bool) {
+    let mut roots = WHOLE_HELD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = prefix.map(str::to_owned);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    roots.retain(|kept| kept != root);
+    if held {
+        roots.push(root.to_path_buf());
+    }
 }
 
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
@@ -6206,7 +6211,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
         return Ok(());
     }
     #[cfg(feature = "testing")]
-    if whole_held(layer.name.as_str()) {
+    if whole_held(layer.store.dir()) {
         return Ok(());
     }
     // Whole in the pool once its map is written there: a power loss costs

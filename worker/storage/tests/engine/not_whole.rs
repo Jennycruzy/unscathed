@@ -546,7 +546,7 @@ fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
     settle(&engine);
     // Frozen, and kept sealed in the pool across the stop and the start
     // after it: its whole map held back until the warm below.
-    virtax_storage::engine::hold_whole_of(Some("v-0"));
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
     engine.freeze(&v(), LayerName::from("v-1")).expect("frozen");
     let places: BTreeMap<u32, u64> = engine
         .log_places(&LayerName::from("v-0"))
@@ -573,7 +573,7 @@ fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
     let again = place.worker("worker-0");
     again.asking_again_at_most(Duration::from_secs(1));
     let opened = again.warm(&v());
-    virtax_storage::engine::hold_whole_of(None);
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
     // The power goes once the open has let the held copy go: what is kept
     // of it must be safe already.
     let loss = virtax_storage::durable::PowerLoss::cut(&root);
@@ -604,4 +604,71 @@ fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
             "{name} is the copy's part {ordinal} as it was, after a power loss"
         );
     }
+}
+
+/// As above on a bucket, the first piece of the pool's last segment hidden
+/// for a few reads, not lost (a store that answers an object it has as not
+/// there a while): the warm asks again while the pool's patience lasts, and
+/// opens the layer whole, reading as written, nothing of the copy kept aside.
+#[test]
+fn a_frozen_copy_the_pool_hides_a_piece_of_is_read_whole_once_it_shows() {
+    let (place, objects) = Place::small_on_memory(false);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&v()).expect("warm");
+    let mut model = Model::new(SIZE);
+    for round in 0..14u64 {
+        model.write(&disk, (round % 8) * MIB, &pattern(round + 1, MIB as usize));
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
+    engine.freeze(&v(), LayerName::from("v-1")).expect("frozen");
+    let places: BTreeMap<u32, u64> = engine
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .map(|(ordinal, _, at)| (ordinal, at))
+        .collect();
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let last = *places.keys().next_back().expect("a last segment");
+    let dir = place.dir.path().join("worker-0/layers/v-0");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join((last - 1).to_string()))
+        .expect("the part before the last")
+        .set_len(SEGMENT / 2)
+        .expect("cut to half");
+    // The last segment's first piece hidden for its next reads.
+    let key = format!("test/pool-a/{:08x}/00", places[&last] / SEGMENT);
+    assert!(objects.piece(&key).is_some(), "the piece {key} is there");
+    objects.missing_reads_next_at(&key, 2);
+    let again = place.worker("worker-0");
+    again.asking_again_at_most(Duration::from_secs(1));
+    let disk = again.warm(&v()).expect("opened once the piece shows");
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
+    model.check(&disk);
+    let kept = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".past-the-end")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(kept, 0, "nothing kept aside: the read was whole");
+    drop(disk);
+    let _ = again.stop();
 }
