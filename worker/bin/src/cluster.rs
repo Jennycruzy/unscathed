@@ -122,6 +122,14 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The layers of memory this worker holds places for that nothing of the
+    /// record refers to: no machine's regions, no point and no other layer
+    /// name them, so no one is to finish them. Their places are given back
+    /// once nothing here can still write them.
+    fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+        Vec::new()
+    }
+
     /// Whether some row of the agreed record refers to `layer`: a layer none
     /// refers to is no one's to finish. Taken as referred to where it is not
     /// known.
@@ -571,6 +579,18 @@ impl Local {
         self.rules.store(11, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Has the cluster at `rules` from now on.
+    #[cfg(test)]
+    pub fn at_rules(&self, rules: u32) {
+        self.rules.store(rules, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the cluster at the fourteenth rules from now on.
+    #[cfg(test)]
+    pub fn at_the_fourteenth_rules(&self) {
+        self.rules.store(14, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Has this worker's view keep `volume`'s chain as `frozen` under
     /// `live`, whatever the record applies, until [`Local::caught_up`].
     #[cfg(test)]
@@ -742,7 +762,10 @@ impl Local {
     /// Why the cluster takes `change` from no worker but another: a report of
     /// a machine the cluster has on a worker, from a worker it is neither on
     /// nor moving to, as the cluster's own apply refuses it (NotItsWorker).
+    /// From the fourteenth rules, as the record takes it, the worker a
+    /// machine arrives from says why the machine waits.
     fn not_its_worker(&self, change: &Change) -> Option<String> {
+        let fourteenth = self.rules() >= 14;
         let machine = match change {
             Change::Transition { machine, .. }
             | Change::Regions { machine, .. }
@@ -755,6 +778,12 @@ impl Local {
         let state = self.state.lock().expect("the state is not poisoned");
         let placed = state.machines.get(machine)?;
         let on = placed.on.as_ref()?;
+        if fourteenth
+            && matches!(change, Change::Waiting { .. })
+            && placed.arriving.as_ref() == Some(&self.node)
+        {
+            return None;
+        }
         (*on != self.node && placed.moving.as_ref() != Some(&self.node)).then(|| {
             format!(
                 "machine {machine} is on {on}, not on {}, nor moving to it: its worker reports it",
@@ -808,6 +837,34 @@ impl Cluster for Local {
             }
             AnyLayer::Memory(_) | AnyLayer::State(_) => true,
         }
+    }
+
+    #[cfg(test)]
+    fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+        let state = self.state();
+        let named: std::collections::BTreeSet<&crate::names::MemoryLayerName> = state
+            .machines
+            .values()
+            .flat_map(|machine| &machine.regions)
+            .chain(
+                state
+                    .points
+                    .values()
+                    .filter_map(|point| point.taken.as_ref())
+                    .flat_map(|taken| &taken.memory),
+            )
+            .flat_map(|region| &region.layers)
+            .collect();
+        state
+            .memory
+            .iter()
+            .filter(|(name, layer)| {
+                !layer.whole
+                    && !named.contains(name)
+                    && layer.segments.iter().any(|placed| placed.by == self.node)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     #[cfg(test)]

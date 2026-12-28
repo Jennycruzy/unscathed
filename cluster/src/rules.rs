@@ -164,8 +164,11 @@ pub fn twelfth_number(rules: u32) -> bool {
 /// from), and a drain says the same of a machine it cannot move. On a worker
 /// that puts no memory away, placement gives a machine its own memory and
 /// every layer of memory under it, a layer several machines there have under
-/// them once (`apply::place`). The raise to them repairs nothing, and moves
-/// or stops nothing already placed.
+/// them once (`apply::place`). A disk in doubt is put to no new use
+/// ([`DOUBT_HELD`]): no machine is made with it, it is plugged into none, and
+/// no machine that has it is captured. The raise to them repairs nothing, and
+/// moves, stops or touches nothing already placed: a machine over a disk in
+/// doubt runs on.
 pub const THIRTEENTH: u32 = 13;
 
 /// Whether `state` applies changes by the thirteenth rules or newer.
@@ -176,6 +179,67 @@ pub fn thirteenth(state: &crate::state::State) -> bool {
 /// [`thirteenth`] for a number of rules that no state holds yet.
 pub fn thirteenth_number(rules: u32) -> bool {
     rules >= THIRTEENTH
+}
+
+/// The number of the rules from which a disk in doubt is put to no new use:
+/// no machine is made with it, nor from a point that is doubtful or one of
+/// whose disks is; it is plugged into none; and no machine that has it is
+/// captured; as a copy and a start were refused from the fifth. A machine
+/// that has such a disk already is not touched: it runs on, moves, and is
+/// hibernated and woken as before, so that the raise takes no running
+/// machine away.
+pub const DOUBT_HELD: u32 = THIRTEENTH;
+
+/// Whether `state` applies changes by the [`DOUBT_HELD`] rules or newer.
+pub fn doubt_held(state: &crate::state::State) -> bool {
+    doubt_held_number(crate::rules_of(state))
+}
+
+/// [`doubt_held`] for a number of rules that no state holds yet.
+pub fn doubt_held_number(rules: u32) -> bool {
+    rules >= DOUBT_HELD
+}
+
+/// The number of the fourteenth rules: a draining worker is drained only
+/// once no machine is on it, it holds no disk it has not let go, and no
+/// machine that moved from it is still on its way; a disk it said lost does
+/// not hold its drain, since it can never let such a disk go; a worker that
+/// is dead is drained once no machine is on it, as before. A worker that still holds a
+/// disk does not leave, and is told which disks; a dead one leaves, and the
+/// disks it held are said lost by it and stay held by it, never nobody's. A
+/// node that leaves holds no address, nor again whatever it says: the
+/// hosts' records are made again without it, a gateway on it names no
+/// holder, and another node's configuration may name it; until one does, a
+/// certificate of a host on it is not renewed over HTTP. A pinned point
+/// that carries another keeps that one's memory and state
+/// (`apply::pin::layers_of`). A pin standing at the raise grows by them with
+/// no room asked, since room is judged only at a pin change: where it does
+/// not fit it shows as waiting and short, and the next pin change to that
+/// worker counts the larger set and may be refused NoRoomToPin, until a
+/// caller unpins or frees room. At the raise, addresses held by a node that
+/// is no member are held by none: one that left before it, or one that never
+/// joined (a known control node keeps what it holds), and such a node's DNS
+/// listener goes; the zones' name servers, the hosts' records and the
+/// gateways on them are made again. The raise refuses nothing, and repairs
+/// nothing else: a worker drained before it stays drained. From them too
+/// an ingress node opens each API connection it copies to a control node
+/// with a header naming its caller, vouched for with the node key, which a
+/// control node of an older build could not read. A certificate keeps the
+/// values its proving over DNS put in place, and the end of its proving or
+/// its removal takes from the records only the values no other certificate
+/// keeps: two certificates proven at once under one name (a name and the
+/// wildcard under it) each leave the other's, and the record goes with the
+/// last value.
+pub const FOURTEENTH: u32 = 14;
+
+/// Whether `state` applies changes by the fourteenth rules or newer.
+pub fn fourteenth(state: &crate::state::State) -> bool {
+    fourteenth_number(crate::rules_of(state))
+}
+
+/// [`fourteenth`] for a number of rules that no state holds yet.
+pub fn fourteenth_number(rules: u32) -> bool {
+    rules >= FOURTEENTH
 }
 
 /// Whether a node whose build said `applies` can apply `rules`: one that
