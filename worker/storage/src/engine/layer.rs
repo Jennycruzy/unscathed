@@ -5134,16 +5134,34 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
         }
         return Ok(None);
     }
-    for (at, segment) in wanted.iter().zip(lent) {
-        let place = taken(shared, &layer.name, segment, SegmentKind::Log, *at)?;
-        layer.store.set_place(*at, place);
+    // Each place made the layer's is owed as it is made: one whose header
+    // the pool refuses is given back by `taken`, and so is the rest of the
+    // loan, so that no place is left held for the layer with nothing here
+    // that knows of it.
+    let mut lent = lent.into_iter();
+    for at in &wanted {
+        let Some(segment) = lent.next() else { break };
+        match taken(shared, &layer.name, segment, SegmentKind::Log, *at) {
+            Ok(place) => {
+                layer.store.set_place(*at, place);
+                layer.owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                layer
+                    .borrowed
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            Err(error) => {
+                let rest: Vec<_> = lent.map(|segment| (segment.on, segment.at)).collect();
+                if !rest.is_empty() {
+                    tracing::info!(layer = %layer.name, given_back = rest.len(), "the rest of a loan one of whose places was not made the layer's is given back");
+                    shared.tell(Told::GivenBack {
+                        layer: any,
+                        segments: rest,
+                    });
+                }
+                return Err(error);
+            }
+        }
     }
-    layer
-        .owed
-        .fetch_add(u64::from(count), std::sync::atomic::Ordering::AcqRel);
-    layer
-        .borrowed
-        .fetch_add(u64::from(count), std::sync::atomic::Ordering::AcqRel);
     *layer
         .unlent
         .lock()
