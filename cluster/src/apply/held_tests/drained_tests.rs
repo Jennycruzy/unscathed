@@ -1,0 +1,221 @@
+//! From the fourteenth rules a draining worker is drained only once it holds
+//! no disk it has not let go and no machine that moved from it is on its
+//! way; a worker that holds a disk does not leave, and a
+//! dead one leaves with its disks said lost by it. Below them a worker is
+//! drained once no machine is on it, and its leave lets its disks go.
+
+use super::*;
+
+/// A cluster at `rules` with workers w1 and w2, each applying every rules
+/// this build does.
+fn at(rules: u32) -> State {
+    let mut state = State::from(proto::State {
+        rules,
+        ..Default::default()
+    });
+    for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from(name),
+                at: String::from(at),
+                kind: proto::NodeKind::Worker as i32,
+                applies: Some(crate::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
+            })),
+        ));
+    }
+    done::<model::Network>(apply(
+        &mut state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n1"),
+            ..Default::default()
+        })),
+    ));
+    state
+}
+
+/// m1 on w1 over disk d1, run and then stopped there: w1 still holds d1.
+fn stopped_on_w1(rules: u32) -> State {
+    let mut state = at(rules);
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    let on = held::machine(&state, 0).on.clone();
+    assert_eq!(on.as_deref(), Some("w1"), "at rules {rules}");
+    transition(&mut state, "m1", Phase::Running);
+    stop(&mut state, "m1");
+    transition(&mut state, "m1", Phase::Stopped);
+    assert_eq!(
+        held(&state, "d1").as_deref(),
+        Some("w1"),
+        "at rules {rules}"
+    );
+    state
+}
+
+fn membership(state: &State, node: &str) -> proto::Membership {
+    state
+        .table::<Members>()
+        .get(&String::from(node))
+        .expect("a member")
+        .membership()
+}
+
+fn drain(state: &mut State, node: &str) {
+    done::<proto::Member>(apply(
+        state,
+        change(Change::Drain(proto::DrainNode {
+            node: String::from(node),
+        })),
+    ));
+}
+
+fn leave(state: &mut State, node: &str) -> Outcome {
+    apply(
+        state,
+        change(Change::Leave(proto::LeaveNode {
+            node: String::from(node),
+        })),
+    )
+}
+
+fn not_drained(outcome: Outcome) -> proto::NotDrained {
+    match outcome {
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.detail_type, "virtax.cluster.NotDrained");
+            refusal.decode().expect("a NotDrained")
+        }
+        Outcome::Done(_) => panic!("the worker left"),
+    }
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_worker_is_drained_only_once_it_has_let_its_disks_go() {
+    let mut state = stopped_on_w1(13);
+    drain(&mut state, "w1");
+    assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+    done::<proto::Left>(leave(&mut state, "w1"));
+    assert_eq!(held(&state, "d1"), None, "below them its leave lets d1 go");
+
+    let mut state = stopped_on_w1(14);
+    drain(&mut state, "w1");
+    assert_eq!(
+        membership(&state, "w1"),
+        proto::Membership::Draining,
+        "w1 still holds d1"
+    );
+    let refused = not_drained(leave(&mut state, "w1"));
+    assert_eq!(refused.node, "w1");
+    dropped(&mut state, "w1", "d1");
+    assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+    done::<proto::Left>(leave(&mut state, "w1"));
+    assert_eq!(held(&state, "d1"), None);
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_worker_that_holds_a_disk_does_not_leave() {
+    let mut state = stopped_on_w1(14);
+    // Drained as the thirteenth rules had it, before the raise: it stays
+    // drained, and does not leave while it holds d1.
+    state.update::<Members, _>(&String::from("w1"), |member| {
+        member.set_membership(proto::Membership::Drained);
+    });
+    let refused = not_drained(leave(&mut state, "w1"));
+    assert_eq!(refused.node, "w1");
+    assert_eq!(held(&state, "d1").as_deref(), Some("w1"));
+    dropped(&mut state, "w1", "d1");
+    done::<proto::Left>(leave(&mut state, "w1"));
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_dead_worker_leaves_with_its_disks_said_lost_by_it() {
+    for rules in [13, 14] {
+        let mut state = stopped_on_w1(rules);
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Health(proto::FoundHealth {
+                node: String::from("w1"),
+                found: proto::Found::Dead as i32,
+            })),
+        ));
+        drain(&mut state, "w1");
+        assert_eq!(
+            membership(&state, "w1"),
+            proto::Membership::Drained,
+            "at rules {rules}"
+        );
+        done::<proto::Left>(leave(&mut state, "w1"));
+        let start = apply(
+            &mut state,
+            change(Change::StartMachine(proto::StartMachine {
+                machine: String::from("m1"),
+                on: String::new(),
+            })),
+        );
+        match rules {
+            13 => {
+                assert_eq!(held(&state, "d1"), None);
+                assert!(matches!(start, Outcome::Done(_)), "{start:?}");
+                assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w2"));
+            }
+            _ => {
+                assert_eq!(
+                    held(&state, "d1").as_deref(),
+                    Some("w1"),
+                    "held by it for good"
+                );
+                let lost = lost::lost(&state, "d1").expect("said lost");
+                assert_eq!(lost.worker, "w1");
+                let Outcome::Refused(refusal) = start else {
+                    panic!("a machine over a lost disk started: {start:?}");
+                };
+                assert_eq!(refusal.detail_type, "virtax.machine.DiskLost");
+                assert_eq!(held::machine(&state, 0).on, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_worker_is_drained_only_once_no_machine_that_moved_from_it_is_on_its_way()
+ {
+    for (rules, at_once) in [(13, true), (14, false)] {
+        let mut state = at(rules);
+        disk(&mut state, "d1");
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        // Switched from w1 to w2, and not yet run there.
+        state.update::<Machines, _>(&String::from("m1"), |machine| {
+            machine.on = Some(String::from("w2"));
+            machine.arriving = Some(proto::Arriving {
+                from: String::from("w1"),
+            });
+        });
+        state.update::<Volumes, _>(&String::from("d1"), |volume| {
+            volume.open = Some(String::from("w2"));
+            volume.held = Some(String::from("w2"));
+        });
+        drain(&mut state, "w1");
+        assert_eq!(
+            membership(&state, "w1") == proto::Membership::Drained,
+            at_once,
+            "at rules {rules}"
+        );
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Running as i32,
+                on: String::from("w2"),
+            }),
+        ));
+        assert_eq!(held::machine(&state, 0).arriving, None, "at rules {rules}");
+        assert_eq!(
+            membership(&state, "w1"),
+            proto::Membership::Drained,
+            "at rules {rules}: once the machine runs where it went"
+        );
+    }
+}

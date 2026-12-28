@@ -1317,18 +1317,32 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     if is_worker(member) && member.membership() != proto::Membership::Drained {
         return Err(proto::NotDrained { node: change.node }.into());
     }
-    state.delete::<Members>(&change.node);
-    state.delete::<Pools>(&change.node);
-    if crate::rules::ninth(state) {
-        pin::worker_left(state, &change.node);
-    }
+    let dead = member.health() == proto::Health::Dead;
     let held: Vec<String> = state
         .table::<Volumes>()
         .on::<VolumeByHolder>(&change.node)
         .map(|volume| volume.name.clone())
         .collect();
+    // From the fourteenth rules a worker that holds a disk it has not let go
+    // does not leave; a dead one leaves, and what it held is said lost by it
+    // and stays held by it: a disk is never left nobody's with writes only
+    // that worker had.
+    let fourteenth = crate::rules::fourteenth(state);
+    if fourteenth && !held.is_empty() && !dead {
+        return Err(proto::NotDrained { node: change.node }.into());
+    }
+    state.delete::<Members>(&change.node);
+    state.delete::<Pools>(&change.node);
+    if crate::rules::ninth(state) {
+        pin::worker_left(state, &change.node);
+    }
     for name in held {
-        state.update::<Volumes, _>(&String::from(&name), |volume| volume.held = None);
+        match fourteenth {
+            true => lost::mark(state, &name, Some(change.node.clone())),
+            false => {
+                state.update::<Volumes, _>(&String::from(&name), |volume| volume.held = None);
+            }
+        }
     }
     state.delete::<crate::state::ReportedUpTo>(&change.node);
     if state.table::<Listeners>().get(&change.node).is_some() {
@@ -1359,11 +1373,21 @@ fn settle_drains(state: &mut State) {
         return;
     }
     let machines = state.table::<Machines>();
+    let fourteenth = crate::rules::fourteenth(state);
     let drained: Vec<String> = state
         .table::<Members>()
         .on::<crate::state::MemberByMembership>(&draining)
+        .filter(|member| {
+            let Some(name) = member_name(member) else {
+                return false;
+            };
+            let name = String::from(name);
+            machines.count::<MachineOn>(&name) == 0
+                && (!fourteenth
+                    || member.health() == proto::Health::Dead
+                    || lets_nothing_go(state, &name))
+        })
         .filter_map(member_name)
-        .filter(|name| machines.count::<MachineOn>(&String::from(*name)) == 0)
         .map(String::from)
         .collect();
     for node in drained {
@@ -1371,6 +1395,19 @@ fn settle_drains(state: &mut State) {
             member.set_membership(proto::Membership::Drained);
         });
     }
+}
+
+/// From the fourteenth rules, whether `worker` has nothing left to let go:
+/// it holds no disk, and no machine that moved from it is still on its way
+/// (until the machine runs where it went, its move may be undone back to it).
+fn lets_nothing_go(state: &State, worker: &String) -> bool {
+    state.table::<Volumes>().count::<VolumeByHolder>(worker) == 0
+        && !state.table::<Machines>().in_order().any(|machine| {
+            machine
+                .arriving
+                .as_ref()
+                .is_some_and(|arriving| &arriving.from == worker)
+        })
 }
 
 /// Every node that answers DNS, in blob order: what refreshing the name
@@ -2668,10 +2705,16 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
                 .collect()
         })
         .unwrap_or_default();
+    let holder = volume(state, &change.disk).and_then(|volume| volume.held.clone());
     state.delete::<Disks>(&change.disk);
     state.delete::<Volumes>(&change.disk);
     state.delete::<crate::state::Makings>(&change.disk);
     pool::release(state, &layers, release);
+    // From the fourteenth rules a draining worker that held only this disk
+    // is drained once it is gone.
+    if crate::rules::fourteenth(state) && holder.is_some() {
+        settle_drains(state);
+    }
     Ok(removed(change.disk))
 }
 
@@ -3838,6 +3881,11 @@ fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
         }
     }
     record_never_written(state, &let_go);
+    // From the fourteenth rules a draining worker is drained only once it
+    // holds no disk: the one it let go may have been its last.
+    if crate::rules::fourteenth(state) && !let_go.is_empty() {
+        settle_drains(state);
+    }
     noted()
 }
 

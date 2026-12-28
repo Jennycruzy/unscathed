@@ -359,3 +359,6 @@ mod lost_tests;
 
 #[cfg(test)]
 mod run_ended_tests;
+
+#[cfg(test)]
+mod drained_tests;
