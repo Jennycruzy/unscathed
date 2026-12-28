@@ -2421,6 +2421,8 @@ impl Engine {
                 .body_within(held)
                 .filter(|len| u64::try_from(*len).is_ok_and(|len| len <= body_at_most))
                 .map(|len| {
+                    // As long as its head says: written there.
+                    layout.note_written(&found.map, BLOCK_U64, len as u64);
                     let mut body = vec![0; len];
                     layout.read(&found.map, BLOCK_U64, &mut body).map(|()| body)
                 }),
@@ -2466,6 +2468,7 @@ impl Engine {
                     tracing::info!(layer = %name, extents = header.extents, "a frozen layer's map claims more than its places in the pool hold: it is not whole there");
                     return Ok(None);
                 };
+                layout.note_written(&found.map, BLOCK_U64, len as u64);
                 let mut body = vec![0; len];
                 layout.read(&found.map, BLOCK_U64, &mut body).map(|()| body)
             }

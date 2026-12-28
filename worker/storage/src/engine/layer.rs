@@ -739,12 +739,39 @@ pub struct Replayed {
     pub from: u64,
 }
 
+/// Tells the pools of `store`'s log that the bytes `map` names below
+/// `pushed` are written there: what a read of the layer, or a fetch of it
+/// into this worker's copy, reads, so that neither ever takes an object
+/// found missing as zeros. Bytes not pushed yet are not in the pool and are
+/// left as they are.
+fn noted_written(store: &LayerStore, map: &ExtentMap, pushed: u64) {
+    let segment = store.segment_size();
+    for extent in map.extents() {
+        let Some(mut at) = extent.place else {
+            continue;
+        };
+        let end = at
+            .saturating_add(extent.sectors.saturating_mul(512))
+            .min(pushed);
+        while at < end {
+            let ordinal = u32::try_from(at / segment).unwrap_or(u32::MAX);
+            let within = at % segment;
+            let len = (segment - within).min(end - at);
+            if let Some(place) = store.place(ordinal) {
+                place.pool.written(place.at + within, len);
+            }
+            at += len;
+        }
+    }
+}
+
 impl Layer {
     pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
         // Written back from where the log ends as it is opened: what it
         // holds already is no write of this run.
         let opened_at = log.end;
         map.count_in(store.segment_size());
+        noted_written(&store, &map, log.pushed);
         Arc::new(Self {
             tag: tag(name.as_str()),
             name,
@@ -3446,7 +3473,13 @@ pub fn newest_checkpoint(
             layer_tag,
             slot as u8,
             layout.held(places),
-            |from, into| read_slot(layout, places, from, into),
+            |from, into| {
+                // Past its head, as long as the head says: written there.
+                if from >= BLOCK_U64 {
+                    layout.note_written(places, from, into.len() as u64);
+                }
+                read_slot(layout, places, from, into)
+            },
         )?);
     }
     Ok(found.into_iter().max_by_key(|checkpoint| checkpoint.seq))

@@ -11675,3 +11675,52 @@ fn a_held_segment_with_no_header_but_a_batch_behind_it_fails_the_open() {
         );
     }
 }
+
+/// A frozen layer read on a worker that has none of it, a piece of its log
+/// found missing once by the read that fetches it: the read gets what the
+/// layer holds once the piece is there, never zeros. On a bucket held in
+/// memory, appending and not.
+#[test]
+fn a_read_of_a_frozen_layer_never_takes_a_piece_found_missing_as_zeros() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let size = 8 * MIB;
+        place.record.put("v", size, &[], Some("v-0"), None);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        let data = pattern(7, (3 * MIB) as usize);
+        disk.write(0, &data).expect("a write");
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        let at = 2 * MIB as usize;
+        let piece = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects.piece(key).is_some_and(|piece| {
+                    piece
+                        .windows(4096)
+                        .any(|window| window == &data[at..at + 4096])
+                })
+            })
+            .expect("the log's piece with those bytes");
+        place.record.put("frozen", size, &["v-0"], None, None);
+        let other = place.worker("worker-1");
+        let frozen = other
+            .warm(&VolumeName::from("frozen"))
+            .expect("warm the frozen volume");
+        objects.missing_reads_next_at(&piece, 1);
+        let mut read = vec![0; 4096];
+        frozen.read(at as u64, &mut read).expect("a read");
+        assert!(
+            read == data[at..at + 4096],
+            "the layer's bytes, not zeros (appending: {appending})"
+        );
+    }
+}
