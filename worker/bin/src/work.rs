@@ -5672,6 +5672,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .flat_map(|(_, machine)| machine.disks.iter().map(|disk| disk.volume.clone()))
                 .collect(),
         };
+        // A machine the record has here, moving to another worker, holds its
+        // disks here until the move is called off or agreed, with or without
+        // a vmm: one let go for its switch is the switch's to give up or take
+        // back, never an idle volume's to drop.
+        let moving_away: Vec<VolumeName> = state
+            .machines
+            .values()
+            .filter(|machine| {
+                machine.on.as_ref() == Some(&node)
+                    && machine.moving.as_ref().is_some_and(|to| *to != node)
+            })
+            .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .collect();
         self.slots
             .iter()
             .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
@@ -5685,6 +5698,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .map(|disk| disk.volume.clone())
             })
             .chain(unknown)
+            .chain(moving_away)
             .collect()
     }
 
@@ -11306,7 +11320,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let disks_ready = match taken_over {
             true => self.take_over_disks(&volumes).await,
-            false => match self.give_up_let_go(id, &volumes).await {
+            false => match self.give_up_let_go(id, wanted, &volumes).await {
                 Ok(()) => {
                     self.warm_as(id, &wanted.disks, wanted.arriving.is_some())
                         .await

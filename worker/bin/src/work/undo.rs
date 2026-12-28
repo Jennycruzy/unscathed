@@ -44,7 +44,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.give_up_let_go(id, &volumes).await
+        self.give_up_let_go(id, wanted, &volumes).await
     }
 
     /// Gives up each of `volumes` that the storage server here still holds
@@ -55,9 +55,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// holds. The GiveUp is ordered before the start's Warm, and a storage
     /// server takes one volume's orders in turn, so a give-up whose answer
     /// does not come in time still goes before it.
+    ///
+    /// Nothing is given up while the record still has the machine moving to
+    /// another worker: a copy of its switch may still be agreed, and the
+    /// other worker would then go on from where the disk was let go, past
+    /// whatever a run here wrote. The start waits until the move is called
+    /// off, as a released disk's writes would.
     pub(super) async fn give_up_let_go(
         &self,
         id: &MachineId,
+        wanted: &Machine,
         volumes: &[VolumeName],
     ) -> anyhow::Result<()> {
         self.until_heard(
@@ -76,6 +83,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         });
         if released.is_empty() {
             return Ok(());
+        }
+        let node = self.node();
+        if let Some(to) = wanted.moving.as_ref().filter(|to| **to != node) {
+            anyhow::bail!(
+                "its disks are let go here for its move to {to}, which the cluster has not called off: it starts here once it has"
+            );
         }
         self.give_up_disks(&released).await?;
         tracing::info!(%id, disks = released.len(), "the disks the storage server here held let go are given up before the machine is started here: it opens what the cluster has of them");

@@ -1099,6 +1099,72 @@ async fn a_disk_let_go_here_of_a_machine_whose_vmm_ended_is_given_up_before_its_
     let_go_with_no_vmm_is_given_up_at_the_start("let-go-ended", Phase::Running).await;
 }
 
+/// While the record still has the machine moving to another worker, a disk
+/// let go here for that move is not given up and the machine does not start:
+/// a copy of its switch may still be agreed. Once the move is called off, the
+/// disk is given up and the machine starts.
+#[tokio::test]
+async fn a_disk_let_go_for_a_move_not_called_off_is_kept_and_the_start_waits() {
+    let machine = "let-go-moving";
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    worker.stop().await;
+    let socket = held_at(&worker, machine).expect("a vmm holds the machine");
+    crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
+        .await
+        .expect("the vmm ends");
+    worker
+        .local
+        .change(|state| {
+            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            here.on = Some("worker-0".into());
+            here.moving = Some("worker-1".into());
+            here.wanted = Phase::Running;
+            here.phase = Phase::Running;
+        })
+        .unwrap();
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .released_on_connect
+        .push(format!("{machine}.root"));
+    worker.start();
+    for n in 0..4 {
+        worker.nudge(&format!("{machine}-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        given_up_disks(&worker, machine),
+        0,
+        "nothing is given up while the move is not called off"
+    );
+    assert_ne!(
+        worker.in_vmm(machine),
+        Some(i32::from(machine::Phase::Running)),
+        "nothing runs it here meanwhile"
+    );
+    worker
+        .local
+        .change(|state| {
+            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            here.moving = None;
+        })
+        .unwrap();
+    worker.nudge(&format!("{machine}-called-off")).await;
+    eventually("the machine runs once its move is called off", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        given_up_disks(&worker, machine),
+        1,
+        "then its disk is given up"
+    );
+    assert_eq!(resumed_disks(&worker, machine), 0);
+    worker.end().await;
+}
+
 /// The machine then starts as any does, in a vmm of its own.
 #[tokio::test]
 async fn a_machine_stopped_elsewhere_whose_old_vmm_is_ended_starts_as_any_does() {
