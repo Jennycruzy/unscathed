@@ -867,7 +867,23 @@ mod tests {
         let stable = |vm: &VmFd| {
             vm.get_clock().expect("the clock reads").flags & kvm_bindings::KVM_CLOCK_TSC_STABLE
         };
-        let was_stable = stable(&vm);
+        // KVM works out its masterclock when the clock is set, as the hold's
+        // end sets it: a new machine whose clock was never set reads 0 on
+        // every host. So the clock is set once first, and what it reads then
+        // says whether this host's KVM keeps a masterclock at all (its own
+        // clocksource the TSC).
+        let clock = vm.get_clock().expect("the clock reads");
+        vm.set_clock(&kvm_clock_data {
+            clock: clock.clock,
+            ..Default::default()
+        })
+        .expect("the clock is set");
+        let masterclock = stable(&vm) != 0;
+        if !masterclock {
+            crate::lacking::lacks(
+                "this host's KVM keeps no masterclock (its clocksource is not the TSC): that a hold leaves the clock stable is not tested here",
+            );
+        }
         let still = still(&vm, &held).expect("read");
         let khz = u64::from(vcpus[0].get_tsc_khz().expect("its rate"));
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -883,11 +899,13 @@ mod tests {
             second.abs_diff(first) < khz,
             "the processors' TSCs stay in step: {first} and {second}"
         );
-        assert_eq!(
-            stable(&vm),
-            was_stable,
-            "KVM's clock is as stable as before"
-        );
+        if masterclock {
+            assert_ne!(
+                stable(&vm),
+                0,
+                "on a host whose KVM keeps a masterclock, the clocks set back after a hold leave KVM's clock stable (KVM_CLOCK_TSC_STABLE)"
+            );
+        }
         for (vcpu, held) in vcpus.iter().zip(&still.processors) {
             let (now, was) = (tsc(vcpu), held.tsc);
             assert!(
