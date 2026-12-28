@@ -1,0 +1,196 @@
+//! A machine's connections kept with its hibernation, in the hibernation's
+//! own state, and put back at its wake as a move carries them.
+//!
+//! A vmm's state is its header ("virtax-s" and its version) and a protobuf
+//! message, which every vmm reads skipping the fields it does not know. The
+//! worker appends to it two fields of its own at tags no vmm uses: the
+//! machine's connections, in the form a move carries them in, and the wall
+//! time they were read at. A vmm of this build or the one before reads such a
+//! state as it reads one without them; the storage server keeps the bytes as
+//! they are given, and the cluster's record keeps nothing of them.
+
+use std::time::{Duration, SystemTime};
+
+use prost::Message;
+
+use crate::proto as wire;
+use crate::state::Saved;
+
+/// The head of a vmm's state: its mark and its version, before the message.
+const MARK: &[u8; 8] = b"virtax-s";
+const HEAD: usize = MARK.len() + 4;
+
+/// The worker's own fields, at tags far past any of the vmm's.
+#[derive(Clone, PartialEq, Message)]
+struct Kept {
+    #[prost(message, optional, tag = "1000")]
+    connections: Option<wire::Connections>,
+    /// Milliseconds since the Unix epoch, as the worker's wall clock said.
+    #[prost(uint64, tag = "1001")]
+    at_unix_ms: u64,
+}
+
+/// `state` with `connections` read at `at` kept in it; none when `state` is
+/// no vmm's state, or keeps connections already (they are never kept twice).
+pub fn with_connections(
+    state: &Saved,
+    connections: &virtax_network::Connections,
+    at: SystemTime,
+) -> Option<Saved> {
+    if !state.0.starts_with(MARK) || state.0.len() < HEAD || kept(state).is_some() {
+        return None;
+    }
+    let at_unix_ms = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .unwrap_or(0);
+    let mut bytes = state.0.clone();
+    Kept {
+        connections: Some(crate::peers::connections_to_wire(connections)),
+        at_unix_ms,
+    }
+    .encode(&mut bytes)
+    .expect("a Vec grows to hold the fields");
+    Some(Saved(bytes))
+}
+
+/// The connections kept in `state` and when they were read; none when it
+/// keeps none, as a state of a build before or of a capture never does.
+pub fn kept(state: &Saved) -> Option<(virtax_network::Connections, SystemTime)> {
+    let body = state.0.strip_prefix(MARK.as_slice())?.get(4..)?;
+    let found = Kept::decode(body).ok()?;
+    let connections = found.connections?;
+    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(found.at_unix_ms);
+    Some((crate::peers::connections_of(&connections), at))
+}
+
+/// `connections` as they are `slept` later, the machine having sent nothing
+/// meanwhile: each outside flow idle for that much longer, and a flow left on
+/// another worker with that much less of its time; one whose time ran out is
+/// not among them. A public flow has no time of its own on a worker, as while
+/// the machine is awake, and is kept whatever the sleep.
+pub fn aged(
+    connections: virtax_network::Connections,
+    slept: Duration,
+    lasts: Duration,
+) -> virtax_network::Connections {
+    let outside = connections
+        .outside
+        .into_iter()
+        .filter_map(|mut flow| {
+            flow.idle = flow.idle.saturating_add(slept);
+            if flow.idle >= lasts {
+                return None;
+            }
+            if let Some(left) = flow.left {
+                flow.left = Some(left.checked_sub(slept).filter(|left| !left.is_zero())?);
+            }
+            Some(flow)
+        })
+        .collect();
+    virtax_network::Connections {
+        public: connections.public,
+        outside,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use super::*;
+
+    fn flow(other_port: u16) -> virtax_network::Flow {
+        virtax_network::Flow {
+            machine: Ipv4Addr::new(10, 64, 0, 8),
+            machine_port: 7001,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port,
+            transport: virtax_network::Transport::Tcp,
+        }
+    }
+
+    fn connections() -> virtax_network::Connections {
+        virtax_network::Connections {
+            public: vec![virtax_network::PublicFlow {
+                flow: flow(51000),
+                ingress: Ipv4Addr::new(192, 168, 0, 20),
+                answers: Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 443)),
+            }],
+            outside: vec![
+                virtax_network::OutsideFlow {
+                    flow: flow(443),
+                    card_of: Ipv4Addr::new(192, 168, 0, 10),
+                    idle: Duration::from_secs(5),
+                    left: None,
+                },
+                virtax_network::OutsideFlow {
+                    flow: flow(444),
+                    card_of: Ipv4Addr::new(192, 168, 0, 11),
+                    idle: Duration::ZERO,
+                    left: Some(Duration::from_secs(600)),
+                },
+            ],
+        }
+    }
+
+    fn a_vmms_state() -> (virtax_vmm::proto::saved::State, Saved) {
+        let state = virtax_vmm::proto::saved::State {
+            cpus: 2,
+            memory: 1 << 30,
+            owed: vec![3],
+            ..Default::default()
+        };
+        let bytes = virtax_vmm::saved::encode(&state);
+        (state, Saved(bytes))
+    }
+
+    /// A state with connections kept in it is read by a vmm as the state it
+    /// was, and gives back the connections and when they were read.
+    #[test]
+    fn connections_kept_in_a_state_come_back_and_the_vmm_reads_the_state_as_it_was() {
+        let (state, saved) = a_vmms_state();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_766_900_000_123);
+        let with = with_connections(&saved, &connections(), at).expect("a vmm's state");
+        assert_eq!(
+            virtax_vmm::saved::decode(&with.0),
+            Ok(state),
+            "the vmm reads it as it was"
+        );
+        assert_eq!(kept(&with), Some((connections(), at)));
+        assert_eq!(kept(&saved), None, "a state without them keeps none");
+        assert_eq!(
+            with_connections(&with, &connections(), at),
+            None,
+            "never kept twice"
+        );
+        assert_eq!(
+            with_connections(&Saved(b"not a state".to_vec()), &connections(), at),
+            None
+        );
+    }
+
+    /// Put back after a sleep, an outside flow is idle for the sleep longer
+    /// and one left elsewhere has that much less of its time; one whose time
+    /// ran out is not put back; a public flow is, whatever the sleep.
+    #[test]
+    fn a_sleep_ages_the_outside_flows_and_leaves_the_public_ones() {
+        let lasts = Duration::from_secs(3600);
+        let after = aged(connections(), Duration::from_secs(60), lasts);
+        assert_eq!(after.public, connections().public);
+        assert_eq!(after.outside[0].idle, Duration::from_secs(65));
+        assert_eq!(after.outside[1].left, Some(Duration::from_secs(540)));
+        let long = aged(connections(), Duration::from_secs(3595), lasts);
+        assert_eq!(
+            long.public,
+            connections().public,
+            "public flows whatever the sleep"
+        );
+        assert!(
+            long.outside.is_empty(),
+            "both outside flows' time ran out: {:?}",
+            long.outside
+        );
+    }
+}
