@@ -4830,3 +4830,46 @@ fn one_machine_dialling_from_its_published_port_takes_only_its_share() {
     );
     assert!(!kernel.refused(NEIGHBOUR));
 }
+
+/// A machine's count of its own openings goes up and down with them, never
+/// below none, and one gone below none (two resets at once) is taken for
+/// none: the machine's next opening is noted, not refused.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machines_count_of_its_own_openings_never_goes_below_none() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let dial = |kernel: &mut Kernel, port: u16, flags: u8| {
+        let segment = from_machine(
+            SENDER,
+            OUTSIDE,
+            protocol::TCP,
+            &tcp_flagged(PUBLISHED_PORT, port, flags),
+        );
+        into_the_host(&kernel.sent_by_the_machine(&segment));
+    };
+    dial(&mut kernel, 443, SYN);
+    assert_eq!(kernel.own_count(SENDER), 1);
+    dial(&mut kernel, 444, SYN);
+    assert_eq!(kernel.own_count(SENDER), 2);
+    dial(&mut kernel, 443, RST);
+    dial(&mut kernel, 444, RST);
+    assert_eq!(kernel.own_count(SENDER), 0);
+    dial(&mut kernel, 445, SYN);
+    kernel.set_own_count(SENDER, 0);
+    dial(&mut kernel, 445, RST);
+    assert_eq!(kernel.own_count(SENDER), 0, "never below none");
+    kernel.set_own_count(SENDER, u64::MAX);
+    dial(&mut kernel, 446, SYN);
+    assert!(
+        kernel.own_opened(&sent_flow(
+            SENDER,
+            PUBLISHED_PORT,
+            OUTSIDE,
+            446,
+            protocol::TCP
+        )),
+        "a count below none is taken for none"
+    );
+    assert!(!kernel.refused(SENDER));
+}

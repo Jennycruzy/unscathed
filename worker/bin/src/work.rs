@@ -2137,19 +2137,33 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Compares the host with what the network last applied, and reads the
-    /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
-    /// network's lock, the host is asked with no lock held, and the lock is
-    /// taken again only to write the table again when something else on
-    /// the host wiped it, which it says.
     /// Lets go, once a minute at most and with no lock on the network, of
     /// the connections machines opened from published ports that are gone
     /// by the host's own measure ([`virtax_network::sweep_own_openings`]):
-    /// a full record takes most of a second to walk.
+    /// a full record takes most of a second to walk. First, once after the
+    /// load that made the record, it takes in what the record of openings
+    /// has of the machines' own (an upgrade), with no lock either.
     fn sweep_own_openings(&self) {
-        let Some((_, pins)) = &self.to_forget else {
+        let (Some(network), Some((_, pins))) = (&self.parts.network, &self.to_forget) else {
             return;
         };
+        let seeding = network
+            .lock()
+            .expect("the network is not poisoned")
+            .own_seeding_due();
+        if seeding {
+            let began = Instant::now();
+            match virtax_network::seed_own_openings(pins) {
+                Ok(taken) => tracing::info!(
+                    taken,
+                    took_ms = began.elapsed().as_millis(),
+                    "connections machines opened from published ports before this build are kept as their own"
+                ),
+                Err(error) => tracing::warn!(
+                    "the connections machines opened from published ports before this build are not taken in: {error:#}"
+                ),
+            }
+        }
         {
             let mut swept = lock(&self.own_swept);
             if swept.is_some_and(|at| at.elapsed() < OWN_SWEPT_EVERY) {
@@ -2171,6 +2185,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Compares the host with what the network last applied, and reads the
+    /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
+    /// network's lock, the host is asked with no lock held, and the lock is
+    /// taken again only to write the table again when something else on
+    /// the host wiped it, which it says.
     fn look_at_the_host(&self) {
         let Some(network) = &self.parts.network else {
             return;

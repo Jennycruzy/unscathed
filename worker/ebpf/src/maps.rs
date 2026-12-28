@@ -478,7 +478,7 @@ pub fn opened_own(key: &FlowKey) {
     }
     let count = OWN_COUNT.get_ptr_mut(&key.machine);
     // SAFETY: as above; an 8-byte read cannot tear.
-    if count.is_some_and(|count| unsafe { count.read_volatile() } >= most::OWN_SHARE) {
+    if count.is_some_and(|count| over_share(unsafe { count.read_volatile() })) {
         refused(key.machine, now);
         return;
     }
@@ -489,15 +489,26 @@ pub fn opened_own(key: &FlowKey) {
         refused(key.machine, now);
         return;
     }
-    match count {
-        // SAFETY: as above; the count is added to atomically, other processors counting too.
-        Some(count) => unsafe {
-            atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(count, 1);
+    // The machine's first is counted by the processor that makes its count;
+    // one that finds it made meanwhile adds to it, as every later one does.
+    let count = match count {
+        Some(count) => Some(count),
+        None => match OWN_COUNT.insert(&key.machine, &1, u64::from(BPF_NOEXIST)) {
+            Ok(()) => None,
+            Err(_) => OWN_COUNT.get_ptr_mut(&key.machine),
         },
-        None => {
-            let _ = OWN_COUNT.insert(&key.machine, &1, u64::from(BPF_ANY));
-        }
+    };
+    if let Some(count) = count {
+        // SAFETY: as above; the count is added to atomically, other processors counting too.
+        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(count, 1) };
     }
+}
+
+/// Whether a machine's count `count` leaves it no room: one larger than the
+/// record itself can only be a count taken below none by two resets at
+/// once, and is taken for none until the worker counts again.
+fn over_share(count: u64) -> bool {
+    count >= most::OWN_SHARE && count <= u64::from(most::OWN_OPENED)
 }
 
 fn refused(machine: Address, now: u64) {
@@ -526,8 +537,13 @@ pub fn own_told(key: &FlowKey, flags: u8) {
     if flags & RST != 0 {
         if OWN_OPENED.remove(key).is_ok()
             && let Some(count) = OWN_COUNT.get_ptr_mut(&key.machine)
+            // SAFETY: as in opened_own; an 8-byte read cannot tear.
+            && unsafe { count.read_volatile() } > 0
         {
-            // SAFETY: as in opened_own; adding the all-ones value takes one away.
+            // SAFETY: as in opened_own; adding the all-ones value takes one
+            // away. A count is never taken below none but by two resets on
+            // two processors at the very same time, which over_share reads
+            // as none until the worker counts again.
             unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(count, u64::MAX) };
         }
         return;
