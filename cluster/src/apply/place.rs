@@ -278,6 +278,22 @@ fn puts_away(member: &proto::Member) -> bool {
     member.put_away_room.is_some()
 }
 
+/// From the fourteenth rules, the put-away file of a worker that puts
+/// memory away, as it last said: what it has put away and the room it has
+/// for more. Such a worker is not asked to have a machine's whole memory
+/// free: everything given to its machines, with the machine to be placed,
+/// must fit in its memory and that file together. None below the
+/// fourteenth rules, and for a worker that puts nothing away, which is asked
+/// as before.
+fn put_away_file(state: &State, member: &proto::Member) -> Option<u64> {
+    (crate::rules::fourteenth(state) && puts_away(member)).then(|| {
+        member
+            .memory_put_away
+            .unwrap_or(0)
+            .saturating_add(member.put_away_room.unwrap_or(0))
+    })
+}
+
 /// The layers of memory under `machine`, as `state` has it: those of each
 /// of its regions but the region's own, its top; with no region, every
 /// layer of the point it is carried on from.
@@ -470,10 +486,13 @@ fn takes(
     };
     let reckoned = reckoned(state, worker, member, more, under, memo);
     let in_use = member.memory_in_use.unwrap_or(0);
-    let free = total
-        .checked_sub(in_use)
-        .is_some_and(|free| free >= reckoned.more_free);
     let given = reckoned.given.saturating_add(reckoned.more_given);
+    let free = match put_away_file(state, member) {
+        Some(file) => given <= total.saturating_add(file),
+        None => total
+            .checked_sub(in_use)
+            .is_some_and(|free| free >= reckoned.more_free),
+    };
     #[expect(
         clippy::cast_precision_loss,
         reason = "bytes of memory are far below 2^53"
@@ -501,6 +520,15 @@ pub enum Short {
         /// From the thirteenth rules, of `needs`, what the point the machine
         /// starts from needs more there.
         point: u64,
+    },
+    /// From the fourteenth rules, of a worker that puts memory away: what
+    /// it has given and the machine needs passes its memory and its
+    /// put-away file together.
+    PutAway {
+        given: u64,
+        total: u64,
+        file: u64,
+        needs: u64,
     },
     MayGive {
         given: u64,
@@ -533,7 +561,16 @@ pub fn short_of(
     let total = member.memory_total?;
     let reckoned = reckoned(state, worker, member, more, under, None);
     let in_use = member.memory_in_use.unwrap_or(0);
-    if !total
+    if let Some(file) = put_away_file(state, member) {
+        if reckoned.given.saturating_add(reckoned.more_given) > total.saturating_add(file) {
+            return Some(Short::PutAway {
+                given: reckoned.given,
+                total,
+                file,
+                needs: reckoned.more_given,
+            });
+        }
+    } else if !total
         .checked_sub(in_use)
         .is_some_and(|free| free >= reckoned.more_free)
     {
@@ -619,6 +656,7 @@ pub fn why_short(
     let kind = |short: &Short| match short {
         Short::Processors { .. } => "processors",
         Short::Memory { .. } => "free memory",
+        Short::PutAway { .. } => "memory with its put-away file",
         Short::MayGive { .. } => "memory it may still give",
     };
     let mut kinds: Vec<&str> = shorts.iter().map(|(_, short)| kind(short)).collect();
@@ -644,6 +682,7 @@ pub fn why_short(
 enum Lacks {
     Processors,
     FreeMemory,
+    PutAway,
     MayGive,
 }
 
@@ -652,6 +691,7 @@ impl Lacks {
         match short {
             Short::Processors { .. } => Self::Processors,
             Short::Memory { .. } => Self::FreeMemory,
+            Short::PutAway { .. } => Self::PutAway,
             Short::MayGive { .. } => Self::MayGive,
         }
     }
@@ -662,6 +702,8 @@ impl Lacks {
             (Self::Processors, true) => "lack processors",
             (Self::FreeMemory, false) => "lacks free memory",
             (Self::FreeMemory, true) => "lack free memory",
+            (Self::PutAway, false) => "lacks memory with its put-away file",
+            (Self::PutAway, true) => "lack memory with their put-away files",
             (Self::MayGive, false) => "lacks memory it may still give",
             (Self::MayGive, true) => "lack memory they may still give",
         }
@@ -746,6 +788,18 @@ fn clause(name: &str, short: &Short) -> String {
             gib(total),
             gib(needs),
             of_the_point(point)
+        ),
+        Short::PutAway {
+            given,
+            total,
+            file,
+            needs,
+        } => format!(
+            "{name} has given {} of its {} and its put-away file of {} and the machine needs {}",
+            gib(given),
+            gib(total),
+            gib(file),
+            gib(needs)
         ),
         Short::MayGive {
             given,
