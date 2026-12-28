@@ -383,18 +383,22 @@ function certificateOf(host: string, port: number, roots: Buffer | undefined): P
 }
 
 export const flowWindow = 32 << 20;
+// The most one answer of the control API may be, as in every client: a list of every machine is one message, and a
+// cluster of a few thousand machines answers more than grpc-js's default 4 MiB.
+export const mostAnswer = 2 ** 30;
 // A control node that goes silent is called no more within about six seconds: each connection is asked every 3 s
 // whether its node is still there, and one whose answer takes more than 3 s is ended, so that its calls fail and the
 // next call goes to another node. A ping is a few bytes on a connection that carries calls anyway, never a call's cost.
 const channelOptions: grpc.ChannelOptions = {
   "grpc-node.flow_control_window": flowWindow,
+  "grpc.max_receive_message_length": mostAnswer,
   "grpc.keepalive_time_ms": 3_000,
   "grpc.keepalive_timeout_ms": 3_000,
   "grpc.keepalive_permit_without_calls": 1,
 };
 // The API as the outside reaches it is never pinged: what answers there is the operator's own balancer, which may
 // count pings and end the connection for them, and there is no other node to move to.
-const outsideOptions: grpc.ChannelOptions = { "grpc-node.flow_control_window": flowWindow };
+const outsideOptions: grpc.ChannelOptions = { "grpc-node.flow_control_window": flowWindow, "grpc.max_receive_message_length": mostAnswer };
 
 function hostPort(address: string, port: number): string {
   return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
