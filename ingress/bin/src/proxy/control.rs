@@ -14,11 +14,83 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_millis(250);
 
+/// The address this node connects to the control nodes and the console
+/// from: the one it is at, or, at a name, the lowest IPv4 address the name
+/// last resolved to, followed while the node runs. A control node tells an
+/// ingress node by it.
+#[derive(Clone, Debug)]
+pub struct Source {
+    at: String,
+    known: std::sync::Arc<std::sync::RwLock<Option<std::net::IpAddr>>>,
+}
+
+/// How often a name this node is at is resolved again.
+const RESOLVED_EVERY: Duration = Duration::from_secs(30);
+
+impl Source {
+    /// The address `at` names now, followed from now on while it is a name.
+    pub async fn following(at: String) -> Self {
+        let known =
+            std::sync::Arc::new(std::sync::RwLock::new(virtax_cluster::known_by(&at).await));
+        let from = Self { at, known };
+        if from.at.parse::<std::net::IpAddr>().is_err() {
+            let following = from.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(RESOLVED_EVERY).await;
+                    let now = virtax_cluster::known_by(&following.at).await;
+                    if now.is_some() {
+                        *following
+                            .known
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+                    }
+                }
+            });
+        }
+        from
+    }
+
+    #[cfg(test)]
+    pub fn at(address: std::net::IpAddr) -> Self {
+        Self {
+            at: address.to_string(),
+            known: std::sync::Arc::new(std::sync::RwLock::new(Some(address))),
+        }
+    }
+
+    fn now(&self) -> Option<std::net::IpAddr> {
+        *self
+            .known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// When this node last said it cannot connect from its address.
+static SAID_NOT_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn not_from_said(at: &str, error: &Unanswered) {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let before = SAID_NOT_FROM.load(Ordering::Relaxed);
+    if now.saturating_sub(before) >= 60
+        && SAID_NOT_FROM
+            .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::error!(at, %error, "this ingress node cannot connect to the control nodes from the address it is at, which they know it by: its configuration does not fit its host, and nothing is carried to them until it does");
+    }
+}
+
 #[derive(Clone)]
 pub struct Controls {
     all: Vec<Control>,
     leading: watch::Receiver<Option<u64>>,
     vouch: Option<virtax_cluster::proof::Vouch>,
+    from: Option<Source>,
 }
 
 impl Controls {
@@ -27,6 +99,15 @@ impl Controls {
             all,
             leading,
             vouch: None,
+            from: None,
+        }
+    }
+
+    /// These control nodes, reached from `from` alone.
+    pub fn from(self, from: Source) -> Self {
+        Self {
+            from: Some(from),
+            ..self
         }
     }
 
@@ -78,6 +159,20 @@ impl Controls {
         if self.all.is_empty() {
             return Err(last);
         }
+        let from = match &self.from {
+            None => None,
+            Some(from) => match from.now() {
+                Some(address) => Some(address),
+                None => {
+                    let unanswered = Unanswered::NotFromItsAddress(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the name this node is at resolves to no IPv4 address",
+                    ));
+                    not_from_said(&from.at, &unanswered);
+                    return Err(unanswered);
+                }
+            },
+        };
         loop {
             for control in self.in_order() {
                 let left = until.saturating_duration_since(Instant::now());
@@ -87,12 +182,23 @@ impl Controls {
                 let at = format!("{}:{port}", control.at);
                 let dialled = match vouched {
                     Some((ends, vouch)) => {
-                        machine::dial_vouched_within(at, ends, vouch, PATIENCE.min(left)).await
+                        machine::dial_vouched_within(at, from, ends, vouch, PATIENCE.min(left))
+                            .await
                     }
-                    None => machine::dial_within(at, Preface::Nothing, PATIENCE.min(left)).await,
+                    None => {
+                        machine::dial_from_within(at, from, Preface::Nothing, PATIENCE.min(left))
+                            .await
+                    }
                 };
                 match dialled {
                     Ok(stream) => return Ok(stream),
+                    Err(unanswered @ Unanswered::NotFromItsAddress(_)) => {
+                        not_from_said(
+                            self.from.as_ref().map_or("", |from| from.at.as_str()),
+                            &unanswered,
+                        );
+                        return Err(unanswered);
+                    }
                     Err(unanswered) => {
                         tracing::debug!(control = %control.name, port, error = %unanswered, "a control node did not answer");
                         last = unanswered;
@@ -229,5 +335,42 @@ mod tests {
                 false => assert_eq!(caller, local),
             }
         }
+    }
+
+    /// This node connects to control and the console from the address it is
+    /// at, whatever other address the host would pick: here a second address
+    /// of loopback, while control listens at another. At a name, from the
+    /// lowest IPv4 address it resolves to.
+    #[tokio::test]
+    async fn every_dial_to_control_is_from_the_address_this_node_is_at() {
+        let listener = tokio::net::TcpListener::bind(("127.0.91.7", CONSOLE))
+            .await
+            .unwrap();
+        for (from, seen) in [
+            (Source::at("127.0.91.8".parse().unwrap()), "127.0.91.8"),
+            (Source::following("localhost".to_owned()).await, "127.0.0.1"),
+        ] {
+            let controls =
+                Controls::new(vec![control("ctl-0", "127.0.91.7")], watch::channel(None).1)
+                    .from(from);
+            let _dialled = controls.dial(CONSOLE).await.unwrap();
+            let (_, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip().to_string(), seen);
+        }
+    }
+
+    /// An address this host does not have is a configuration that does not
+    /// fit it: nothing is carried, rather than carried from another address.
+    #[tokio::test]
+    async fn an_address_the_host_does_not_have_carries_nothing() {
+        let _listener = tokio::net::TcpListener::bind(("127.0.91.9", CONSOLE))
+            .await
+            .unwrap();
+        let controls = Controls::new(vec![control("ctl-0", "127.0.91.9")], watch::channel(None).1)
+            .from(Source::at("192.0.2.1".parse().unwrap()));
+        assert!(matches!(
+            controls.dial(CONSOLE).await,
+            Err(Unanswered::NotFromItsAddress(_))
+        ));
     }
 }

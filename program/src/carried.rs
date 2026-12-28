@@ -42,8 +42,49 @@ pub struct Named {
     pub to: SocketAddr,
 }
 
-/// Whether what a node said (`said`) of what a header names is believed.
-pub type Believe = Arc<dyn Fn(&Named, &[u8]) -> bool + Send + Sync>;
+/// Whether the caller a header names is believed, by what it names and
+/// what a node said (`said`) of it, if anything. One not believed, for
+/// whatever reason, closes nothing: the header is dropped and the
+/// connection is the peer's own.
+pub type Believe = Arc<dyn Fn(&Named, Option<&[u8]>) -> bool + Send + Sync>;
+
+/// When each peer was last said not to be believed, in seconds since the
+/// epoch: a peer is said once a minute at most.
+static SAID_FOR: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<IpAddr, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many peers are kept before every one is let go.
+const SAID_FOR_MOST: usize = 4096;
+
+/// Whether what is said of `peer` now is said: once a minute a peer at most.
+pub fn once_a_minute_for(peer: IpAddr) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let mut said = SAID_FOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.len() >= SAID_FOR_MOST {
+        said.retain(|_, at| now.saturating_sub(*at) < 60);
+        if said.len() >= SAID_FOR_MOST {
+            said.clear();
+        }
+    }
+    match said.get(&peer) {
+        Some(at) if now.saturating_sub(*at) < 60 => false,
+        _ => {
+            said.insert(peer, now);
+            true
+        }
+    }
+}
+
+/// What a header read whole says: the caller and the address it called,
+/// and what its [`VOUCHED`] field says; or why it names nobody.
+enum Header {
+    Named(SocketAddr, SocketAddr, Option<Vec<u8>>),
+    Unread(&'static str),
+}
 
 /// A connection taken, with the caller it is from: the peer's own, or the
 /// one a header names that is believed.
@@ -110,7 +151,9 @@ fn refused(why: &'static str) -> io::Error {
 
 /// `stream` as it is taken: a connection without a header is from its peer;
 /// one with a header is from the caller it names when `believe` takes what
-/// it says of it, and is refused otherwise.
+/// it says of it, and from its peer otherwise, the header dropped. Only a
+/// header that is no PROXY v2 header, is longer than a node's, or does not
+/// end in time ends the connection, as any caller that sends no request.
 pub async fn carried(stream: TcpStream, believe: &Believe) -> io::Result<Carried> {
     let peer = stream.peer_addr()?;
     let local = stream.local_addr()?;
@@ -126,28 +169,39 @@ pub async fn carried(stream: TcpStream, believe: &Believe) -> io::Result<Carried
         });
     }
     let mut stream = stream;
-    let (caller, called, said) = tokio::time::timeout(HEADER_WITHIN, header(&mut stream))
+    let header = tokio::time::timeout(HEADER_WITHIN, header(&mut stream))
         .await
         .map_err(|_| refused("the header did not arrive in time"))??;
-    let named = Named {
-        caller,
-        called,
-        from: peer,
-        to: local,
+    let caller = match header {
+        Header::Named(caller, called, said) => {
+            let named = Named {
+                caller,
+                called,
+                from: peer,
+                to: local,
+            };
+            match believe(&named, said.as_deref()) {
+                true => caller,
+                false => peer,
+            }
+        }
+        Header::Unread(why) => {
+            if once_a_minute_for(peer.ip()) {
+                tracing::warn!(%peer, why, "a header that names no caller is dropped: the connection is counted under its peer");
+            }
+            peer
+        }
     };
-    match said {
-        Some(said) if believe(&named, &said) => Ok(Carried {
-            stream,
-            caller,
-            local: Some(local),
-        }),
-        _ => Err(refused("a header no node of the cluster vouched for")),
-    }
+    Ok(Carried {
+        stream,
+        caller,
+        local: Some(local),
+    })
 }
 
-/// Reads a PROXY v2 header: the caller it names and the address it called,
-/// and what its [`VOUCHED`] field says, if it has one.
-async fn header(stream: &mut TcpStream) -> io::Result<(SocketAddr, SocketAddr, Option<Vec<u8>>)> {
+/// Reads a PROXY v2 header whole: the caller it names and the address it
+/// called, and what its [`VOUCHED`] field says, if it has one.
+async fn header(stream: &mut TcpStream) -> io::Result<Header> {
     let mut fixed = [0; 16];
     stream.read_exact(&mut fixed).await?;
     let (signature, rest) = fixed.split_at(12);
@@ -190,19 +244,19 @@ async fn header(stream: &mut TcpStream) -> io::Result<(SocketAddr, SocketAddr, O
                 &body[36..],
             )
         }
-        _ => return Err(refused("a header that names no TCP caller")),
+        _ => return Ok(Header::Unread("a header that names no TCP caller")),
     };
     while let [kind, high, low, after @ ..] = fields {
         let length = usize::from(u16::from_be_bytes([*high, *low]));
         let Some((value, next)) = after.split_at_checked(length) else {
-            return Err(refused("a header field longer than the header"));
+            return Ok(Header::Unread("a header field longer than the header"));
         };
         if *kind == VOUCHED {
-            return Ok((caller, called, Some(value.to_vec())));
+            return Ok(Header::Named(caller, called, Some(value.to_vec())));
         }
         fields = next;
     }
-    Ok((caller, called, None))
+    Ok(Header::Named(caller, called, None))
 }
 
 /// How many connections were refused since it was last said, and when.
@@ -336,10 +390,10 @@ mod tests {
             peer
         });
         let (stream, _) = listener.accept().await.unwrap();
-        let believe: Believe = Arc::new(|named: &Named, said: &[u8]| {
+        let believe: Believe = Arc::new(|named: &Named, said: Option<&[u8]>| {
             named.called.port() == 443
                 && named.from.ip() == named.to.ip()
-                && said == named.caller.to_string().as_bytes()
+                && said == Some(named.caller.to_string().as_bytes())
         });
         let peer = sending.await.unwrap();
         let mut carried = carried(stream, &believe).await?;
@@ -367,13 +421,29 @@ mod tests {
         }
     }
 
+    /// A header not believed, for whatever reason, closes nothing: it is
+    /// read and dropped and the connection is its peer's. Only one that is no
+    /// PROXY v2 header, or is longer than a node's, ends it.
     #[tokio::test]
-    async fn a_header_no_node_vouched_for_is_refused() {
+    async fn a_header_not_believed_is_dropped_and_the_connection_is_the_peer_s() {
         let caller: SocketAddr = "203.0.113.9:50000".parse().unwrap();
+        let mut no_caller = header_of(caller, &[]);
+        no_caller[13] = 0x00;
+        let mut field_too_long = header_of(caller, &[(VOUCHED, b"203.0.113.9:50000")]);
+        let at = field_too_long.len() - 19;
+        field_too_long[at] = 0xff;
         for header in [
             header_of(caller, &[]),
             header_of(caller, &[(VOUCHED, b"203.0.113.10:50000")]),
             header_of(caller, &[(VOUCHED, b"203.0.113.9:50001")]),
+            no_caller,
+            field_too_long,
+        ] {
+            let (taken, peer, after) = taken(header.clone()).await.unwrap();
+            assert_eq!(taken, peer, "{header:?}");
+            assert_eq!(after, b"PRI * HTTP/2.0");
+        }
+        for header in [
             header_of(caller, &[(VOUCHED, b"203.0.113.9:50000")])[..20].to_vec(),
             header_of(
                 caller,

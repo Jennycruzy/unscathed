@@ -81,9 +81,13 @@ pub fn carried(named: &virtax_program::carried::Named) -> virtax_cluster::proof:
 /// What a control node believes of a header, by `vouch`.
 #[cfg(test)]
 pub fn believing(vouch: virtax_cluster::proof::Vouch) -> virtax_program::carried::Believe {
-    std::sync::Arc::new(move |named: &virtax_program::carried::Named, said: &[u8]| {
-        vouch.holds(&carried(named), said, std::time::SystemTime::now())
-    })
+    std::sync::Arc::new(
+        move |named: &virtax_program::carried::Named, said: Option<&[u8]>| {
+            said.is_some_and(|said| {
+                vouch.holds(&carried(named), said, std::time::SystemTime::now())
+            })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -137,7 +141,7 @@ mod tests {
         let patience = std::time::Duration::from_secs(2);
         let dialled = match vouch {
             Some(vouch) => {
-                super::super::machine::dial_vouched_within(at, ends, vouch, patience).await
+                super::super::machine::dial_vouched_within(at, None, ends, vouch, patience).await
             }
             None => {
                 super::super::machine::dial_within(
@@ -173,12 +177,12 @@ mod tests {
                     .unwrap(),
                 ends.caller
             );
-            assert!(
-                read_by_a_control_node(ends, Some(&vouch), "other")
-                    .await
-                    .is_err()
-            );
-            assert!(read_by_a_control_node(ends, None, "node").await.is_err());
+            // Not believed: the header is dropped and the caller is the peer.
+            for (vouch, key) in [(Some(&vouch), "other"), (None, "node")] {
+                let taken = read_by_a_control_node(ends, vouch, key).await.unwrap();
+                assert_ne!(taken, ends.caller);
+                assert!(taken.ip().is_loopback(), "{taken}");
+            }
         }
     }
 
@@ -193,13 +197,13 @@ mod tests {
             to: "10.0.0.1:7400".parse().unwrap(),
         };
         let said = vouch.of(&carried(&named), std::time::SystemTime::now());
-        assert!(believe(&named, &said));
+        assert!(believe(&named, Some(&said)));
         let again = virtax_program::carried::Named {
             from: "10.0.0.2:41001".parse().unwrap(),
             ..named
         };
         assert!(
-            !believe(&again, &said),
+            !believe(&again, Some(&said)),
             "the same header on another connection"
         );
     }

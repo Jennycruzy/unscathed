@@ -1199,35 +1199,31 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
                 .unwrap_or_else(|status| panic!("{name} joins: {status}"));
         }
 
-        // A worker's own header, vouched for with the key it holds, is not believed:
-        // its connection is closed, and its own calls are counted as its own.
-        let refused = match carrying(at, worker, vouched.clone()).await {
-            Ok(channel) => AccessClient::new(channel)
-                .begin(access::BeginRequest {})
+        // A worker's own header, vouched for with the key it holds, is not believed: it
+        // is dropped, the connection goes on, and its calls are counted as its own.
+        let mut theirs = AccessClient::new(
+            carrying(at, worker, vouched.clone())
                 .await
-                .err(),
-            Err(_) => None,
-        };
-        assert!(
-            refused
-                .as_ref()
-                .is_none_or(|status| !refused_as_too_many(status)),
-            "{refused:?}"
+                .expect("a worker's connection is taken, its header dropped"),
         );
         for n in 0..32 {
-            AccessClient::new(from(at, worker).await)
+            theirs
                 .begin(access::BeginRequest {})
                 .await
                 .unwrap_or_else(|status| panic!("the worker's begin {} failed: {status}", n + 1));
         }
-        let refused = AccessClient::new(from(at, worker).await)
-            .begin(access::BeginRequest {})
-            .await
-            .unwrap_err();
-        assert!(
-            refused_as_too_many(&refused),
-            "the worker's 33rd, counted as its own: {refused:?}"
-        );
+        for refused in [
+            theirs.begin(access::BeginRequest {}).await.unwrap_err(),
+            AccessClient::new(from(at, worker).await)
+                .begin(access::BeginRequest {})
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                refused_as_too_many(&refused),
+                "the worker's 33rd, counted as its own and not as the caller it named: {refused:?}"
+            );
+        }
 
         // Through an ingress node: the caller it names, vouched for, is counted, not the
         // connection's own address.
@@ -1250,7 +1246,7 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
         AccessClient::new(from(at, ingress).await)
             .begin(access::BeginRequest {})
             .await
-            .expect("an ingress node's own call is not counted by its address");
+            .expect("an ingress node's own call is counted by its address");
 
         // A header that no node vouched for, or vouched for another address, is not
         // believed: its connection is closed.
@@ -1292,11 +1288,30 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
                     .begin(access::BeginRequest {})
                     .await
                     .err(),
-                Err(_) => continue,
+                Err(error) => panic!("a connection with an unbelieved header is taken: {error}"),
             };
-            let status = call.expect("an unvouched header is no call");
-            assert!(!refused_as_too_many(&status), "{status:?}");
+            assert!(
+                call.is_none(),
+                "an unbelieved header is dropped and the call served: {call:?}"
+            );
         }
+        // What the ingress node carried unbelieved is counted under its own address.
+        let mut more = 0;
+        let refused = loop {
+            match AccessClient::new(from(at, ingress).await)
+                .begin(access::BeginRequest {})
+                .await
+            {
+                Ok(_) => more += 1,
+                Err(status) => break status,
+            }
+            assert!(more <= 32, "the ingress node's address is never full");
+        };
+        assert!(refused_as_too_many(&refused), "{refused:?}");
+        assert!(
+            more < 32,
+            "the unbelieved calls were counted under it: {more} more"
+        );
 
         // Through the console: the browser it vouches for is counted.
         use base64::Engine as _;
@@ -1336,15 +1351,25 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
             refused_as_too_many(&refused),
             "the browser's 33rd: {refused:?}"
         );
-        AccessClient::new(console.clone())
-            .begin(begin_via(&vouched, worker))
-            .await
-            .expect("a browser a worker carried to the console is no browser");
+        // A browser not believed is counted under the console's peer: the worker that
+        // carried it, and the ingress node whose vouch fails, are both full already.
         let forged = base64::engine::general_purpose::STANDARD_NO_PAD.encode([0; 40]);
-        AccessClient::new(console)
-            .begin(begin(&forged))
-            .await
-            .expect("a browser no node vouched for is the connection's own caller");
+        for (begin, whose) in [
+            (
+                begin_via(&vouched, worker),
+                "a browser a worker carried to the console",
+            ),
+            (begin(&forged), "a browser whose vouch fails"),
+        ] {
+            let refused = AccessClient::new(console.clone())
+                .begin(begin)
+                .await
+                .unwrap_err();
+            assert!(
+                refused_as_too_many(&refused),
+                "{whose}, counted under the console's peer: {refused:?}"
+            );
+        }
     })
     .await
     .expect("the test ends within two minutes");

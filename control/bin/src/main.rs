@@ -267,6 +267,14 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
             streams.cancel();
         });
     }
+    tokio::spawn({
+        let api = api.clone();
+        crate::by_address::follow_names(
+            api.cluster.common().controls.clone(),
+            move || api.state(),
+            stop.clone(),
+        )
+    });
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::spawn(drain::drain(api.clone(), stop.clone()));
@@ -340,15 +348,17 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     // the cluster says of that very connection.
     let believe: virtax_program::carried::Believe = {
         let api = api.clone();
-        Arc::new(move |named: &virtax_program::carried::Named, said: &[u8]| {
-            let state = api.state();
-            let common = api.cluster.common();
-            let nodes = crate::by_address::Nodes {
-                controls: &common.controls,
-                state: &state,
-            };
-            crate::by_address::believe_carried(&nodes, &vouch, named, said)
-        })
+        Arc::new(
+            move |named: &virtax_program::carried::Named, said: Option<&[u8]>| {
+                let state = api.state();
+                let common = api.cluster.common();
+                let nodes = crate::by_address::Nodes {
+                    controls: &common.controls,
+                    state: &state,
+                };
+                crate::by_address::judge_carried(&nodes, &vouch, named, said)
+            },
+        )
     };
     let served = tokio::try_join!(
         virtax_program::carried::serve_carried_within(

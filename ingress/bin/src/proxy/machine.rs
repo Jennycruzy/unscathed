@@ -33,6 +33,44 @@ pub enum Unanswered {
     Refused(#[source] io::Error),
     #[error("the cluster has no control node")]
     NoControl,
+    #[error("this node cannot connect from the address it is at")]
+    NotFromItsAddress(#[source] io::Error),
+}
+
+/// Connects to `at`, from `from` when given and of the same family, within
+/// `patience`. A `from` the host does not have refuses the connection: a
+/// control node tells an ingress node by the address it connects from.
+async fn connect(
+    at: impl ToSocketAddrs,
+    from: Option<std::net::IpAddr>,
+    patience: Duration,
+) -> Result<TcpStream, Unanswered> {
+    let connected = async {
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "the address names nothing");
+        for to in tokio::net::lookup_host(at)
+            .await
+            .map_err(Unanswered::Refused)?
+        {
+            let socket = match to {
+                std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+                std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+            }
+            .map_err(Unanswered::Refused)?;
+            if let Some(from) = from.filter(|from| from.is_ipv4() == to.is_ipv4()) {
+                socket
+                    .bind(std::net::SocketAddr::new(from, 0))
+                    .map_err(Unanswered::NotFromItsAddress)?;
+            }
+            match socket.connect(to).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
+            }
+        }
+        Err(Unanswered::Refused(last))
+    };
+    tokio::time::timeout(patience, connected)
+        .await
+        .map_err(|_| Unanswered::TimedOut(patience))?
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +118,17 @@ pub async fn dial_within(
     preface: Preface,
     patience: Duration,
 ) -> Result<TcpStream, Unanswered> {
-    let mut stream = tokio::time::timeout(patience, TcpStream::connect(at))
-        .await
-        .map_err(|_| Unanswered::TimedOut(patience))?
-        .map_err(Unanswered::Refused)?;
+    dial_from_within(at, None, preface, patience).await
+}
+
+/// As [`dial_within`], from `from`.
+pub async fn dial_from_within(
+    at: impl ToSocketAddrs,
+    from: Option<std::net::IpAddr>,
+    preface: Preface,
+    patience: Duration,
+) -> Result<TcpStream, Unanswered> {
+    let mut stream = connect(at, from, patience).await?;
     stream.set_nodelay(true).map_err(Unanswered::Refused)?;
     if let Preface::Proxy(ends) = preface {
         stream
@@ -99,14 +144,12 @@ pub async fn dial_within(
 /// connection's own ends, so that it holds for this connection alone.
 pub async fn dial_vouched_within(
     at: impl ToSocketAddrs,
+    from: Option<std::net::IpAddr>,
     ends: Ends,
     vouch: &virtax_cluster::proof::Vouch,
     patience: Duration,
 ) -> Result<TcpStream, Unanswered> {
-    let mut stream = tokio::time::timeout(patience, TcpStream::connect(at))
-        .await
-        .map_err(|_| Unanswered::TimedOut(patience))?
-        .map_err(Unanswered::Refused)?;
+    let mut stream = connect(at, from, patience).await?;
     stream.set_nodelay(true).map_err(Unanswered::Refused)?;
     let carried = virtax_cluster::proof::Vouched::Carried {
         caller: ends.caller,

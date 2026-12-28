@@ -47,32 +47,53 @@ pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
 /// browser's request to it, which must be an ingress node.
 pub const BROWSER_VIA: &str = "virtax-browser-via";
 
-/// The browser a console asks for, when the node that carried its request
-/// to the console is an ingress node (`ingress`) and what it says of the
-/// browser holds.
+/// The browser a console asks for: None when it names none; else the
+/// browser when the node that carried its request to the console is an
+/// ingress node (`ingress`) and what it says of the browser holds, and the
+/// console's peer (the node that carried it) when it is not believed, for
+/// whatever reason, which it is counted under.
 pub fn browser(
     metadata: &tonic::metadata::MetadataMap,
     vouch: &virtax_cluster::proof::Vouch,
     ingress: impl Fn(IpAddr) -> bool,
-) -> Option<IpAddr> {
+) -> Option<Result<IpAddr, IpAddr>> {
     use base64::Engine as _;
-    let via: IpAddr = metadata.get(BROWSER_VIA)?.to_str().ok()?.parse().ok()?;
-    if !ingress(via) {
-        if once_a_while(&SAID_PEER) {
-            tracing::warn!(%via, "a console names a browser that no ingress node carried to it: it is not believed");
+    let via: IpAddr = metadata
+        .get(BROWSER_VIA)?
+        .to_str()
+        .ok()?
+        .parse::<IpAddr>()
+        .ok()?
+        .to_canonical();
+    let named = || -> Result<IpAddr, String> {
+        if !ingress(via) {
+            return Err("no ingress node carried it to the console".to_owned());
         }
-        return None;
-    }
-    let browser: IpAddr = metadata.get(BROWSER)?.to_str().ok()?.parse().ok()?;
-    let said = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(metadata.get(BROWSER_VOUCH)?.as_bytes())
-        .ok()?;
-    believed(
-        vouch,
-        &virtax_cluster::proof::Vouched::Browser(browser),
-        &said,
-    )
-    .then_some(browser)
+        let browser: IpAddr = metadata
+            .get(BROWSER)
+            .and_then(|named| named.to_str().ok()?.parse().ok())
+            .ok_or_else(|| "it names no browser".to_owned())?;
+        let said = metadata
+            .get(BROWSER_VOUCH)
+            .and_then(|said| {
+                base64::engine::general_purpose::STANDARD_NO_PAD
+                    .decode(said.as_bytes())
+                    .ok()
+            })
+            .ok_or_else(|| "it carries no vouch".to_owned())?;
+        believed(
+            vouch,
+            &virtax_cluster::proof::Vouched::Browser(browser),
+            &said,
+        )
+        .map(|()| browser)
+    };
+    Some(named().map_err(|why| {
+        if virtax_program::carried::once_a_minute_for(via) {
+            tracing::warn!(%via, why, "a browser a console names is not believed: it is counted under the node that carried it to the console");
+        }
+        via
+    }))
 }
 
 /// The nodes of the cluster a caller is told apart from: the control nodes
@@ -113,44 +134,130 @@ impl Nodes<'_> {
 
 fn is_at<'a>(ats: impl IntoIterator<Item = &'a str>, address: IpAddr) -> bool {
     let address = address.to_canonical();
+    let known = KNOWN
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ats.into_iter().any(|at| {
-        at.parse::<std::net::SocketAddr>()
+        match at
+            .parse::<std::net::SocketAddr>()
             .map(|at| at.ip())
             .or_else(|_| at.parse::<IpAddr>())
-            .is_ok_and(|at| at.to_canonical() == address)
+        {
+            Ok(at) => at.to_canonical() == address,
+            Err(_) => known.get(at) == Some(&address),
+        }
     })
 }
 
-/// Whether the header of a connection carried from `named.from` is
+/// What each control or ingress node at a name is known by: the lowest IPv4
+/// address its name last resolved to, which it connects from.
+static KNOWN: std::sync::LazyLock<std::sync::RwLock<HashMap<String, IpAddr>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How often the names of the control and ingress nodes are resolved again.
+const RESOLVED_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Resolves the names the control nodes and the ingress members are at,
+/// now and every [`RESOLVED_EVERY`], into what each is known by, until
+/// `stop`. A name that resolves to nothing keeps what it last did.
+pub async fn follow_names(
+    controls: Vec<virtax_cluster::Control>,
+    state: impl Fn() -> std::sync::Arc<virtax_cluster::state::State>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    loop {
+        let state = state();
+        let names: std::collections::BTreeSet<String> = controls
+            .iter()
+            .map(|control| control.at.as_str().to_owned())
+            .chain(
+                state
+                    .table::<virtax_cluster::state::Members>()
+                    .in_order()
+                    .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                        virtax_cluster::proto::learner::Kind::Ingress(ingress) => {
+                            Some(ingress.at.clone())
+                        }
+                        virtax_cluster::proto::learner::Kind::Worker(_) => None,
+                    }),
+            )
+            .filter(|at| at.parse::<IpAddr>().is_err())
+            .collect();
+        drop(state);
+        let mut found = HashMap::new();
+        for name in names {
+            if let Some(address) = virtax_cluster::known_by(&name).await {
+                found.insert(name, address);
+            }
+        }
+        {
+            let mut known = KNOWN
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.extend(found);
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(RESOLVED_EVERY) => {}
+        }
+    }
+}
+
+/// The address `name` is known by, for a test.
+#[cfg(test)]
+pub fn known_as(name: &str, address: IpAddr) {
+    KNOWN
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_owned(), address);
+}
+
+/// Whether the caller a header of a connection from `named.from` names is
 /// believed: only from a node that asks for others, and only with what a
-/// node of the cluster says of that very connection.
-pub fn believe_carried(
+/// node of the cluster says of that very connection. One not believed, for
+/// whatever reason, a worker's among them, is dropped, and the connection
+/// is counted under its peer's own address; nothing is closed for it.
+pub fn judge_carried(
     nodes: &Nodes<'_>,
     vouch: &virtax_cluster::proof::Vouch,
     named: &virtax_program::carried::Named,
-    said: &[u8],
+    said: Option<&[u8]>,
 ) -> bool {
-    if !nodes.asks_for_others(named.from.ip()) {
-        if once_a_while(&SAID_PEER) {
-            tracing::warn!(from = %named.from, "a header from a peer that is neither a control nor an ingress node: it is not believed and the connection is closed");
+    let judged = || -> Result<(), String> {
+        if !nodes.asks_for_others(named.from.ip()) {
+            return Err("its peer is neither a control nor an ingress node".to_owned());
         }
-        return false;
-    }
-    let carried = virtax_cluster::proof::Vouched::Carried {
-        caller: named.caller,
-        called: named.called,
-        from: named.from,
-        to: named.to,
+        let carried = virtax_cluster::proof::Vouched::Carried {
+            caller: named.caller,
+            called: named.called,
+            from: named.from,
+            to: named.to,
+        };
+        believed(
+            vouch,
+            &carried,
+            said.ok_or_else(|| "it carries no vouch".to_owned())?,
+        )
     };
-    believed(vouch, &carried, said)
+    match judged() {
+        Ok(()) => true,
+        Err(why) => {
+            if virtax_program::carried::once_a_minute_for(named.from.ip()) {
+                tracing::warn!(from = %named.from, caller = %named.caller, why, "a caller a header names is not believed: the header is dropped, and the connection is counted under its peer");
+            }
+            false
+        }
+    }
 }
 
 /// The caller of `request` as it is counted: the browser a console beside
 /// this node names (its peer is loopback, this node's own address or a
 /// control node's) as an ingress node vouched for it; or, by the fourteenth
-/// rules or newer (`carried`), the caller of the connection, an ingress
-/// node's own vouched for, unless it is a node that asks for others. None
-/// when its caller cannot be known so: before the fourteenth rules an
+/// rules or newer (`carried`), the caller of the connection: the one an
+/// ingress node vouched for, else the address the connection comes from, an
+/// ingress node's among them (it begins nothing of its own, so what it
+/// carries unbelieved is counted under it), unless it is a control node's.
+/// None when its caller cannot be known so: before the fourteenth rules an
 /// ingress node's copy cannot be told from a caller of its own.
 pub fn caller<T>(
     request: &tonic::Request<T>,
@@ -162,63 +269,30 @@ pub fn caller<T>(
     let beside = peer.is_loopback()
         || request.local_addr().map(|local| local.ip().to_canonical()) == Some(peer)
         || nodes.control(peer);
-    if beside && let Some(browser) = browser(request.metadata(), vouch, |via| nodes.ingress(via)) {
-        return Some(Caller::of(browser));
+    if beside && let Some(named) = browser(request.metadata(), vouch, |via| nodes.ingress(via)) {
+        return Some(Caller::of(named.unwrap_or_else(|via| via)));
     }
-    (carried && !nodes.asks_for_others(peer)).then(|| Caller::of(peer))
+    (carried && !nodes.control(peer)).then(|| Caller::of(peer))
 }
 
-/// The last time, in seconds since the epoch, that a node's clock off this
-/// one's was said, and a vouch no node made.
-static SAID_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SAID_NOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SAID_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How often each of those is said at most, in seconds.
-const SAID_EVERY: u64 = 60;
-
-fn once_a_while(last: &std::sync::atomic::AtomicU64) -> bool {
-    use std::sync::atomic::Ordering;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let before = last.load(Ordering::Relaxed);
-    now.saturating_sub(before) >= SAID_EVERY
-        && last
-            .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-}
-
-/// Whether what a node said of `vouched` holds; when it does not, says why
-/// at warn, at most once a minute for each why: a node whose clock is off
-/// this one's, with how far, or a vouch that no node made for this.
+/// Whether what a node said of `vouched` holds; when it does not, why: a
+/// node whose clock is off this one's, or a vouch that no node made for
+/// this (forged, sent again, or the connection's ends changed on the way, as
+/// an address translated between the ingress node and this one changes
+/// them).
 pub fn believed(
     vouch: &virtax_cluster::proof::Vouch,
     vouched: &virtax_cluster::proof::Vouched,
     said: &[u8],
-) -> bool {
+) -> Result<(), String> {
     use virtax_cluster::proof::Judged;
     match vouch.judge(vouched, said, std::time::SystemTime::now()) {
-        Judged::Holds => true,
-        Judged::Off { ahead } => {
-            if once_a_while(&SAID_OFF) {
-                tracing::warn!(
-                    ahead,
-                    within = virtax_cluster::proof::VOUCHED_WITHIN.as_secs(),
-                    "a node of the cluster vouches with its clock this many seconds off this node's: what it carries is not believed until the clocks agree"
-                );
-            }
-            false
-        }
-        Judged::Not => {
-            if once_a_while(&SAID_NOT) {
-                tracing::warn!(
-                    ?vouched,
-                    "a vouch that no node of the cluster made for this: forged, sent again, or the connection's ends changed on the way, as a NAT between the ingress node and this one changes them"
-                );
-            }
-            false
-        }
+        Judged::Holds => Ok(()),
+        Judged::Off { ahead } => Err(format!(
+            "its vouch was made with a clock {ahead} s off this node's, more than {} s",
+            virtax_cluster::proof::VOUCHED_WITHIN.as_secs()
+        )),
+        Judged::Not => Err("its vouch is no node's for this connection: forged, sent again, or its addresses translated on the way".to_owned()),
     }
 }
 
@@ -472,8 +546,8 @@ mod tests {
         assert_eq!(caller("198.51.100.1:1", None, true), None, "a control node");
         assert_eq!(
             caller("198.51.100.2:1", None, true),
-            None,
-            "an ingress node"
+            Some(Caller::of(at("198.51.100.2"))),
+            "what an ingress node carries unbelieved"
         );
         // A console beside this node, on loopback, its own address or a control node's.
         for console in ["127.0.0.1:1", "10.0.0.1:1", "198.51.100.1:1"] {
@@ -485,8 +559,10 @@ mod tests {
                 );
             }
         }
-        // A worker holds the key too: its own vouch names nobody, from it or
-        // carried by it to a console, and its call is counted as its own.
+        // A worker holds the key too: its own vouch names nobody. Calling
+        // directly it is counted as its own; a browser it carried to the
+        // console is counted under it, the console's peer. A browser not
+        // believed for any reason is counted under the console's peer.
         assert_eq!(
             caller("198.51.100.3:1", named("198.51.100.2"), true),
             Some(Caller::of(at("198.51.100.3"))),
@@ -494,7 +570,7 @@ mod tests {
         );
         assert_eq!(
             caller("127.0.0.1:1", named("198.51.100.3"), true),
-            Some(Caller::of(at("127.0.0.1"))),
+            Some(Caller::of(at("198.51.100.3"))),
             "a browser a worker carried to the console"
         );
         assert_eq!(
@@ -503,7 +579,7 @@ mod tests {
                 Some(("192.0.2.8", said.clone(), "198.51.100.2")),
                 true
             ),
-            Some(Caller::of(at("127.0.0.1"))),
+            Some(Caller::of(at("198.51.100.2"))),
             "a vouch for another browser names none"
         );
         assert_eq!(
@@ -512,13 +588,13 @@ mod tests {
                 Some(("192.0.2.7", vec![0; 40], "198.51.100.2")),
                 true
             ),
-            Some(Caller::of(at("127.0.0.1"))),
+            Some(Caller::of(at("198.51.100.2"))),
             "a vouch no node made"
         );
     }
 
     #[test]
-    fn a_header_is_believed_only_from_a_control_or_an_ingress_node() {
+    fn a_header_is_believed_only_from_a_control_or_an_ingress_node_and_dropped_from_any_other() {
         let (controls, state, vouch) = cluster();
         let nodes = Nodes {
             controls: &controls,
@@ -549,11 +625,22 @@ mod tests {
         ] {
             let named = named(from);
             assert_eq!(
-                believe_carried(&nodes, &vouch, &named, &said(&named)),
+                judge_carried(&nodes, &vouch, &named, Some(&said(&named))),
                 believed,
                 "{from}: the worker's own vouch is the key's as much as an ingress node's"
             );
         }
+        let named = named("198.51.100.2:41000");
+        assert!(
+            !judge_carried(&nodes, &vouch, &named, None),
+            "an ingress node's header with no vouch"
+        );
+        let mut wrong = said(&named);
+        wrong[20] ^= 1;
+        assert!(
+            !judge_carried(&nodes, &vouch, &named, Some(&wrong)),
+            "an ingress node's header whose vouch fails"
+        );
     }
 
     #[test]
@@ -572,5 +659,35 @@ mod tests {
             "a worker, whose machines call as anyone does"
         );
         assert!(!asks("203.0.113.9"), "anyone else");
+    }
+
+    #[test]
+    fn a_node_at_a_name_is_known_by_the_lowest_address_its_name_last_resolved_to() {
+        use virtax_cluster::proto::{Ingress, Learner, Member, learner};
+        let mut state = virtax_cluster::state::State::default();
+        let Ok(_) = state.put::<virtax_cluster::state::Members>(Member {
+            node: Some(Learner {
+                kind: Some(learner::Kind::Ingress(Ingress {
+                    name: "i2".to_owned(),
+                    at: "ingress-2.cluster.test".to_owned(),
+                })),
+            }),
+            ..Member::default()
+        });
+        let controls = [virtax_cluster::Control {
+            name: "ctl-1".to_owned().into(),
+            at: "control-1.cluster.test".to_owned().into(),
+        }];
+        let nodes = Nodes {
+            controls: &controls,
+            state: &state,
+        };
+        let at = |text: &str| -> IpAddr { text.parse().expect("an address") };
+        assert!(!nodes.ingress(at("198.51.100.20")), "not resolved yet");
+        known_as("ingress-2.cluster.test", at("198.51.100.20"));
+        known_as("control-1.cluster.test", at("198.51.100.21"));
+        assert!(nodes.ingress(at("198.51.100.20")));
+        assert!(nodes.control(at("198.51.100.21")));
+        assert!(!nodes.ingress(at("198.51.100.21")));
     }
 }

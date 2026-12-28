@@ -46,6 +46,8 @@ const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host")
 /// believes the browser by them alone.
 const BROWSER: HeaderName = HeaderName::from_static("virtax-browser");
 const BROWSER_VOUCH: HeaderName = HeaderName::from_static("virtax-browser-vouch");
+/// The console's own peer, which the console alone says to control.
+const BROWSER_VIA: HeaderName = HeaderName::from_static("virtax-browser-via");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const HOP_BY_HOP: [HeaderName; 6] = [
@@ -232,6 +234,7 @@ impl Forwarding {
         // Only this node names the browser to the console, never the caller.
         parts.headers.remove(BROWSER);
         parts.headers.remove(BROWSER_VOUCH);
+        parts.headers.remove(BROWSER_VIA);
         if let Upstream::Console(controls, _) = &self.to
             && let Some(vouch) = controls.vouch()
         {
