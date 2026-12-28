@@ -32,6 +32,10 @@ pub use cluster::{
     SeenFile, Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
+#[cfg(feature = "testing")]
+pub use engine::given_up_lingers;
+#[cfg(feature = "testing")]
+pub use engine::warm_paused;
 pub use engine::{
     DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
 };
@@ -106,6 +110,17 @@ pub enum EngineError {
     Behind {
         volume: VolumeName,
         layer: LayerName,
+    },
+    /// A live layer whose log does not read back whole: what the pool or
+    /// this worker's push marker holds goes on past where it read back to.
+    /// It is not opened, and nothing of it is written over.
+    #[error(
+        "the log of live layer {layer} does not read back whole: it reads back to {end}, but {why}; it is not served here, and nothing of it is written over"
+    )]
+    LogNotWhole {
+        layer: LayerName,
+        end: u64,
+        why: String,
     },
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
@@ -192,4 +207,31 @@ pub trait PageSource {
 pub trait PageSink: Sync {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
+}
+
+/// For a test: what the newest checkpoint of layer `layer`, in its dir
+/// `dir` on this worker's disk, says of the log: where it reaches, the next
+/// batch's sequence, and every segment of the log its map names. None
+/// without one.
+#[cfg(feature = "testing")]
+pub fn newest_checkpoint_names(
+    dir: &std::path::Path,
+    layer: &str,
+    segment: u64,
+) -> Result<Option<(u64, u64, Vec<u32>)>, EngineError> {
+    let newest = layer::newest_checkpoint(
+        Some(dir),
+        &std::collections::BTreeMap::new(),
+        segment,
+        format::tag(layer),
+    )?;
+    Ok(newest.map(|checkpoint| {
+        (
+            checkpoint.at,
+            checkpoint.seq,
+            layer::referenced(&checkpoint.extents, segment)
+                .into_iter()
+                .collect(),
+        )
+    }))
 }
