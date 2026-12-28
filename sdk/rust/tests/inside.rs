@@ -1008,31 +1008,32 @@ async fn typed_again(kept: virtax::KeptInput, typed: &[u8], read: u64) -> Vec<St
 }
 
 /// An end still on its way when the call broke is lost, and the command would wait for it: a join again types it again
-/// after what the command had not read, on its own input always, for an end it already has is let fall.
+/// after what the command had not read. A keeper made for an exec without a terminal does so always, for an end the
+/// command already has is let fall.
 #[tokio::test]
 async fn join_again_types_the_end_of_the_input_again_when_it_was_typed() {
     use virtax::KeptInput;
-    assert_eq!(
-        typed_again(KeptInput::new(), b"12345678", 8).await,
-        ["<end>"]
-    );
-    assert_eq!(
-        typed_again(KeptInput::new(), b"12345678", 5).await,
-        ["678", "<end>"]
-    );
+    let pipe = || KeptInput::for_exec(&Exec::new(["wc", "-c"]));
+    assert_eq!(typed_again(pipe(), b"12345678", 8).await, ["<end>"]);
+    assert_eq!(typed_again(pipe(), b"12345678", 5).await, ["678", "<end>"]);
 }
 
-/// On a terminal an end is a key a shell takes for exit: it is typed again only when the command had not read all that
-/// was typed, so that the end cannot have reached it.
+/// On a terminal an end is a key a shell takes for exit: a keeper made for an exec with a terminal, or one made not
+/// knowing (new), types it again only when the command had not read all that was typed, so that the end cannot have
+/// reached it; never a second end when it read all.
 #[tokio::test]
 async fn on_a_terminal_join_again_types_the_end_again_only_when_something_was_not_read() {
     use virtax::KeptInput;
+    let terminal = || KeptInput::for_exec(&Exec::new(["sh"]).terminal(Terminal::new(80, 24)));
+    assert_eq!(typed_again(terminal(), b"ls\n", 1).await, ["s\n", "<end>"]);
+    assert!(typed_again(terminal(), b"ls\n", 3).await.is_empty());
     assert_eq!(
-        typed_again(KeptInput::on_a_terminal(), b"ls\n", 1).await,
+        typed_again(KeptInput::new(), b"ls\n", 1).await,
         ["s\n", "<end>"]
     );
+    assert!(typed_again(KeptInput::new(), b"ls\n", 3).await.is_empty());
     assert!(
-        typed_again(KeptInput::on_a_terminal(), b"ls\n", 3)
+        typed_again(KeptInput::default(), b"ls\n", 3)
             .await
             .is_empty()
     );

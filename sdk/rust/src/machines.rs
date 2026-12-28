@@ -233,9 +233,9 @@ impl MachineHandle {
     /// the caller has had, and typing again what `kept` has that the command had not
     /// read, before what `typed` gives: nothing it wrote and nothing typed is lost or given twice, unless more than
     /// is kept came meanwhile, which [`Written::Missed`](crate::Written::Missed) says. When the input was ended, its
-    /// end is typed again after those bytes, for it may have been lost with the call; on a terminal
-    /// ([`KeptInput::on_a_terminal`](crate::KeptInput::on_a_terminal)) only when the command had not read all that
-    /// was typed, as an end there is a key. The answer begins with
+    /// end is typed again after those bytes, for it may have been lost with the call: without a terminal whenever it
+    /// was typed, for a keeper made by [`KeptInput::for_exec`](crate::KeptInput::for_exec); else only when the
+    /// command had not read all that was typed, as an end on a terminal is a key. The answer begins with
     /// [`Written::Joined`](crate::Written::Joined). What `typed` gives is kept too, for the join after.
     ///
     /// # Errors
