@@ -1488,6 +1488,17 @@ impl nodes_server::Nodes for Nodes {
         ))))
     }
 
+    async fn agreed_up_to(
+        &self,
+        _request: Request<crate::proto::AgreedUpToRequest>,
+    ) -> Result<Response<crate::proto::AgreedUpToAnswer>, Status> {
+        let Some(raft) = self.proposer.raft.as_ref().filter(|raft| raft.is_leader()) else {
+            return Err(NotProposed::NoLeader.status());
+        };
+        let at = crate::raft::agreed_up_to(raft).await?;
+        Ok(Response::new(crate::proto::AgreedUpToAnswer { at: at.0 }))
+    }
+
     async fn usage_reports(
         &self,
         _request: Request<crate::proto::UsageReportsRequest>,
