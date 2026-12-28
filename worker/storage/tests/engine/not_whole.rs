@@ -518,3 +518,80 @@ fn a_batch_absent_past_the_asking_but_within_the_pool_s_patience_opens() {
     drop(disk);
     let _ = other.stop();
 }
+
+/// A frozen layer not yet whole in the pool, whose copy ends before the
+/// pool's log (its part before the last cut to half) while the pool lost the
+/// first batch of its last segment, past where the copy ends: it opens from
+/// the pool, as far as the pool reads back, and the copy's parts from where
+/// that read ended are kept beside it to be looked at, as they were.
+#[test]
+fn a_frozen_copy_the_pool_reads_short_of_keeps_its_parts_past_the_read() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&v()).expect("warm");
+    let mut model = Model::new(SIZE);
+    for round in 0..14u64 {
+        model.write(&disk, (round % 8) * MIB, &pattern(round + 1, MIB as usize));
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    // Frozen, and kept sealed in the pool across the stop and the start
+    // after it: its whole map held back until the warm below.
+    virtax_storage::engine::hold_whole_of(Some("v-0"));
+    engine.freeze(&v(), LayerName::from("v-1")).expect("frozen");
+    let places: BTreeMap<u32, u64> = engine
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .map(|(ordinal, _, at)| (ordinal, at))
+        .collect();
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let last = *places.keys().next_back().expect("a last segment");
+    first_batch_lost(&place, places[&last]);
+    let dir = place.dir.path().join("worker-0/layers/v-0");
+    let part = dir.join((last - 1).to_string());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .expect("the part before the last")
+        .set_len(SEGMENT / 2)
+        .expect("cut to half");
+    let parts = files_of(&dir);
+    let again = place.worker("worker-0");
+    again.asking_again_at_most(Duration::from_secs(1));
+    let opened = again.warm(&v());
+    virtax_storage::engine::hold_whole_of(None);
+    let kept: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".past-the-end")
+                        .then(|| (name, std::fs::read(entry.path()).unwrap_or_default()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !kept.is_empty(),
+        "the copy's parts past the pool's read are kept: {:?}",
+        opened.as_ref().err()
+    );
+    for (name, bytes) in &kept {
+        let ordinal = name.split('.').next().unwrap_or_default();
+        assert!(
+            parts.get(ordinal) == Some(bytes),
+            "{name} is the copy's part {ordinal} as it was"
+        );
+    }
+    let _ = again.stop();
+}

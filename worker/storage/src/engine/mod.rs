@@ -46,6 +46,8 @@ pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
 pub use layer::Twice;
 #[cfg(feature = "testing")]
+pub use layer::hold_whole_of;
+#[cfg(feature = "testing")]
 pub use layer::set_aside_cleaning_for;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};

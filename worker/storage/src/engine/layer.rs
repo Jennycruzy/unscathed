@@ -6173,12 +6173,40 @@ fn write_whole_map(
     Ok((places, end, extents.len()))
 }
 
+/// For a test: the frozen layers, by the start of their names, whose whole
+/// map is not written, in any engine of this process: they stay sealed in
+/// the pool, not whole, across a stop and the start after it.
+#[cfg(feature = "testing")]
+static WHOLE_HELD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "testing")]
+fn whole_held(name: &str) -> bool {
+    WHOLE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|prefix| name.starts_with(prefix.as_str()))
+}
+
+/// Holds back the whole map of every frozen layer whose name begins with
+/// `prefix`, in every engine of this process, for a test; None for none.
+#[cfg(feature = "testing")]
+pub fn hold_whole_of(prefix: Option<&str>) {
+    *WHOLE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = prefix.map(str::to_owned);
+}
+
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     if layer
         .short_of_frozen
         .load(std::sync::atomic::Ordering::Acquire)
     {
         tracing::error!(layer = %layer.name, end = layer.log().end, "a frozen layer reaches less than where its freeze recorded it ends, in this worker's copy and in the pool: a power loss took the rest before it was safe. It is never told whole, and no point of it becomes ready");
+        return Ok(());
+    }
+    #[cfg(feature = "testing")]
+    if whole_held(layer.name.as_str()) {
         return Ok(());
     }
     // Whole in the pool once its map is written there: a power loss costs

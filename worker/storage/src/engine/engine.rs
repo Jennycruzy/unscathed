@@ -2122,11 +2122,41 @@ impl Engine {
         let layer = if self.set_aside_unless_fits(name, &found, true, None)? {
             match self.recovered(name, &found, Phase::Sealed)? {
                 Recovered::Opened(layer) => layer,
+                // The copy is held, not set aside, until the pool's read is
+                // taken: put back where the read fails, and where the read
+                // ends short of what this worker pushed, its parts past that
+                // end are kept to be looked at (they may be the only bytes of
+                // that tail) before it goes.
                 Recovered::PoolGoesOn(why) => {
-                    let dir = self.shared.layers_root.join(escaped(name.as_str()));
-                    let pushed = pushed_through(&dir, name);
-                    self.set_aside(name, &why)?;
-                    self.replayed(name, &found, end, Phase::Sealed, pushed)?
+                    let held = self.hold(name)?;
+                    let pushed = held.as_deref().and_then(|held| pushed_through(held, name));
+                    match self.replayed(name, &found, end, Phase::Sealed, pushed) {
+                        Ok(layer) => {
+                            if let Some(held) = held {
+                                let (_, reached) = layer.pushed_and_end();
+                                if let Some(through) = pushed.filter(|through| reached < *through) {
+                                    let kept = super::store::keep_past(
+                                        &held,
+                                        layer.store.dir(),
+                                        layer.store.ordinal(reached),
+                                    )?;
+                                    tracing::error!(layer = %name, reached, through, kept = ?kept, "a frozen layer read from the pool reads back short of what this worker pushed of it: the parts of this worker's copy from where the read ended are kept under these names, to be looked at, removed a week from now or when the worker's disk is short of room");
+                                }
+                                self.drop_held(name, held, Some(why))?;
+                            }
+                            layer
+                        }
+                        Err(error) => {
+                            if let Some(held) = held {
+                                remove_dir(
+                                    &self.shared.layers_root.join(escaped(name.as_str())),
+                                    name,
+                                )?;
+                                self.put_held_back(name, &held)?;
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
             }
         } else if mine && !found.log.is_empty() {

@@ -18,6 +18,41 @@ pub(super) const PAST_THE_END: &str = ".past-the-end";
 /// short first.
 const KEPT_ASIDE: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// Keeps in `into`, a layer's dir, the parts of the copy in `from` from
+/// segment `first` on, under names a part set aside past the log's end has
+/// (kept a week, unless room runs short first): linked, or copied where a
+/// link cannot be made, so `from` keeps them until it goes. Answers the
+/// names.
+pub(super) fn keep_past(from: &Path, into: &Path, first: u32) -> Result<Vec<PathBuf>, StoreError> {
+    let entries = fs::read_dir(from)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(io(format!("reading the parts in {}", from.display())))?;
+    let mut kept = Vec::new();
+    for entry in entries {
+        let Some(ordinal) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .filter(|ordinal| *ordinal >= first)
+        else {
+            continue;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let to = into.join(format!("{ordinal}.{nanos:x}{PAST_THE_END}"));
+        fs::hard_link(entry.path(), &to)
+            .or_else(|_| fs::copy(entry.path(), &to).map(|_| ()))
+            .map_err(io(format!(
+                "keeping {} as {}",
+                entry.path().display(),
+                to.display()
+            )))?;
+        kept.push(to);
+    }
+    Ok(kept)
+}
+
 /// Removes every part set aside past a log's end under `root`, the layers'
 /// dir, and answers the bytes freed: room comes before what was kept to be
 /// looked at.
