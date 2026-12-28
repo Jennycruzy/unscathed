@@ -2239,7 +2239,7 @@ fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
     settle(&engine);
     let before = stats(&engine, "v-0").checkpoint;
     let copy = root.join("layers").join("v-0");
-    let slow = Duration::from_millis(1500);
+    let slow = Duration::from_secs(4);
     slow_copies(&copy, slow);
     fail_syncs(&root, true);
     let begun = Instant::now();
@@ -2247,13 +2247,14 @@ fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
         // The write-out's sync of the tail begins first, and fails once
         // its slow sync answers.
         threads.spawn(|| engine.write_out());
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_secs(2));
         // The checkpoint's turn begins while it is under way.
         threads.spawn(|| assert!(engine.checkpoint_turn(&volume)));
-        // After the write-out's sync has failed, before the checkpoint's
-        // own syncs answer: those answer well.
+        // After the write-out's sync has failed (at `slow`), before the
+        // checkpoint's own first sync answers (at two seconds and `slow`):
+        // a second each side, as a loaded host may start a thread late.
         thread::sleep(
-            (begun + slow + Duration::from_millis(250)).saturating_duration_since(Instant::now()),
+            (begun + slow + Duration::from_secs(1)).saturating_duration_since(Instant::now()),
         );
         fail_syncs(&root, false);
     });
