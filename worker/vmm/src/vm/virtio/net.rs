@@ -776,6 +776,9 @@ mod tests {
     #[test]
     #[ignore = "makes a tap, opens vhost-net and KVM: needs root"]
     fn the_tap_gives_packets_only_to_the_queue_pairs_the_driver_says_it_uses() {
+        if !crate::lacking::vhost_net() {
+            return;
+        }
         let tap = Tap::new("q");
         let vm = crate::vm::arch::machine_for_tests();
         let routes = Arc::new(
@@ -909,6 +912,9 @@ mod tests {
     #[test]
     #[ignore = "makes a tap, opens vhost-net and KVM: needs root"]
     fn a_net_started_from_a_state_gives_packets_to_as_many_pairs_as_its_driver_used() {
+        if !crate::lacking::vhost_net() {
+            return;
+        }
         let tap = Tap::new("s");
         let vm = crate::vm::arch::machine_for_tests();
         let routes = Arc::new(
