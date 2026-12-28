@@ -774,13 +774,17 @@ impl Real {
     /// For tests: where the loop of this worker's reports stands and since
     /// when, the batch it proposes (each report's start, its sequences, how
     /// many tries, to which control node, the last error), how many wait
-    /// behind it, and the control node this worker takes to lead now.
+    /// behind it, the control node this worker takes to lead now, and what
+    /// the last change it sent on to a control node came to there: that
+    /// node's name and address, and its answer's code and words, whether it
+    /// was the node's own no, whether it was never sent, and its source.
     #[cfg(test)]
     pub fn reports_said(&self) -> String {
         let leads = self.reports_seen.leader();
+        let answered = self.cluster.proposer().last_said();
         let at = self.reports_seen.at();
         format!(
-            "the loop of reports is at {:?} for {:?}, {} reports waiting; the last batch proposed, sequences {:?}, try {} to {:?}, last error {:?}: {:?}; the control node it takes to lead now: {leads:?}",
+            "the loop of reports is at {:?} for {:?}, {} reports waiting; the last batch proposed, sequences {:?}, try {} to {:?}, last error {:?}: {:?}; the control node it takes to lead now: {leads:?}; what the last change sent on came to: {answered:?}",
             at.stage,
             at.since.map(|since| since.elapsed()),
             at.pending,
@@ -2976,7 +2980,7 @@ impl Cluster for Real {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
         let state = self.cluster.repository().merged();
-        let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
+        let mut routes = crate::net::routes(&state, at.0, &self.node, tap, &self.resolved);
         let common = self.cluster.common();
         routes.services = common
             .host_services
