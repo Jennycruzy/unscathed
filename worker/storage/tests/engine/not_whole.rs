@@ -672,3 +672,110 @@ fn a_frozen_copy_the_pool_hides_a_piece_of_is_read_whole_once_it_shows() {
     drop(disk);
     let _ = again.stop();
 }
+
+/// A pool whose first `slow` reads each take `delay`.
+struct SlowFirst {
+    pool: Arc<dyn PoolIo>,
+    delay: Duration,
+    slow: AtomicU64,
+}
+
+impl SlowFirst {
+    fn wait(&self) {
+        let left = self
+            .slow
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        if left.is_ok() {
+            thread::sleep(self.delay);
+        }
+    }
+}
+
+impl Through for SlowFirst {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.wait();
+        self.pool.read(at, into)
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.wait();
+        self.pool.read_then(at, len, done);
+    }
+}
+
+through!(SlowFirst);
+
+/// The frozen copy of the lost case, its open's first try refused (read
+/// short of what this worker pushed) only after the warm's deadline, as a
+/// slow pool's read ends it: the warm takes one more try, reads it short,
+/// and opens, the copy's parts past the read kept; never refused for good.
+#[test]
+fn a_frozen_read_refused_past_the_deadline_is_tried_once_more_and_read_short() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&v()).expect("warm");
+    let mut model = Model::new(SIZE);
+    for round in 0..14u64 {
+        model.write(&disk, (round % 8) * MIB, &pattern(round + 1, MIB as usize));
+        disk.flush().expect("a flush");
+    }
+    settle(&engine);
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
+    engine.freeze(&v(), LayerName::from("v-1")).expect("frozen");
+    let places: BTreeMap<u32, u64> = engine
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .map(|(ordinal, _, at)| (ordinal, at))
+        .collect();
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let last = *places.keys().next_back().expect("a last segment");
+    first_batch_lost(&place, places[&last]);
+    let dir = place.dir.path().join("worker-0/layers/v-0");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join((last - 1).to_string()))
+        .expect("the part before the last")
+        .set_len(SEGMENT / 2)
+        .expect("cut to half");
+    let slow = Arc::new(SlowFirst {
+        pool: place.base(),
+        delay: Duration::from_millis(150),
+        slow: AtomicU64::new(4),
+    });
+    let again = place.worker_on("worker-0", Arc::clone(&slow) as Arc<dyn PoolIo>);
+    again.asking_again_at_most(Duration::from_millis(100));
+    let opened = again.warm(&v());
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
+    assert!(
+        opened.is_ok(),
+        "read short at the try after the deadline, not refused: {:?}",
+        opened.as_ref().err()
+    );
+    let kept = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".past-the-end")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert!(kept > 0, "the copy's parts past the read are kept");
+    drop(opened);
+    let _ = again.stop();
+}

@@ -500,9 +500,11 @@ impl Engine {
         tail: &Tail,
         until_resumed: bool,
     ) -> Result<Arc<Disk>, EngineError> {
-        let taken = self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, |last| {
-            self.take_over_once(volume, tail, until_resumed, last)
-        });
+        let taken = self.asking_again(
+            volume,
+            super::TAKEN_OVER_ASKED_AGAIN_MOST,
+            |last, _frozen_again| self.take_over_once(volume, tail, until_resumed, last),
+        );
         if taken.is_err() {
             self.forget_empty_slot(volume);
         }

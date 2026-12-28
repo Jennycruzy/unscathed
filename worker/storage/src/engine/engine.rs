@@ -814,8 +814,8 @@ impl Engine {
         until_resumed: bool,
         overtaken: bool,
     ) -> Result<Arc<Disk>, EngineError> {
-        let warmed = self.asking_again(volume, ASKED_AGAIN_MOST, |last| {
-            self.warm_as_once(volume, until_resumed, last, overtaken)
+        let warmed = self.asking_again(volume, ASKED_AGAIN_MOST, |last, frozen_again| {
+            self.warm_as_once(volume, until_resumed, last, frozen_again, overtaken)
         });
         if warmed.is_err() {
             self.forget_empty_slot(volume);
@@ -832,7 +832,7 @@ impl Engine {
         &self,
         volume: &VolumeName,
         most: Duration,
-        mut open: impl FnMut(bool) -> Result<T, EngineError>,
+        mut open: impl FnMut(bool, bool) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         let most = most.min(
             *self
@@ -850,12 +850,18 @@ impl Engine {
             .filter_map(|(_, pool)| pool.patience())
             .fold(most, Duration::max);
         let started = Instant::now();
+        let mut frozen_again = true;
         let mut lacked: Option<(LayerName, Vec<u32>)> = None;
         loop {
             // On the last try a frozen layer that lacks a place opens warned,
             // as it always did; a live one is refused.
             let last = started.elapsed() >= most;
-            match open(last) {
+            // A frozen layer read from the pool short of what this worker
+            // pushed is asked again for as long as the pools' patience lasts
+            // (`frozen_again`), and once more after it with no asking again,
+            // so that it is read short then, never refused for good.
+            let again = frozen_again && started.elapsed() < not_whole_most;
+            match open(last, again) {
                 Err(EngineError::Unplaced { layer, segments }) if !last => {
                     if lacked.is_none() {
                         tracing::warn!(%volume, %layer, ?segments, "a live layer's map reaches segments of its log that no place in the worker's answer holds: the volume is asked again");
@@ -874,6 +880,13 @@ impl Engine {
                 // view of the record behind, a read the pool answered absent
                 // once), and only one that still reads back short at the
                 // last try is refused, told the worker once.
+                Err(EngineError::LogNotWhole { .. })
+                    if again && started.elapsed() >= not_whole_most =>
+                {
+                    // Past the deadline: one more try, a frozen read taken
+                    // short; a live refusal is refused again on it.
+                    frozen_again = false;
+                }
                 Err(EngineError::LogNotWhole { .. }) if started.elapsed() < not_whole_most => {
                     if self.shared.pause(ASKED_AGAIN_EVERY) {
                         return Err(EngineError::Stopped);
@@ -966,6 +979,7 @@ impl Engine {
         volume: &VolumeName,
         until_resumed: bool,
         last: bool,
+        frozen_again: bool,
         overtaken: bool,
     ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
@@ -1081,7 +1095,7 @@ impl Engine {
         for together in chain.frozen.chunks(READ_AHEAD) {
             let mut read = self.read_ahead_of_opening(together, &segments);
             for name in together {
-                frozen.push(self.frozen_layer(name, &segments, read.remove(name), !last)?);
+                frozen.push(self.frozen_layer(name, &segments, read.remove(name), frozen_again)?);
             }
         }
         if !last {
