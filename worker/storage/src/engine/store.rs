@@ -1529,6 +1529,8 @@ impl LayerStore {
         {
             file.set_len(self.segment)
                 .map_err(io(format!("sizing {}", path.display())))?;
+            // Sized anew: every page of it is the part's from now on.
+            crate::durable::wrote(&path, 0, self.segment);
             self.new_parts
                 .lock()
                 .map_err(|_| StoreError::Stopped)?
@@ -1543,7 +1545,13 @@ impl LayerStore {
         let ordinal = self.ordinal(address);
         self.file(ordinal)?
             .write_all_at(data, address % self.segment)
-            .map_err(io(format!("writing layer {} locally", self.name)))
+            .map_err(io(format!("writing layer {} locally", self.name)))?;
+        crate::durable::wrote(
+            &self.dir.join(ordinal.to_string()),
+            address % self.segment,
+            data.len() as u64,
+        );
+        Ok(())
     }
 
     pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
@@ -1610,6 +1618,7 @@ impl LayerStore {
                     .and_then(|()| file.set_len(self.segment))
                     .and_then(|()| file.sync_all())
                     .map_err(io(format!("cutting {} at {within}", path.display())))?;
+                crate::durable::wrote(&path, within, self.segment - within);
                 crate::durable::synced(&path);
             }
         }
