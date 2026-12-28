@@ -428,10 +428,19 @@ impl Proposer {
         )
     }
 
+    /// The term this node knows the cluster to be in.
+    fn term(&self) -> Option<u64> {
+        Some(self.raft.as_ref()?.metrics().borrow_watched().current_term)
+    }
+
     /// Returns once `node` is no longer the control node this node takes to
-    /// lead.
-    async fn gone(&self, node: u64) {
-        while self.leader() == Some(node) {
+    /// lead, or leads in a term newer than `term`: one started again, whose
+    /// old program can never answer what was asked of it before. The term is
+    /// this node's own raft's, as it hears the leader: a node that hears
+    /// nothing from the new one goes on waiting for the other end, the
+    /// leader unheard for [`crate::heard::LEADER_LOST_AFTER`].
+    async fn gone(&self, node: u64, term: Option<u64>) {
+        while self.leader() == Some(node) && self.term() <= term {
             tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8).await;
         }
     }
@@ -596,11 +605,12 @@ impl Proposer {
                 }),
             };
             let mut up = up.clone();
+            let term = self.term();
             let call = up.propose(request);
             let answered = if leader == Some(*node) {
                 tokio::select! {
                     answered = call => Some(answered),
-                    () = self.gone(*node) => None,
+                    () = self.gone(*node, term) => None,
                 }
             } else {
                 tokio::time::timeout(NOT_LEADING_PATIENCE, call).await.ok()
