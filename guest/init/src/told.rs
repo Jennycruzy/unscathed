@@ -336,6 +336,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         remove(
             &top,
             &gone.path,
+            gone.size,
             |found, bytes| gone.is(found, bytes),
             &mut touched,
         )?;
@@ -344,6 +345,7 @@ pub fn tell(root: &Path, told: &[File], earlier: &[File]) -> io::Result<()> {
         remove(
             &top,
             &named(&gone.path),
+            gone.bytes.len() as u64,
             |found, bytes| regular(found) && bytes == Some(gone.bytes.as_slice()),
             &mut touched,
         )?;
@@ -589,7 +591,7 @@ fn still(top: &OwnedFd, wrote: &Wrote, bytes: Bytes) -> io::Result<bool> {
     match bytes {
         Bytes::Unread => Ok(true),
         Bytes::Read => {
-            let bytes = read_at(&directory, name).ok();
+            let bytes = read_at(&directory, name, wrote.size).ok();
             Ok(wrote.is(&found, bytes.as_deref()))
         }
     }
@@ -622,11 +624,13 @@ fn split(path: &str) -> (&[u8], &[u8]) {
 
 /// Removes the file at `path` while `ours` says it is the one init wrote,
 /// from its status and its bytes; nothing when it is gone already, or is
-/// another's now. Its directory is touched either way, so that the staged
+/// another's now. Its bytes are read only while it is a file of the `size`
+/// init wrote: one of another size is another's by its status alone. Its directory is touched either way, so that the staged
 /// copies a stop left beside it go with it.
 fn remove(
     top: &OwnedFd,
     path: &str,
+    size: u64,
     ours: impl Fn(&FileStat, Option<&[u8]>) -> bool,
     touched: &mut Touched,
 ) -> io::Result<()> {
@@ -642,8 +646,8 @@ fn remove(
         Err(errno) => return Err(errno.into()),
     };
     if let Some(found) = found {
-        let bytes = match regular(&found) {
-            true => read_at(&directory, name).ok(),
+        let bytes = match regular(&found) && u64::try_from(found.st_size).ok() == Some(size) {
+            true => read_at(&directory, name, size).ok(),
             false => None,
         };
         match ours(&found, bytes.as_deref()) {
@@ -660,7 +664,15 @@ fn remove(
     touched.add(&directory, parent, name)
 }
 
-fn read_at(directory: &OwnedFd, name: &[u8]) -> io::Result<Vec<u8>> {
+#[cfg(test)]
+thread_local! {
+    /// How many bytes [`read_at`] has read on this thread.
+    static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of the file `name`, a byte more than `most` at most: one that
+/// grew since its status was read is told by its length.
+fn read_at(directory: &OwnedFd, name: &[u8], most: u64) -> io::Result<Vec<u8>> {
     let mut opened = std::fs::File::from(nix::fcntl::openat(
         directory,
         name,
@@ -668,7 +680,11 @@ fn read_at(directory: &OwnedFd, name: &[u8]) -> io::Result<Vec<u8>> {
         Mode::empty(),
     )?);
     let mut bytes = Vec::new();
-    opened.read_to_end(&mut bytes)?;
+    (&mut opened)
+        .take(most.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    #[cfg(test)]
+    READ.with(|read| read.set(read.get() + bytes.len() as u64));
     Ok(bytes)
 }
 

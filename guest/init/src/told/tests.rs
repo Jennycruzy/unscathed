@@ -949,3 +949,26 @@ fn a_file_whose_directory_moved_before_its_placing_is_placed_nowhere_and_leaves_
         assert!(left.is_empty(), "{directory} holds {left:?}");
     }
 }
+
+/// A file in the place of one init wrote, whose status is not the one init
+/// left, is another's, and init knows it by its status alone: none of its
+/// bytes are read.
+#[test]
+fn a_file_whose_status_is_not_init_s_is_left_without_its_bytes_read() {
+    let root = tempfile::tempdir().unwrap();
+    tell(root.path(), &[file("/etc/app/one", b"init's")], &[]).unwrap();
+    let theirs = vec![7u8; 4 << 20];
+    std::fs::write(at(root.path(), "/etc/app/one.new"), &theirs).unwrap();
+    std::fs::rename(
+        at(root.path(), "/etc/app/one.new"),
+        at(root.path(), "/etc/app/one"),
+    )
+    .unwrap();
+    super::READ.with(|read| read.set(0));
+    tell(root.path(), &[], &[]).unwrap();
+    assert_eq!(
+        std::fs::read(at(root.path(), "/etc/app/one")).unwrap(),
+        theirs
+    );
+    assert_eq!(super::READ.with(std::cell::Cell::get), 0);
+}
