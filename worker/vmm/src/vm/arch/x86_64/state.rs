@@ -1080,8 +1080,8 @@ mod tests {
         };
         let (without, _, _) = machine(false);
         if !stable(&without) {
-            eprintln!(
-                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare"
+            crate::lacking::lacks(
+                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare",
             );
             return;
         }
@@ -1280,8 +1280,8 @@ mod tests {
             vm.get_clock().expect("the clock reads").flags & kvm_bindings::KVM_CLOCK_TSC_STABLE != 0
         };
         if !stable(&vm) {
-            eprintln!(
-                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare"
+            crate::lacking::lacks(
+                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare",
             );
             return;
         }
@@ -1404,8 +1404,8 @@ mod tests {
         let (vm, mut vcpus, helper) = helped(&kvm);
         let _memory = entered(&vm, &mut vcpus);
         if !stable_as_run(&plain, &mut plain_vcpus) {
-            eprintln!(
-                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare"
+            crate::lacking::lacks(
+                "this host's KVM keeps no masterclock for any machine (its own clocksource is not the TSC): nothing to compare",
             );
             return;
         }
