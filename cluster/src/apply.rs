@@ -1315,9 +1315,25 @@ fn placement(state: &mut State, node: &str, to: proto::Placement) -> Applied {
 fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     let member = member_at(state, &change.node)?;
     if is_worker(member) && member.membership() != proto::Membership::Drained {
+        // From the fourteenth rules a worker no machine is on any more, not
+        // drained yet, is told the disks it still holds: what it waits for.
+        // None while machines are on it: they alone keep it.
+        let disks = match crate::rules::fourteenth(state)
+            && state
+                .table::<Machines>()
+                .count::<MachineOn>(&change.node)
+                == 0
+        {
+            true => state
+                .table::<Volumes>()
+                .on::<VolumeByHolder>(&change.node)
+                .map(|volume| volume.name.clone())
+                .collect(),
+            false => Vec::new(),
+        };
         return Err(proto::NotDrained {
             node: change.node,
-            disks: Vec::new(),
+            disks,
         }
         .into());
     }
@@ -1388,6 +1404,12 @@ fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
         proto::Found::Dead => proto::Health::Dead,
     };
     in_place(state, &change.node, |member| member.set_health(health));
+    // From the fourteenth rules a draining worker found dead is drained once
+    // no machine is on it, whatever disks it holds: the death may be what it
+    // waited for.
+    if crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     Ok(Answer::of(member_at(state, &change.node)?))
 }
 
