@@ -1092,6 +1092,30 @@ fn helper(vm: &VmFd, id: u64) -> Option<kvm_ioctls::VcpuFd> {
     }
 }
 
+/// Sets the clocks of a machine held since `still` back (`arch::run_on`), and
+/// then its refill's helper as processor 0, as at a start: KVM keeps the
+/// machine's clock only while all its processors count alike, the helper
+/// among them. The helper is a favour, never a condition: one whose clock
+/// cannot be set is said, and the machine's own clocks are set back all the
+/// same.
+fn set_back(
+    vm: &VmFd,
+    processors: &[&kvm_ioctls::VcpuFd],
+    helper: Option<&kvm_ioctls::VcpuFd>,
+    still: &arch::Still,
+) -> anyhow::Result<()> {
+    arch::run_on(vm, processors, still)?;
+    if let (Some(helper), Some(first)) = (helper, processors.first())
+        && let Err(error) = arch::follow_clock(helper, first)
+    {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "the processor that puts this machine's memory back in sight does not count time as its processors do: the machine's clock may be kept less well"
+        );
+    }
+    Ok(())
+}
+
 impl Built {
     fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
         let Setup {
@@ -1480,9 +1504,10 @@ impl Built {
         // resume. An efi machine has nothing of ours to, and its clocks run
         // on through a pause, so that its hour stays right.
         let still = match wanted {
+            // The machine's processors alone: the helper is set after them,
+            // as processor 0, each time their TSCs are set back.
             Wanted::Pause if kernel => {
-                let mut clocked: Vec<_> = vcpus.iter().collect();
-                clocked.extend(&helper);
+                let clocked: Vec<_> = vcpus.iter().collect();
                 Some(arch::still(&vm, &clocked)?)
             }
             _ => None,
@@ -1889,7 +1914,7 @@ impl Vm {
         if paused == vcpu::Paused::Whole && self.kernel {
             let mut still = lock(&self.still);
             if still.is_none() {
-                match self.with_clocks(arch::still) {
+                match self.with_clocks(|vm, vcpus, _| arch::still(vm, vcpus)) {
                     Ok(read) => *still = Some(read),
                     Err(error) => tracing::warn!(
                         "the machine's clocks are not read at its pause: it will count the pause: {error:#}"
@@ -1931,7 +1956,8 @@ impl Vm {
             tracing::warn!("the machine is resumed without its clock put right: {error:#}");
         }
         if let Some(still) = lock(&self.still).take()
-            && let Err(error) = self.with_clocks(|vm, vcpus| arch::run_on(vm, vcpus, &still))
+            && let Err(error) =
+                self.with_clocks(|vm, vcpus, helper| set_back(vm, vcpus, helper, &still))
         {
             tracing::warn!(
                 "the machine's clocks are not set back at its resume: it counts the pause: {error:#}"
@@ -1946,12 +1972,15 @@ impl Vm {
         Ok(())
     }
 
-    /// Runs `with` on the machine and each processor whose TSC counts its
-    /// clock, held: its own processors, and the helper of its refill, which
-    /// KVM counts among them. Only while they are parked, as at a pause.
+    /// Runs `with` on the machine, its processors and the helper of its
+    /// refill if it has one, held. Only while they are parked, as at a pause.
     fn with_clocks<T>(
         &self,
-        with: impl FnOnce(&kvm_ioctls::VmFd, &[&kvm_ioctls::VcpuFd]) -> anyhow::Result<T>,
+        with: impl FnOnce(
+            &kvm_ioctls::VmFd,
+            &[&kvm_ioctls::VcpuFd],
+            Option<&kvm_ioctls::VcpuFd>,
+        ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let helper = self.refill.as_ref().map(refill::Refill::helper);
         let held: Vec<_> = self
@@ -1960,9 +1989,8 @@ impl Vm {
             .iter()
             .map(|vcpu| lock(vcpu))
             .collect();
-        let mut vcpus: Vec<&kvm_ioctls::VcpuFd> = held.iter().map(|vcpu| &**vcpu).collect();
-        vcpus.extend(helper.as_deref());
-        with(&self.vm, &vcpus)
+        let vcpus: Vec<&kvm_ioctls::VcpuFd> = held.iter().map(|vcpu| &**vcpu).collect();
+        with(&self.vm, &vcpus, helper.as_deref())
     }
 
     /// The blocks whose link went down and that could not be had back.
@@ -2018,8 +2046,8 @@ impl Vm {
         if let Some(still) = held.as_ref() {
             let started = std::time::Instant::now();
             let again = self
-                .with_clocks(|vm, vcpus| {
-                    arch::run_on(vm, vcpus, still)?;
+                .with_clocks(|vm, vcpus, helper| {
+                    set_back(vm, vcpus, helper, still)?;
                     arch::still(vm, vcpus)
                 })
                 .context("cannot set the machine's clocks back before its state is taken")?;
