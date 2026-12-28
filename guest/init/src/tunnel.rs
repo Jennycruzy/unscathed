@@ -321,6 +321,7 @@ async fn connect_as(
     world: Option<i32>,
     user: crate::spawn::Identity,
     spot: Spot,
+    also: Option<SocketAddr>,
 ) -> Result<Connection, Status> {
     enum Made {
         Tcp(std::net::TcpStream),
@@ -333,7 +334,16 @@ async fn connect_as(
     let made = tokio::task::spawn_blocking(move || {
         as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
             (Spot::Port(address), _) => {
-                std::net::TcpStream::connect_timeout(&address, PATIENCE).map(Made::Tcp)
+                match std::net::TcpStream::connect_timeout(&address, PATIENCE) {
+                    Err(error) if refused(&error) && also.is_some() => {
+                        std::net::TcpStream::connect_timeout(
+                            &also.expect("a second place"),
+                            PATIENCE,
+                        )
+                    }
+                    made => made,
+                }
+                .map(Made::Tcp)
             }
             (Spot::Socket(path), Some(root)) => {
                 let (_, name) = entered(root, &path)?;
@@ -449,11 +459,46 @@ async fn bind_as(
     }
 }
 
-pub async fn connect(world: Option<i32>, spot: Spot) -> Result<Connection, Status> {
+/// Where a connection to `to` goes when nothing listens at the first: a port
+/// given no address is the machine's own loopback, 127.0.0.1 and then ::1.
+fn ipv6_loopback(to: Option<&Place>) -> Option<SocketAddr> {
+    match to.and_then(|place| place.at.as_ref()) {
+        Some(place::At::Port(Port {
+            port,
+            address: None,
+        })) => u16::try_from(*port)
+            .ok()
+            .map(|port| SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)),
+        _ => None,
+    }
+}
+
+fn refused(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ConnectionRefused
+}
+
+/// A connection to `spot`, or to `also` when nothing listens at a port of
+/// `spot` (refused, not a port that does not answer).
+pub async fn connect(
+    world: Option<i32>,
+    spot: Spot,
+    also: Option<SocketAddr>,
+) -> Result<Connection, Status> {
     match spot {
         Spot::Port(address) => {
             match tokio::time::timeout(PATIENCE, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                Ok(Err(error)) if refused(&error) && also.is_some() => {
+                    let also = also.expect("a second place");
+                    match tokio::time::timeout(PATIENCE, TcpStream::connect(also)).await {
+                        Ok(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                        Ok(Err(error)) => Err(unreachable(&error)),
+                        Err(_) => Err(Status::unavailable(format!(
+                            "no answer from {also} within {} seconds",
+                            PATIENCE.as_secs()
+                        ))),
+                    }
+                }
                 Ok(Err(error)) => Err(unreachable(&error)),
                 Err(_) => Err(Status::unavailable(format!(
                     "no answer from {address} within {} seconds",
@@ -771,13 +816,14 @@ pub async fn tunnel(
         .message()
         .await?
         .ok_or_else(|| Status::invalid_argument("a tunnel needs its request"))?;
+    let also = ipv6_loopback(first.to.as_ref());
     let spot = Spot::parse(first.to)?;
     let connection = match first.r#as {
-        None => connect(machine.pid(), spot).await?,
+        None => connect(machine.pid(), spot, also).await?,
         Some(user) => {
             let user = crate::users::find(Path::new("/"), Some(&user))
                 .map_err(crate::exec::no_such_user)?;
-            connect_as(machine.pid(), user.identity, spot).await?
+            connect_as(machine.pid(), user.identity, spot, also).await?
         }
     };
     Ok(carry(
