@@ -57,7 +57,7 @@ fn live_of(volume: &proto::Volume) -> Option<&str> {
         .map(|top| top.layer.as_str())
 }
 
-fn mark(state: &mut State, disk: &str, by: Option<String>) {
+pub(super) fn mark(state: &mut State, disk: &str, by: Option<String>) {
     state.update::<Volumes, _>(&String::from(disk), |volume| volume.lost.clone_from(&by));
     state.update::<Disks, _>(&String::from(disk), |known| known.lost = by);
 }
