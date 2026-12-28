@@ -11377,3 +11377,63 @@ fn small_writes_that_meet_at_the_log_and_never_wait_for_room() {
     );
     let _ = source.stop();
 }
+
+/// A piece of a live layer's log pushed before a restart holds its bytes
+/// when what the restart left unpushed is pushed into it after, though the
+/// bucket reads it missing once then: read from the pool on another worker,
+/// the volume is whole.
+#[test]
+fn a_piece_pushed_before_a_restart_keeps_its_bytes_when_the_push_goes_on_in_it() {
+    let place = Place::small();
+    let Some(objects) = place.bucket.as_ref().and_then(|(bucket, _)| match bucket {
+        TestBucket::Memory(objects) => Some(Arc::clone(objects)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let first = pattern(1, 64 * 1024);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.write(&disk, 0, &first);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    // Kept on this worker's disk alone: the pool is out of reach until the
+    // worker stops.
+    place.set_broken(true);
+    model.write(&disk, 64 * 1024, &pattern(2, 64 * 1024));
+    disk.flush().expect("a flush, kept on this worker's disk");
+    let _ = engine.stop();
+    place.set_broken(false);
+    drop(disk);
+    drop(engine);
+    // The piece of the log the first write went into, by what it holds:
+    // its HEAD finds it missing once after the restart.
+    let tail = objects
+        .keys()
+        .into_iter()
+        .find(|key| {
+            objects
+                .piece(key)
+                .is_some_and(|piece| piece.windows(4096).any(|window| window == &first[..4096]))
+        })
+        .expect("the log's piece with the first write");
+    objects.missing_heads_next_at(&tail, 1);
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    model.check(&disk);
+    settle(&engine);
+    let _ = engine.stop();
+    drop(disk);
+    drop(engine);
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1, read from the pool"),
+    );
+}

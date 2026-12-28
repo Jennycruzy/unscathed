@@ -100,6 +100,10 @@ pub trait Through: Send + Sync {
         self.inner().held_by(holds);
     }
 
+    fn written(&self, at: u64, len: u64) {
+        self.inner().written(at, len);
+    }
+
     fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, PoolFailure> {
         self.inner().delete(at, len, freed)
     }
@@ -215,6 +219,10 @@ macro_rules! through {
 
             fn held_by(&self, holds: virtax_storage::bucket::Holds) {
                 crate::through::Through::held_by(self, holds);
+            }
+
+            fn written(&self, at: u64, len: u64) {
+                crate::through::Through::written(self, at, len);
             }
 
             fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, virtax_storage::engine::PoolFailure> {
