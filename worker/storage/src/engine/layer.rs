@@ -3875,6 +3875,14 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 if shared.is_stopped() || layer.is_removed() {
                     return;
                 }
+                // A copy whose failed parts could not be noted safe is not to
+                // be trusted past a start: it goes on here no more.
+                if let Some(why) = layer.store.failed_unkept() {
+                    let why = why.to_owned();
+                    drop(log);
+                    let _ = lose(shared, layer, why);
+                    return;
+                }
                 if log.held && !log.dropped {
                     if !log.quiet {
                         log.quiet = true;
@@ -5472,6 +5480,12 @@ fn lost_here(shared: &Shared, layer: &Layer, ordinal: u32, torn: u64) -> EngineE
         layer.name
     );
     tracing::error!(layer = %layer.name, part = %part.display(), torn, "a part of this worker's copy that failed a sync no longer reads back what was written there: nothing of it is put in the pool, and its volume is served here no longer");
+    lose(shared, layer, why)
+}
+
+/// Layer `layer` can go on here no more, for `why`: it is lost here, its
+/// volumes are served here no longer, and the worker is told why, once.
+fn lose(shared: &Shared, layer: &Layer, why: String) -> EngineError {
     if layer.lost.set(why.clone()).is_ok() {
         layer.changed.notify_all();
         shared.lost(&layer.name, &why);

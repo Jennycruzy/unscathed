@@ -2002,3 +2002,103 @@ fn a_freeze_over_a_part_whose_sync_failed_waits_for_the_pool() {
     drop(disk);
     let _ = other.stop();
 }
+
+/// As a_part_whose_sync_failed_is_never_spoken_for_by_a_slot, with the
+/// storage server stopped and started again between the failed sync and the
+/// checkpoint: the started one finds the part's failure noted, so no slot of
+/// its speaks for those pages either, and after a power loss the layer reads
+/// as written.
+#[test]
+fn a_part_whose_sync_failed_is_never_spoken_for_by_a_slot_after_a_start() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    fail_syncs(&root, true);
+    for index in 0..5u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    settle(&engine);
+    thread::sleep(Duration::from_millis(300));
+    fail_syncs(&root, false);
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    // Started again, the host still up: the kernel still hands back what was
+    // written, though the disk does not hold it.
+    let again = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    again.hold_checkpoints(true);
+    let disk = again.warm(&volume).expect("warm after the start");
+    assert!(again.checkpoint_turn(&volume));
+    settle(&again);
+    drop(disk);
+    power_lost(&root, again, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A part whose sync fails while the record of that failure cannot be made
+/// safe either: the copy cannot be trusted past a start, so its volume is
+/// served there no longer and the worker is told why.
+#[test]
+fn a_failed_part_whose_note_cannot_be_made_safe_is_served_no_longer() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    fail_syncs(&root, true);
+    fail_records(&root, true);
+    for index in 0..5u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    let since = Instant::now();
+    let refused = loop {
+        let mut block = vec![0; 4096];
+        if let Err(error) = disk.read(0, &mut block) {
+            break error;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the disk is served there no longer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    fail_syncs(&root, false);
+    fail_records(&root, false);
+    assert!(
+        matches!(refused, DiskError::Corrupt(_)),
+        "a read is refused, saying why: {refused}"
+    );
+    let told = place.record.told();
+    assert!(
+        told.iter().any(|told| matches!(
+            told,
+            Told::Behind { volume, why: Some(why), .. }
+                if volume.as_str() == "v" && why.contains("could not be made safe")
+        )),
+        "the worker is told why: {told:?}"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}

@@ -14,6 +14,12 @@ const DROPPING: &str = ".dropping";
 /// The ending of a part of the log set aside because it lay past where the
 /// log was found to end: never a part's name.
 pub(super) const PAST_THE_END: &str = ".past-the-end";
+/// The record, in a layer's dir, of the parts of its copy whose sync failed:
+/// made safe as the layer's own record is, and read back at an open, so that
+/// a storage server started again trusts them no more than the one that saw
+/// the failure did.
+const FAILED: &str = "failed";
+const FAILED_MAGIC: &[u8; 4] = b"VXFP";
 /// How long a part set aside past the log's end is kept, unless room runs
 /// short first.
 const KEPT_ASIDE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -507,6 +513,10 @@ pub struct LayerStore {
     /// for them (their pages may be lost while a later sync answers well),
     /// until the copy lets go of its log below them.
     failed_parts: Mutex<std::collections::BTreeSet<u32>>,
+    /// Why the record of the failed parts could not be made safe, once it
+    /// could not: the copy then cannot be trusted past a start, and its
+    /// layer is served here no longer.
+    failed_unkept: std::sync::OnceLock<String>,
     /// The layer this one follows, made by a freeze here, as its record or
     /// its `follows` file had it when it was opened: kept in every record
     /// written of it.
@@ -954,11 +964,13 @@ impl LayerStore {
             dropping: std::sync::atomic::AtomicBool::new(false),
             sync_failed: std::sync::atomic::AtomicBool::new(false),
             failed_parts: Mutex::new(std::collections::BTreeSet::new()),
+            failed_unkept: std::sync::OnceLock::new(),
             writer,
             follows,
         });
         if keep {
             store.load_have()?;
+            store.load_failed()?;
             store.remove_strays();
             // Parts found from where the copy's own log begins may have been
             // made by a process that ended before their names were made
@@ -1281,6 +1293,9 @@ impl LayerStore {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|ordinal| *ordinal >= own);
+            if let Err(error) = self.keep_failed() {
+                tracing::warn!(layer = %self.name, %error, "the record of the parts that failed a sync was not written again after the copy let go of them: it names more than it needs to");
+            }
         }
         #[cfg(test)]
         tests::between_forgetting_and_setting_aside();
@@ -1643,14 +1658,133 @@ impl LayerStore {
             .map_err(io(format!("syncing {}", self.dir.display())))
     }
 
-    /// Whether a sync of this copy ever failed in this process.
-    /// Notes part `ordinal`'s sync failed, said at warn with the part.
+    /// Notes part `ordinal`'s sync failed, said at warn with the part, and
+    /// makes the note safe ([`FAILED`]). Where it cannot be made safe, the
+    /// copy is not to be trusted past a start: said, for its layer to be
+    /// served here no longer ([`Self::failed_unkept`]).
     fn part_failed(&self, ordinal: u32) {
         tracing::warn!(layer = %self.name, part = ordinal, path = %self.dir.join(ordinal.to_string()).display(), "a sync of this worker's copy of a layer failed (the disk answered an error): no checkpoint speaks for the part, and the copy lets go of its own log below what is pushed once the push has passed it");
-        self.failed_parts
+        let added = self
+            .failed_parts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(ordinal);
+        if added && let Err(error) = self.keep_failed() {
+            let why = format!(
+                "part {} of this worker's copy of layer {} failed a sync, and the record of it could not be made safe ({error}): nothing of the copy can be trusted past a start",
+                self.dir.join(ordinal.to_string()).display(),
+                self.name
+            );
+            tracing::error!(layer = %self.name, part = ordinal, %error, "the record of a part that failed a sync could not be made safe: the layer is served here no longer");
+            let _ = self.failed_unkept.set(why);
+        }
+    }
+
+    /// Why the record of this copy's failed parts could not be made safe;
+    /// none while it could.
+    pub(super) fn failed_unkept(&self) -> Option<&str> {
+        self.failed_unkept.get().map(String::as_str)
+    }
+
+    /// Makes the record of the failed parts safe as they are now, as the
+    /// layer's own record is made safe: written aside, synced, put in place,
+    /// the dir synced. None left removes it.
+    fn keep_failed(&self) -> Result<(), StoreError> {
+        let parts: Vec<u32> = self
+            .failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        let path = self.dir.join(FAILED);
+        let sync_dir = || {
+            fs::File::open(&self.dir)
+                .and_then(|directory| directory.sync_all())
+                .map_err(io(format!("syncing {}", self.dir.display())))
+        };
+        if parts.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    crate::durable::removed(&path);
+                    sync_dir()?;
+                    crate::durable::dir_synced(&self.dir);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(io(format!("removing {}", path.display()))(error)),
+            }
+        }
+        if crate::durable::record_fails(&self.dir) {
+            return Err(io(format!("writing {}", path.display()))(io::Error::other(
+                "the write of the record failed",
+            )));
+        }
+        let mut record = Vec::with_capacity(12 + 4 * parts.len());
+        record.extend_from_slice(FAILED_MAGIC);
+        record.extend_from_slice(&u32::try_from(parts.len()).unwrap_or(u32::MAX).to_le_bytes());
+        for part in &parts {
+            record.extend_from_slice(&part.to_le_bytes());
+        }
+        let sum = crc32c::crc32c(&record);
+        record.extend_from_slice(&sum.to_le_bytes());
+        let temporary = self.dir.join("failed.new");
+        let mut file =
+            fs::File::create(&temporary).map_err(io(format!("writing {}", temporary.display())))?;
+        std::io::Write::write_all(&mut file, &record)
+            .map_err(io(format!("writing {}", temporary.display())))?;
+        file.sync_all()
+            .map_err(io(format!("syncing {}", temporary.display())))?;
+        drop(file);
+        fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))?;
+        crate::durable::synced(&path);
+        sync_dir()?;
+        crate::durable::dir_synced(&self.dir);
+        Ok(())
+    }
+
+    /// Reads back the record of the parts whose sync failed, at an open that
+    /// keeps the copy: those parts are trusted no more than in the process
+    /// that saw them fail. One that does not read whole fails the open, as a
+    /// record of the layer's that does not read fails it.
+    fn load_failed(&self) -> Result<(), StoreError> {
+        let path = self.dir.join(FAILED);
+        let Some(record) =
+            read_unless_gone(&path).map_err(io(format!("reading {}", path.display())))?
+        else {
+            return Ok(());
+        };
+        let unread = || {
+            io(format!("reading {}", path.display()))(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the record of the parts that failed a sync does not read whole",
+            ))
+        };
+        let body_len = record.len().checked_sub(4).ok_or_else(unread)?;
+        let (body, sum) = record.split_at(body_len);
+        if body.len() < 8 || &body[..4] != FAILED_MAGIC || crc32c::crc32c(body).to_le_bytes() != sum
+        {
+            return Err(unread());
+        }
+        let count = u32::from_le_bytes(body[4..8].try_into().map_err(|_| unread())?) as usize;
+        let parts: Vec<u32> = body[8..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|part| u32::from_le_bytes(*part))
+            .collect();
+        if parts.len() != count || body.len() != 8 + 4 * count {
+            return Err(unread());
+        }
+        if !parts.is_empty() {
+            tracing::warn!(layer = %self.name, parts = ?parts, "parts of this worker's copy failed a sync before this start: they are trusted no more than after a power loss, and no checkpoint speaks for them until the push has passed them");
+            self.sync_failed.store(true, Ordering::Release);
+        }
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(parts);
+        Ok(())
     }
 
     /// The parts of the copy's own log whose sync failed.
@@ -1665,6 +1799,8 @@ impl LayerStore {
             .collect()
     }
 
+    /// Whether a sync of this copy ever failed in this process, or before
+    /// this start in a part it still names.
     pub fn sync_failed(&self) -> bool {
         self.sync_failed.load(Ordering::Acquire)
     }
