@@ -5441,6 +5441,8 @@ mod zero_batch_at_the_end;
 
 #[path = "engine/given_up.rs"]
 mod given_up;
+#[path = "engine/warm_overtaken.rs"]
+mod warm_overtaken;
 
 #[path = "engine/seen_named.rs"]
 mod seen_named;
