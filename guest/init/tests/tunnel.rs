@@ -1491,3 +1491,133 @@ async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
     drop(send);
     drop(running);
 }
+
+/// How many connections of one listen wait at once to be taken, as the
+/// spec says it.
+const WAITING_MOST: usize = 64;
+
+/// A listen holds no more connections waiting to be taken than its most:
+/// one more arriving waits outside init until one of them is taken.
+#[tokio::test]
+async fn a_listen_holds_its_most_connections_waiting_and_takes_one_more_once_one_is_taken() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let mut said = InitClient::new(channel.clone())
+        .listen(ListenRequest {
+            at: Some(to_port(port)),
+            ..Default::default()
+        })
+        .await
+        .expect("the listen works")
+        .into_inner();
+    let mut clients = Vec::new();
+    for _ in 0..=WAITING_MOST {
+        clients.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("the connection is queued"),
+        );
+    }
+    let mut arrived = Vec::new();
+    for _ in 0..WAITING_MOST {
+        arrived.push(
+            said.message()
+                .await
+                .expect("the listen says connections")
+                .expect("a connection"),
+        );
+    }
+    let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
+    assert!(more.is_err(), "one more than the most is said: {more:?}");
+    let taken = arrived.remove(0);
+    let client = tokio::spawn(answer(clients.remove(0)));
+    let came = accept(channel.clone(), taken.connection, &[b"x"])
+        .await
+        .expect("the accept works");
+    assert_eq!(came, b"from inside");
+    assert_eq!(client.await.expect("the client ends"), b"x");
+    said.message()
+        .await
+        .expect("the listen says connections")
+        .expect("the one that waited outside is said once one is taken");
+    drop(running);
+}
+
+/// How many connections of all of a machine's listens wait at once to be
+/// taken, as the spec says it.
+const WAITING_IN_A_MACHINE: usize = 256;
+
+async fn listening_on(
+    channel: &Channel,
+) -> (u16, tonic::Streaming<virtax_init_proto::init::ListenAnswer>) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    let said = InitClient::new(channel.clone())
+        .listen(ListenRequest {
+            at: Some(to_port(port)),
+            ..Default::default()
+        })
+        .await
+        .expect("the listen works")
+        .into_inner();
+    (port, said)
+}
+
+/// All of a machine's listens hold no more connections waiting than the
+/// machine's most: one more, to any listen, waits outside init until one of
+/// them is taken.
+#[tokio::test]
+async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let listens = WAITING_IN_A_MACHINE / WAITING_MOST;
+    let mut clients = Vec::new();
+    let mut arrived = Vec::new();
+    for _ in 0..listens {
+        let (port, mut said) = listening_on(&channel).await;
+        for _ in 0..WAITING_MOST {
+            clients.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("the connection is queued"),
+            );
+        }
+        for _ in 0..WAITING_MOST {
+            arrived.push(
+                said.message()
+                    .await
+                    .expect("the listen says connections")
+                    .expect("a connection"),
+            );
+        }
+    }
+    let (port, mut said) = listening_on(&channel).await;
+    let outside = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("the connection is queued");
+    let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
+    assert!(
+        more.is_err(),
+        "one more than the machine's most is said: {more:?}"
+    );
+    let taken = arrived.remove(0);
+    let client = tokio::spawn(answer(clients.remove(0)));
+    let came = accept(channel.clone(), taken.connection, &[b"x"])
+        .await
+        .expect("the accept works");
+    assert_eq!(came, b"from inside");
+    assert_eq!(client.await.expect("the client ends"), b"x");
+    said.message()
+        .await
+        .expect("the listen says connections")
+        .expect("the one that waited outside is said once one is taken");
+    drop((outside, clients, running));
+}

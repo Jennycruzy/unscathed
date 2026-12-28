@@ -479,8 +479,19 @@ enum Record {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
-    Fresh { local_from: u64 },
-    Pooled { end: u64 },
+    Fresh {
+        local_from: u64,
+    },
+    /// As `Fresh`, for a layer read from the pool: its record is written
+    /// only once the open is taken ([`LayerStore::taken`]), so a dir such a
+    /// read leaves without one, failed or cut short, is never this worker's
+    /// copy of the layer.
+    Replaying {
+        local_from: u64,
+    },
+    Pooled {
+        end: u64,
+    },
     Recover,
 }
 
@@ -571,7 +582,21 @@ fn keep_link(dir: &Path, state: &LayerState) -> Result<(), StoreError> {
     let kept = link_in_file(dir, &state.layer)
         .map_err(io(format!("reading which layer {} follows", state.layer)))?;
     if kept.as_deref() == Some(follows.as_str()) {
-        return Ok(());
+        // The file holds the link already, but may not be safe yet (written
+        // in place): where the record about to be replaced carries the link,
+        // the file and its entry are made safe before that record goes.
+        if !record_carries_link(dir) {
+            return Ok(());
+        }
+        let path = dir.join(FOLLOWS);
+        fs::File::open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(io(format!("recording which layer {} follows", state.layer)))?;
+        crate::durable::synced(&path);
+        return sync_dir(dir).map_err(io(format!(
+            "making safe which layer {} follows",
+            state.layer
+        )));
     }
     let path = dir.join(FOLLOWS);
     fs::write(&path, link_text(follows, &state.layer))
@@ -586,6 +611,18 @@ fn keep_link(dir: &Path, state: &LayerState) -> Result<(), StoreError> {
         state.layer
     )))?;
     Ok(())
+}
+
+/// Whether the record in `dir` names the layer it follows, as a later build
+/// writes it: one that cannot be read is taken as carrying it.
+fn record_carries_link(dir: &Path) -> bool {
+    match read_unless_gone(&dir.join("layer")) {
+        Ok(Some(record)) => {
+            LayerState::decode(&record).map_or(true, |state| state.follows.is_some())
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// Whether a failed read of a file in a layer's dir says only that it
@@ -774,7 +811,9 @@ impl LayerStore {
                 state.layer == name && state.segment == segment && state.chunk == chunk
             });
         let (local_from, pooled_end, keep, record) = match (opening, &found) {
-            (Opening::Fresh { local_from }, _) => (local_from, local_from, false, Record::Synced),
+            (Opening::Fresh { local_from } | Opening::Replaying { local_from }, _) => {
+                (local_from, local_from, false, Record::Synced)
+            }
             (Opening::Pooled { end }, Some(state)) => (state.local_from, end, true, Record::Synced),
             (Opening::Pooled { end }, None) => (u64::MAX, end, false, Record::Cache),
             (Opening::Recover, Some(state)) => {
@@ -852,7 +891,8 @@ impl LayerStore {
                 new.extend(found_parts.into_iter().filter(|ordinal| *ordinal >= own));
             }
         }
-        if !keep || found.as_ref() != Some(&state) {
+        let replaying = matches!(opening, Opening::Replaying { .. });
+        if !replaying && (!keep || found.as_ref() != Some(&state)) {
             store.save_state(&state, record)?;
         }
         // A layer this worker begins (a freeze's new live layer) is here for
@@ -862,7 +902,7 @@ impl LayerStore {
         // would be written again. After the record's own syncs, which on ext4
         // and xfs have already committed the dir's making, so this one most
         // often finds nothing left to write.
-        if made && record == Record::Synced {
+        if made && record == Record::Synced && !replaying {
             if crate::durable::record_fails(store.dir()) {
                 return Err(io(format!("syncing {}", root.display()))(io::Error::other(
                     "the sync of the layers' root failed",
@@ -873,6 +913,24 @@ impl LayerStore {
                 .map_err(io(format!("syncing {}", root.display())))?;
         }
         Ok(Some(store))
+    }
+
+    /// Writes the record of a store opened `Replaying`, synced with the
+    /// layers' root, once its open is taken: from then on it is this
+    /// worker's copy of the layer.
+    pub(super) fn taken(&self) -> Result<(), StoreError> {
+        let state = LayerState {
+            layer: self.name.clone(),
+            segment: self.segment,
+            chunk: self.chunk,
+            local_from: self.local_from(),
+            follows: self.follows.clone(),
+        };
+        self.save_state(&state, Record::Synced)?;
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        fs::File::open(root)
+            .and_then(|parent| parent.sync_all())
+            .map_err(io(format!("syncing {}", root.display())))
     }
 
     pub fn exists(root: &Path, name: &str) -> Result<bool, StoreError> {
@@ -1258,7 +1316,8 @@ impl LayerStore {
     /// Only a part that opened and whose length was read can be short: a
     /// part that cannot be opened, or its length read, is the failure it is.
     pub(super) fn holds_locally(&self, address: u64, len: u64) -> Result<bool, StoreError> {
-        if address < self.local_from() {
+        // A read of no bytes asks nothing of any part.
+        if len == 0 || address < self.local_from() {
             return Ok(true);
         }
         let within = address % self.segment;
@@ -2038,6 +2097,38 @@ mod tests {
             link_of(&dir).expect("read"),
             Some((String::from("v-0"), String::from("v-1")))
         );
+    }
+
+    /// A link already in its file, beside a record that carries it too (a
+    /// later build's): the file and its dir are made safe before the record
+    /// without it replaces that one, though nothing is written to the file.
+    /// While the dir's sync fails, it is not taken as kept. Beside a record
+    /// without the link, as this build writes it, nothing more is asked.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_link_already_in_its_file_is_made_safe_before_a_record_that_carries_it_goes() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        crate::durable::watch(root.path());
+        let dir = root.path().join(escaped("v-1"));
+        fs::create_dir_all(&dir).expect("a layer's dir");
+        let state = LayerState {
+            layer: String::from("v-1"),
+            segment: 1 << 22,
+            chunk: 1 << 16,
+            local_from: u64::MAX,
+            follows: Some(String::from("v-0")),
+        };
+        fs::write(dir.join(FOLLOWS), link_text("v-0", "v-1")).expect("the link, in place");
+        fs::write(dir.join("layer"), state.encode()).expect("a record without the link");
+        crate::durable::fail_syncs(&dir, true);
+        keep_link(&dir, &state).expect("beside a record without the link: nothing to make safe");
+        fs::write(dir.join("layer"), state.encode_with_link()).expect("a record with the link");
+        assert!(
+            keep_link(&dir, &state).is_err(),
+            "not kept while its dir cannot be synced"
+        );
+        crate::durable::fail_syncs(&dir, false);
+        keep_link(&dir, &state).expect("kept once its dir syncs");
     }
 
     /// A layer's `follows` file names the layer it follows and then the

@@ -839,7 +839,7 @@ export class Machines$ implements Machines {
     await call.send({ start: { machine: id, exec: rest } });
     const again =
       options.keep === true && options.as !== undefined ? this.again(machine, options.as) : undefined;
-    return started(call, new Kept(), 0, again);
+    return started(call, new Kept(options.terminal !== undefined), 0, again);
   }
 
   async join(machine: OciMachine | MachineId, as: string, options: { had?: number } & Cancel = {}): Promise<Process> {
@@ -860,7 +860,11 @@ export class Machines$ implements Machines {
       const read = await Promise.race([process.read, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 5_000).unref?.())]);
       if (read !== undefined) {
         const typed = kept.from(read);
-        await Promise.all([...pieces(typed)].map((part) => call.send({ typed: { bytes: part } })));
+        // The end goes after the bytes, as they all go on the call at once and in order.
+        await Promise.all([
+          ...[...pieces(typed)].map((part) => call.send({ typed: { bytes: part } })),
+          ...(kept.endsAgain(read) ? [call.send({ typed: { end: true } })] : []),
+        ]);
       } else void process.read.then((late) => late !== undefined && console.warn(`virtax: the join of ${as} said what its command read after 5 s: what it had not read is not written again`));
       return process;
     };
@@ -933,6 +937,19 @@ class Kept {
   private size = 0;
   /** Where in all that was written the bytes kept begin. */
   private begins = 0;
+  /** Whether the command's input was ended. */
+  ended = false;
+
+  constructor(readonly terminal = false) {}
+
+  /**
+   * Whether a join that has `read` bytes of the command's input writes its end again: when the end was written, on its
+   * own input always, for an end it already has is let fall; on a terminal, where an end is a key that a shell takes
+   * for exit, only when the command had not read all that was written, so that the end cannot have come.
+   */
+  endsAgain(read: number): boolean {
+    return this.ended && (!this.terminal || read < this.begins + this.size);
+  }
 
   keep(bytes: Uint8Array): void {
     this.chunks.push(bytes.slice());
@@ -1109,6 +1126,7 @@ function processOf(
       await Promise.all([...pieces(typed)].map((part) => call.send({ typed: { bytes: part } })));
     },
     end: async () => {
+      kept.ended = true;
       await call.send({ typed: { end: true } });
       await call.end();
     },
