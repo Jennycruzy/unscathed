@@ -2478,3 +2478,37 @@ fn a_look_that_fails_leaves_a_piece_s_marks_as_they_were() {
         );
     }
 }
+
+/// Writes a failed save left buffered in a place, let go of there, are never
+/// put by a later flush: the bucket keeps what it had, on every store.
+#[test]
+fn writes_let_go_unwritten_are_never_put() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let pool = BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            Settings {
+                tails_kept: 0,
+                ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+            },
+        );
+        pool.held_by(holding());
+        pool.write(0, &pattern(1, 8192)).expect("written");
+        pool.flush().expect("put");
+        pool.write(4096, &pattern(2, 4096)).expect("buffered");
+        pool.let_go_unwritten(0, SEGMENT);
+        pool.flush().expect("nothing to put");
+        assert_eq!(
+            differs(&objects.piece(TAIL).expect("the tail"), &pattern(1, 8192)),
+            None,
+            "{store}: the bucket keeps what it had"
+        );
+        pool.write(8192, &pattern(3, 4096))
+            .and_then(|()| pool.flush())
+            .expect("written on after, on the tag kept");
+    }
+}

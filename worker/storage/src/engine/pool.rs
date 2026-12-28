@@ -136,6 +136,11 @@ pub trait PoolIo: Send + Sync {
     /// Nothing, for a pool that refuses no write.
     fn held_by(&self, _holds: virtax_bucket::Holds) {}
 
+    /// Lets go of the writes into `[at, at + len)` this pool holds and has
+    /// not made safe, where a save failed: none of them is written there by
+    /// a later flush. Nothing, for a pool that writes in place.
+    fn let_go_unwritten(&self, _at: u64, _len: u64) {}
+
     /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
     /// back that no worker reads any more: not at all (false) when it has
     /// been written to here since. Nothing, for a pool that keeps its bytes
@@ -563,6 +568,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn held_by(&self, holds: virtax_bucket::Holds) {
         virtax_bucket::BucketPool::held_by(self, holds);
+    }
+
+    fn let_go_unwritten(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::let_go_unwritten(self, at, len);
     }
 
     fn forget(&self, at: u64, len: u64) {
