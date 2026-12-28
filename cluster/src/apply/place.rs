@@ -278,19 +278,24 @@ fn puts_away(member: &proto::Member) -> bool {
     member.put_away_room.is_some()
 }
 
-/// From the fourteenth rules, the put-away file of a worker that puts
-/// memory away, as it last said: what it has put away and the room it has
-/// for more. Such a worker is not asked to have a machine's whole memory
-/// free: everything given to its machines, with the machine to be placed,
-/// must fit in its memory and that file together. None below the
-/// fourteenth rules, and for a worker that puts nothing away, which is asked
-/// as before.
-fn put_away_file(state: &State, member: &proto::Member) -> Option<u64> {
+/// From the fourteenth rules, of a worker that puts memory away, what it
+/// lets its machines hold and its put-away file, as it last said them: its
+/// keep, and what it has put away with the room it has for more. Such a
+/// worker is not asked to have a machine's whole memory free: everything
+/// given to its machines, with the machine to be placed, must fit in its
+/// keep and that file together; the rest of the host is its own. None
+/// below the fourteenth rules, for a worker that puts nothing away, and for
+/// one that has not said its keep, each asked as before.
+fn put_away_file(state: &State, member: &proto::Member) -> Option<(u64, u64)> {
+    let kept = member.memory_kept?;
     (crate::rules::fourteenth(state) && puts_away(member)).then(|| {
-        member
-            .memory_put_away
-            .unwrap_or(0)
-            .saturating_add(member.put_away_room.unwrap_or(0))
+        (
+            kept,
+            member
+                .memory_put_away
+                .unwrap_or(0)
+                .saturating_add(member.put_away_room.unwrap_or(0)),
+        )
     })
 }
 
@@ -488,7 +493,7 @@ fn takes(
     let in_use = member.memory_in_use.unwrap_or(0);
     let given = reckoned.given.saturating_add(reckoned.more_given);
     let free = match put_away_file(state, member) {
-        Some(file) => given <= total.saturating_add(file),
+        Some((kept, file)) => given <= kept.saturating_add(file),
         None => total
             .checked_sub(in_use)
             .is_some_and(|free| free >= reckoned.more_free),
@@ -522,11 +527,11 @@ pub enum Short {
         point: u64,
     },
     /// From the fourteenth rules, of a worker that puts memory away: what
-    /// it has given and the machine needs passes its memory and its
-    /// put-away file together.
+    /// it has given and the machine needs passes what it lets its machines
+    /// hold and its put-away file together.
     PutAway {
         given: u64,
-        total: u64,
+        kept: u64,
         file: u64,
         needs: u64,
     },
@@ -561,11 +566,11 @@ pub fn short_of(
     let total = member.memory_total?;
     let reckoned = reckoned(state, worker, member, more, under, None);
     let in_use = member.memory_in_use.unwrap_or(0);
-    if let Some(file) = put_away_file(state, member) {
-        if reckoned.given.saturating_add(reckoned.more_given) > total.saturating_add(file) {
+    if let Some((kept, file)) = put_away_file(state, member) {
+        if reckoned.given.saturating_add(reckoned.more_given) > kept.saturating_add(file) {
             return Some(Short::PutAway {
                 given: reckoned.given,
-                total,
+                kept,
                 file,
                 needs: reckoned.more_given,
             });
@@ -791,13 +796,13 @@ fn clause(name: &str, short: &Short) -> String {
         ),
         Short::PutAway {
             given,
-            total,
+            kept,
             file,
             needs,
         } => format!(
-            "{name} has given {} of its {} and its put-away file of {} and the machine needs {}",
+            "{name} has given {} of the {} it lets its machines hold and its put-away file of {} and the machine needs {}",
             gib(given),
-            gib(total),
+            gib(kept),
             gib(file),
             gib(needs)
         ),
@@ -1238,6 +1243,7 @@ pub fn on(
 pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
     given(&change.node, "the worker whose room is told")?;
     worker_at(state, &change.node)?;
+    let fourteenth = crate::rules::fourteenth(state);
     let _ = state.update::<Members, ()>(&change.node, |member| {
         member.cpus = (change.cpus != 0).then_some(change.cpus);
         member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
@@ -1256,6 +1262,9 @@ pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
         {
             member.memory_put_away = change.memory_put_away;
             member.put_away_room = change.put_away_room;
+        }
+        if fourteenth && change.memory_kept.is_some() {
+            member.memory_kept = change.memory_kept;
         }
         if change.disk_told || change.disk.is_some() {
             member.disk = change.disk;

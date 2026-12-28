@@ -132,6 +132,9 @@ impl Api {
             .into_iter()
             .map(|mut member| {
                 member.held = self.cluster.held_by(member_name(&member));
+                // What a worker lets its machines hold is the record's
+                // own, for placing them: no caller is answered with it.
+                member.memory_kept = None;
                 gives_said(&mut member);
                 member
             })

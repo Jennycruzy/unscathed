@@ -880,6 +880,8 @@ fn figure_moved(recorded: Option<u64>, told: Option<u64>) -> bool {
     }
 }
 
+/// [`capacity_told_at`] below the fourteenth rules.
+#[cfg(test)]
 pub(crate) fn capacity_told(
     member: &crate::proto::Member,
     kept: Option<&crate::proto::WorkerPool>,
@@ -887,6 +889,24 @@ pub(crate) fn capacity_told(
     from: &str,
     usage: &crate::proto::Usage,
 ) -> Option<crate::proto::Capacity> {
+    capacity_told_at(member, kept, sizes, from, usage, false)
+}
+
+/// The capacity a worker's usage tells, when it moved from what `member`
+/// records. From the fourteenth rules, what a worker that puts memory away
+/// lets its machines hold too; below them that is never told, so that a
+/// record that cannot keep it is not told it at every report.
+pub(crate) fn capacity_told_at(
+    member: &crate::proto::Member,
+    kept: Option<&crate::proto::WorkerPool>,
+    sizes: &std::collections::HashMap<String, u64>,
+    from: &str,
+    usage: &crate::proto::Usage,
+    fourteenth: bool,
+) -> Option<crate::proto::Capacity> {
+    let memory_kept = usage
+        .memory_kept
+        .filter(|told| fourteenth && member.memory_kept != Some(*told));
     let sized = (usage.cpus, usage.memory_total) != (0, 0)
         && (member.cpus.unwrap_or(0), member.memory_total.unwrap_or(0))
             != (usage.cpus, usage.memory_total);
@@ -918,30 +938,37 @@ pub(crate) fn capacity_told(
             .get(&volume.pool)
             .is_none_or(|size| volume.size > *size)
     });
-    (sized || memory || away || overcommit.is_some() || pool || grown || disk).then(|| {
-        crate::proto::Capacity {
-            node: from.to_owned(),
-            cpus: usage.cpus,
-            memory_total: usage.memory_total,
-            memory_in_use: in_use,
-            overcommit,
-            memory_reclaimable: reclaimable,
-            memory_put_away: put_away,
-            put_away_room: room,
-            put_away_told: away,
-            disk_told: disk,
-            pool: if pool { usage.pool.clone() } else { Vec::new() },
-            segment: if pool { usage.segment } else { 0 },
-            volumes: if grown {
-                usage.volumes.clone()
-            } else {
-                Vec::new()
-            },
-            disk: usage.disk.filter(|_| disk),
-            disk_used: usage.disk_used.filter(|_| disk),
-            disk_unpushed: usage.disk_unpushed.filter(|_| disk),
-            disk_cached: usage.disk_cached.filter(|_| disk),
-        }
+    (sized
+        || memory
+        || away
+        || overcommit.is_some()
+        || pool
+        || grown
+        || disk
+        || memory_kept.is_some())
+    .then(|| crate::proto::Capacity {
+        node: from.to_owned(),
+        cpus: usage.cpus,
+        memory_total: usage.memory_total,
+        memory_in_use: in_use,
+        overcommit,
+        memory_reclaimable: reclaimable,
+        memory_put_away: put_away,
+        put_away_room: room,
+        put_away_told: away,
+        disk_told: disk,
+        pool: if pool { usage.pool.clone() } else { Vec::new() },
+        segment: if pool { usage.segment } else { 0 },
+        volumes: if grown {
+            usage.volumes.clone()
+        } else {
+            Vec::new()
+        },
+        disk: usage.disk.filter(|_| disk),
+        disk_used: usage.disk_used.filter(|_| disk),
+        disk_unpushed: usage.disk_unpushed.filter(|_| disk),
+        disk_cached: usage.disk_cached.filter(|_| disk),
+        memory_kept,
     })
 }
 
@@ -1416,8 +1443,14 @@ impl nodes_server::Nodes for Nodes {
             .cloned();
         if leading
             && let Some(member) = recorded
-            && let Some(capacity) =
-                capacity_told(&member, kept.as_ref(), &sizes, &request.from, &usage)
+            && let Some(capacity) = capacity_told_at(
+                &member,
+                kept.as_ref(),
+                &sizes,
+                &request.from,
+                &usage,
+                crate::rules::fourteenth(&agreed),
+            )
         {
             let change = Change {
                 change: Some(crate::proto::change::Change::Capacity(capacity)),

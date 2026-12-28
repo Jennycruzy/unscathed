@@ -986,6 +986,9 @@ async fn run_loaded(
             )
             .await?;
             real.overcommits(own.overcommit());
+            if let Some(put_away) = own.put_away.as_ref() {
+                real.keeps(away::keep(put_away, measure::host_memory()));
+            }
             let network = match flags.network {
                 true => Some(Networked {
                     said: endpoint.as_ref().map(|configured| {
