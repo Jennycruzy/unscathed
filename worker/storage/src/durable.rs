@@ -131,6 +131,11 @@ mod model {
         dirty: std::collections::BTreeMap<u64, u64>,
         /// Each page's count of writes so far.
         writes: HashMap<u64, u64>,
+        /// The pages a failed sync lost, each at its count of writes then: a
+        /// sync that began before that failure and answers after it makes
+        /// none of them safe, as the kernel marked them clean, unless the
+        /// page was written again since.
+        lost: HashMap<u64, u64>,
     }
 
     /// A sync under way, by the file and the thread that syncs it: what it
@@ -289,6 +294,7 @@ mod model {
                 for (page, writes) in began {
                     if pages.dirty.get(&page) == Some(&writes) {
                         pages.dirty.remove(&page);
+                        pages.lost.insert(page, writes);
                         lost.push(page);
                     }
                 }
@@ -437,6 +443,11 @@ mod model {
             let mut safe = watched.safe.remove(path).unwrap_or_default();
             safe.resize(bytes.len(), 0);
             for (page, writes) in began {
+                // Lost to another sync's failure since this one began, and
+                // not written again: this one answers well with nothing of it.
+                if pages.lost.get(&page) == Some(&writes) {
+                    continue;
+                }
                 if let Ok(from) = usize::try_from(page * PAGE) {
                     let to = (from + PAGE as usize).min(bytes.len());
                     if from < to {
@@ -474,6 +485,7 @@ mod model {
             let writes = pages.writes.entry(page).or_default();
             *writes += 1;
             pages.dirty.insert(page, *writes);
+            pages.lost.remove(&page);
         }
     }
 
@@ -683,5 +695,43 @@ mod page_tests {
         PowerLoss::cut(root.path()).come_back().expect("back");
         assert_eq!(page(&path, 0), 5, "written again and synced: on the disk");
         assert_eq!(page(&path, 1), 0, "never written: zeros");
+    }
+
+    /// Two syncs of one part at once: one begun before the other fails.
+    /// The failure loses the pages dirty when it began, and the first, which
+    /// answers well after it, makes none of them safe (the kernel marked them
+    /// clean): after a power loss they read as last made safe.
+    #[test]
+    fn a_sync_that_answers_well_after_another_failed_makes_its_lost_pages_safe_never() {
+        let root = tempfile::tempdir().expect("a dir");
+        watch(root.path());
+        let (path, file) = part(root.path());
+        put(&path, &file, 0, 1);
+        assert!(sync(&path), "made safe");
+        put(&path, &file, 0, 2);
+        let (begun, failed) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                sync_begins(&path);
+                begun.wait();
+                failed.wait();
+                assert!(!sync_fails(&path), "this one answers well");
+                synced(&path);
+            });
+            threads.spawn(|| {
+                begun.wait();
+                fail_syncs(root.path(), true);
+                assert!(!sync(&path), "this one fails");
+                fail_syncs(root.path(), false);
+                failed.wait();
+            });
+        });
+        drop(file);
+        PowerLoss::cut(root.path()).come_back().expect("back");
+        assert_eq!(
+            page(&path, 0),
+            1,
+            "lost to the failed sync: its last safe bytes, whatever the other answered"
+        );
     }
 }
