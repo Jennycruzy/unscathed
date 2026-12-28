@@ -65,6 +65,77 @@ pub fn kept(state: &Saved) -> Option<(virtax_network::Connections, SystemTime)> 
     Some((crate::peers::connections_of(&connections), at))
 }
 
+/// `state` without the connections the worker keeps in it: the vmm's own
+/// part, as the vmm gave it.
+pub fn without_connections(state: &Saved) -> Saved {
+    let Some(body) = state
+        .0
+        .strip_prefix(MARK.as_slice())
+        .and_then(|rest| rest.get(4..))
+    else {
+        return state.clone();
+    };
+    // The worker's fields are appended at the end, so the vmm's part is what
+    // comes before the first of them.
+    let mut at = 0;
+    let mut vmms = body.len();
+    while at < body.len() {
+        let start = at;
+        let Some((tag, wire)) = key(body, &mut at) else {
+            return state.clone();
+        };
+        if tag == u64::from(CONNECTIONS) || tag == u64::from(AT) {
+            vmms = start;
+            break;
+        }
+        if skip(body, &mut at, wire).is_none() {
+            return state.clone();
+        }
+    }
+    let mut bytes = state.0[..HEAD].to_vec();
+    bytes.extend_from_slice(&body[..vmms]);
+    Saved(bytes)
+}
+
+/// The worker's fields' tags, as in [`Kept`].
+const CONNECTIONS: u32 = 1000;
+const AT: u32 = 1001;
+
+/// A field's key at `at` in `body`: its tag and its wire type.
+fn key(body: &[u8], at: &mut usize) -> Option<(u64, u8)> {
+    let key = varint(body, at)?;
+    Some((key >> 3, u8::try_from(key & 7).ok()?))
+}
+
+fn varint(body: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *body.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Moves `at` past a field's value of wire type `wire`.
+fn skip(body: &[u8], at: &mut usize, wire: u8) -> Option<()> {
+    let length = match wire {
+        0 => {
+            varint(body, at)?;
+            return Some(());
+        }
+        1 => 8,
+        2 => usize::try_from(varint(body, at)?).ok()?,
+        5 => 4,
+        _ => return None,
+    };
+    *at = at.checked_add(length).filter(|end| *end <= body.len())?;
+    Some(())
+}
+
 /// `connections` as they are `slept` later, the machine having sent nothing
 /// meanwhile: each outside flow idle for that much longer, and a flow left on
 /// another worker with that much less of its time; one whose time ran out is
@@ -168,6 +239,16 @@ mod tests {
         assert_eq!(
             with_connections(&Saved(b"not a state".to_vec()), &connections(), at),
             None
+        );
+        assert_eq!(
+            without_connections(&with),
+            saved,
+            "the vmm's part, as it gave it"
+        );
+        assert_eq!(
+            without_connections(&saved),
+            saved,
+            "a state with none is as it is"
         );
     }
 

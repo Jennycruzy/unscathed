@@ -12374,7 +12374,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             None => self.keep_held(durable::Keeping::InHeldStill),
         }
         waited?;
-        let taken = Taken {
+        let mut taken = Taken {
             on: self.shared.node(),
             state: Saved(saved.bytes),
             memory: held
@@ -12402,6 +12402,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect(),
             tops,
         };
+        // A hibernation keeps the machine's connections in its own state, read
+        // while the machine is held still: they are put back at its wake.
+        if *kept == Kept::ForTheMachineAlone {
+            self.keep_connections_in(id, &found, &mut taken);
+        }
         self.parts.cluster.register(Change::Taken {
             point: point.clone(),
             machine: id.clone(),
@@ -12432,6 +12437,44 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             });
         }
         Ok(taken)
+    }
+
+    /// Keeps in `taken`'s state the connections of `machine`, held still
+    /// here, as they are now; a state that keeps some already, or that is no
+    /// vmm's, is left as it is. A connection that cannot be read keeps none:
+    /// they go with the hibernation then, as before this build, and it is said.
+    fn keep_connections_in(&self, id: &MachineId, machine: &Machine, taken: &mut Taken) {
+        let Some(network) = &self.parts.network else {
+            return;
+        };
+        let addresses: Vec<std::net::Ipv4Addr> = machine
+            .shape
+            .nets
+            .iter()
+            .filter_map(|net| net.address.parse().ok())
+            .collect();
+        let mut all = virtax_network::Connections::default();
+        {
+            let mut network = network.lock().expect("the network is not poisoned");
+            for address in addresses {
+                match network.connections(address) {
+                    Ok(found) => {
+                        all.public.extend(found.public);
+                        all.outside.extend(found.outside);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, %address, "the machine's connections are not read for its hibernation, so they go with it: {error:#}");
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(with) =
+            crate::hibernated::with_connections(&taken.state, &all, std::time::SystemTime::now())
+        {
+            tracing::info!(%id, public = all.public.len(), outside = all.outside.len(), "the machine's connections are kept with its hibernation");
+            taken.state = with;
+        }
     }
 
     async fn capture(&mut self, point: &PointId, found: &Point) -> anyhow::Result<Taken> {
@@ -12528,7 +12571,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         }
                     }
                 }
-                if !kept {
+                if kept {
+                    if crate::hibernated::kept(&taken.state).is_none() {
+                        tracing::info!(%id, %point, "the hibernation's state was kept before it took the machine's connections: they go with the hibernation, as before this build");
+                    }
+                } else {
+                    if let Some(machine) = state.machines.get(id) {
+                        self.keep_connections_in(id, machine, &mut taken);
+                    }
                     tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
                     let seen = match seen_now(self.running.as_ref()).await {
                         Ok(seen) => seen,
@@ -12704,7 +12754,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             bail!("no state was taken for it");
         }
         let kept = self.fetch_whole(Some(id), point).await?;
-        if kept != *sent {
+        // The vmm's part is what must come back whole; the connections the
+        // worker keeps with it may be of another look (a state taken again
+        // after a restart keeps none of its own).
+        if crate::hibernated::without_connections(&kept)
+            != crate::hibernated::without_connections(sent)
+        {
             bail!(
                 "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
                 kept.0.len(),
