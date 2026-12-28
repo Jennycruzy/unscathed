@@ -32,6 +32,8 @@ pub use cluster::{
     SeenFile, Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
+#[cfg(feature = "testing")]
+pub use engine::given_up_lingers;
 pub use engine::{
     DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
 };
