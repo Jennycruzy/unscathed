@@ -26,7 +26,8 @@ fn said() -> &'static Mutex<Vec<String>> {
     })
 }
 
-/// Keeps every warning and error said, as one line of its fields.
+/// Keeps every warning and error said of these tests' layers, as one line
+/// of its fields.
 struct Said;
 
 struct Line(String);
@@ -49,7 +50,11 @@ impl tracing::Subscriber for Said {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut line = Line(String::new());
         event.record(&mut line);
-        said().lock().expect("said").push(line.0);
+        // Only what names these tests' own layers is kept: the others' lines
+        // go nowhere, as with no subscriber.
+        if line.0.contains("qzl") || line.0.contains("qzw") {
+            said().lock().expect("said").push(line.0);
+        }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}

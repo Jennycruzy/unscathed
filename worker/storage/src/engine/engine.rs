@@ -3864,12 +3864,21 @@ impl Engine {
         for layer in layers {
             self.settle_to_give_up(layer)?;
         }
-        let _closing = self.forgetting();
-        let used = self.layers_in_use();
-        for layer in layers {
-            if !used.contains(&layer.name) {
-                self.give_up(layer)?;
+        let given_up = {
+            let _closing = self.forgetting();
+            let used = self.layers_in_use();
+            let mut given_up = Vec::new();
+            for layer in layers {
+                if !used.contains(&layer.name) {
+                    given_up.push((Arc::clone(layer), self.give_up(layer)?));
+                }
             }
+            given_up
+        };
+        // With the opening lock let go: no warm or follow of any volume
+        // here waits for a push of a layer given up to end.
+        for (layer, aside) in given_up {
+            gone_from_here(&layer, aside);
         }
         Ok(())
     }
@@ -3889,21 +3898,25 @@ impl Engine {
         Ok(())
     }
 
-    fn give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    /// Gives `layer` up here, the opening lock held: its dir set aside (or
+    /// removed where it is), answered, to be deleted once its pushes end.
+    fn give_up(&self, layer: &Arc<Layer>) -> Result<Option<std::path::PathBuf>, EngineError> {
         let started = Instant::now();
         self.settle_to_give_up(layer)?;
         layer.dropped();
         layer.store.fetches_ended();
-        pushes_end(layer);
         if let Ok(mut layers) = self.layers.lock() {
             layers.remove(&layer.name);
         }
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !Arc::ptr_eq(held, layer));
         }
-        remove_layer_dir(layer)?;
+        let aside = self.set_dir_aside(layer);
+        if aside.is_none() {
+            remove_layer_dir(layer)?;
+        }
         tracing::info!(layer = %layer.name, took = ?started.elapsed(), "a layer is in the pool and given up here");
-        Ok(())
+        Ok(aside)
     }
 
     /// Every layer this worker keeps or is putting into the pool. The saves
@@ -3977,7 +3990,8 @@ impl Engine {
     }
 
     pub fn forget(&self, layers: &[LocalLayer]) -> Result<Vec<Refused>, EngineError> {
-        let _forgetting = self.forgetting();
+        let forgetting = self.forgetting();
+        let mut gone = Vec::new();
         let served = self.layers_in_use();
         let pushed: BTreeSet<LayerName> = self.left_to_push().into_iter().collect();
         let mut refused = Vec::new();
@@ -3992,7 +4006,7 @@ impl Engine {
                     Some(InUse::Unread)
                 }
                 LocalLayer::Disk(name) => {
-                    self.forget_disk(name)?;
+                    gone.extend(self.forget_disk(name)?);
                     None
                 }
                 LocalLayer::Memory(name) => self.forget_memory(name)?,
@@ -4010,25 +4024,38 @@ impl Engine {
                 }
             }
         }
+        // With the opening lock let go: no warm or follow of any volume
+        // here waits for a push of a layer forgotten to end.
+        drop(forgetting);
+        for (layer, aside) in gone {
+            gone_from_here(&layer, aside);
+        }
         Ok(refused)
     }
 
-    fn forget_disk(&self, name: &LayerName) -> Result<(), EngineError> {
+    /// Forgets layer `name` here, the opening lock held: a layer open here
+    /// is answered with its dir set aside (or removed where it is), to be
+    /// deleted once its pushes end, with the lock let go.
+    fn forget_disk(&self, name: &LayerName) -> Result<Option<GivenUp>, EngineError> {
         let known = self
             .layers
             .lock()
             .map_err(|_| EngineError::Stopped)?
             .remove(name);
         let Some(layer) = known else {
-            return remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name);
+            remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name)?;
+            return Ok(None);
         };
         layer.dropped();
         layer.store.fetches_ended();
-        pushes_end(&layer);
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !Arc::ptr_eq(held, &layer));
         }
-        remove_layer_dir(&layer)
+        let aside = self.set_dir_aside(&layer);
+        if aside.is_none() {
+            remove_layer_dir(&layer)?;
+        }
+        Ok(Some((layer, aside)))
     }
 
     pub fn write_out(&self) {
@@ -4333,6 +4360,20 @@ fn fresh_live(volume: &VolumeName) -> LayerName {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     LayerName::from(format!("{volume}.{nanos:x}"))
+}
+
+/// A layer given up here, the opening lock held, and its dir set aside (none
+/// where it was removed where it is): what is left once the lock is let go.
+type GivenUp = (Arc<Layer>, Option<std::path::PathBuf>);
+
+/// What is left of `layer`, given up here, once the opening lock is let
+/// go: its pushes waited for (see [`pushes_end`]), then its dir set aside
+/// deleted.
+fn gone_from_here(layer: &Layer, aside: Option<std::path::PathBuf>) {
+    pushes_end(layer);
+    if let Some(aside) = aside {
+        super::room::deleted(&[aside]);
+    }
 }
 
 /// Waits, a layer being given up here (dropped), until its push threads
