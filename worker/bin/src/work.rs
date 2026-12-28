@@ -10106,6 +10106,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// `run`, bottom first, without its lowest layer while that one holds
+    /// more pages than the others together: a merge then costs what was
+    /// written since the last one, not all the machine holds. It is taken in
+    /// again once the others hold as much, and kept where leaving it would
+    /// leave a single layer to merge. What the module cannot say of a layer
+    /// leaves the run whole.
+    async fn without_its_base(&self, run: Vec<MemoryLayerName>) -> Vec<MemoryLayerName> {
+        if run.len() < 3 {
+            return run;
+        }
+        let asked = run.clone();
+        let held = self
+            .with_memory(move |memory| {
+                asked
+                    .iter()
+                    .map(|layer| memory.held(layer))
+                    .collect::<anyhow::Result<Vec<u64>>>()
+            })
+            .await;
+        match held {
+            Ok(held) if held[0] > held[1..].iter().sum::<u64>() => {
+                tracing::info!(base = %run[0], base_bytes = held[0], others_bytes = held[1..].iter().sum::<u64>(), "the lowest layer of the run holds more than the others together: it is left as it is, and only those above it are merged");
+                run[1..].to_vec()
+            }
+            Ok(_) => run,
+            Err(error) => {
+                tracing::warn!(
+                    "what the layers to merge hold is not known; they are merged whole: {error:#}"
+                );
+                run
+            }
+        }
+    }
+
     async fn merge_one(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
         let Some(held) = lock(&self.held).0.get(id).cloned() else {
             return Ok(());
@@ -10119,6 +10153,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         else {
             return Ok(());
         };
+        let run = self.without_its_base(run).await;
         let merged = MemoryLayerName::from(fresh(&id.0));
         let made = {
             let (name, run, merged) = (region.name.clone(), run.clone(), merged.clone());
@@ -10208,16 +10243,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: beside,
                 });
             }
+            // A save the pool refused is not ordered again at once: the merge
+            // fails, and is tried again after MERGE_AGAIN, as when this pass
+            // waited for it.
+            if let Some((_, why)) =
+                self.parts.link.heard.failure(
+                    &|order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
+                )
+            {
+                bail!("its merged layer of memory was not saved to the pool: {why}");
+            }
             for layer in &unsaved {
                 self.order_save(layer);
             }
-            self.until_cluster(
-                SAVING,
-                "its merged layer of memory to be in the pool",
-                |order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
-                |_| self.whole(&unsaved),
-            )
-            .await?;
+            // Named in their place by a later pass, once the pool has it
+            // whole: nothing the machine is wanted to be waits for the pool
+            // meanwhile, and no merge begins until then. A pass after this
+            // worker started again finds the record as left here and goes on
+            // from it.
+            if !self.whole(&unsaved) {
+                return Ok(false);
+            }
         }
         self.parts.cluster.register(Change::Regions {
             machine: id.clone(),
@@ -12916,27 +12962,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await
                     .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
-            let sent = tokio::time::timeout(
-                at_most.saturating_sub(still.elapsed()),
-                straight::send_last(
-                    &peers,
-                    reader.share(),
-                    straight::units(&runs),
-                    &id.0,
-                    taken.state.0.clone(),
-                    self.takes(to),
-                    &self.attempt,
-                    self.again,
-                ),
+            let sent = straight::send_last(
+                &peers,
+                reader.share(),
+                straight::units(&runs),
+                &id.0,
+                taken.state.0.clone(),
+                self.takes(to),
+                &self.attempt,
+                self.again,
+                Some(tokio::time::Instant::now() + at_most.saturating_sub(still.elapsed())),
             )
             .await;
             module_calls::let_go(reader).await;
-            let (sent, ready_us) = sent.map_err(|_| {
-                anyhow!(
-                    "{to} did not take the last of the machine within {} s; it runs on here",
-                    at_most.as_secs_f64()
-                )
-            })??;
+            let (sent, ready_us) =
+                sent.map_err(|error| match error.downcast_ref::<straight::Late>() {
+                    Some(_) => anyhow!(
+                        "{to} did not take the last of the machine within {} s; it runs on here",
+                        at_most.as_secs_f64()
+                    ),
+                    None => error,
+                })?;
             last = Some((collected, sent, ready_us, still.elapsed()));
             self.until_cluster(
                 at_most.saturating_sub(still.elapsed()),

@@ -10,7 +10,10 @@ pwd > "$OUT/pwd.$$"
 cat /proc/self/oom_score_adj > "$OUT/oom.$$"
 id -u > "$OUT/uid.$$"
 id -G > "$OUT/groups.$$"
+echo "$(ulimit -Sl) $(ulimit -Hl)" > "$OUT/memlock.$$"
 if [ -n "$KEEP" ]; then echo "$$" >> "$VIRTAX_DATA/kept"; fi
+if [ -n "$SETUID" ]; then "$SETUID" -u > "$OUT/setuid.$$" 2>&1; fi
+if [ -n "$FUSE" ]; then mkdir "$OUT/m.$$"; python3 "$FUSE" "$OUT/m.$$" > "$OUT/fuse.$$" 2>&1; fi
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
 if [ -n "$END" ]; then exit 3; fi
@@ -2097,4 +2100,262 @@ fn as_root_what_is_left_is_counted_once_a_name_and_a_mount_is_said_left() {
         "{itself}"
     );
     assert!(!top.join("a").exists(), "the rest is removed");
+}
+
+/// What a FUSE library does to mount as a user: asks the host's setuid
+/// fusermount3 to mount on a directory the user owns, the descriptor of
+/// /dev/fuse sent back on a socket. It prints fusermount3's exit and words.
+const MOUNTS_AS_THE_USER: &str = r#"
+import os, socket, subprocess, sys
+ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+env = dict(os.environ, _FUSE_COMMFD=str(theirs.fileno()))
+done = subprocess.run(
+    ["fusermount3", "-o", "rw,fsname=probe", sys.argv[1]],
+    env=env, pass_fds=[theirs.fileno()], capture_output=True, text=True,
+)
+print(done.returncode, done.stderr.strip())
+"#;
+
+/// A host service gains no privileges from a file: a program that runs as
+/// its owner (root's, set-user-id) runs as the service's user, and the
+/// host's setuid fusermount3 cannot mount for it.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_host_service_gains_no_privileges_from_a_file() {
+    let trial = as_root_trial();
+    let as_owner = trial.place.path().join("id-as-its-owner");
+    fs::copy("/usr/bin/id", &as_owner).unwrap();
+    std::os::unix::fs::chown(&as_owner, Some(0), Some(0)).unwrap();
+    fs::set_permissions(&as_owner, fs::Permissions::from_mode(0o4755)).unwrap();
+    let mounts = trial.place.path().join("mounts.py");
+    fs::write(&mounts, MOUNTS_AS_THE_USER).unwrap();
+    fs::set_permissions(&mounts, fs::Permissions::from_mode(0o644)).unwrap();
+    let service = trial.service(&format!(
+        r#", SETUID = "{}", FUSE = "{}""#,
+        as_owner.display(),
+        mounts.display()
+    ));
+    let stop = CancellationToken::new();
+    trial.hosts_as(Arc::new(Nobody)).keep(&[service], &stop);
+    trial.until_started(1).await;
+    let mounted: Vec<String> = fs::read_to_string("/proc/self/mounts")
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains(&*trial.out.to_string_lossy()))
+        .map(str::to_owned)
+        .collect();
+    for line in &mounted {
+        if let Some(at) = line.split(' ').nth(1) {
+            let _ = Command::new("umount").args(["-l", at]).status();
+        }
+    }
+    stop.cancel();
+    let fuse = trial.started("fuse");
+    assert_eq!(
+        trial.started("setuid")[0].trim(),
+        NOBODY.to_string(),
+        "a program that runs as its owner runs as the service's user"
+    );
+    assert!(mounted.is_empty(), "nothing is mounted: {mounted:?}");
+    assert!(
+        !fuse[0].starts_with("0 "),
+        "fusermount3 refuses: {}",
+        fuse[0]
+    );
+}
+
+/// A program that writes what it holds (its capabilities, and whether it may
+/// gain any) to its standard error, then waits. With CHILD in its
+/// environment it first starts another program, sed, that writes what it
+/// holds in turn, each line begun with "child ".
+const SAYS_WHAT_IT_HOLDS: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+    char line[256];
+    FILE *status = fopen("/proc/self/status", "r");
+    while (status && fgets(line, sizeof line, status)) {
+        if (!strncmp(line, "Cap", 3) || !strncmp(line, "NoNewPrivs", 10)) {
+            fputs(line, stderr);
+        }
+    }
+    fflush(stderr);
+    if (getenv("CHILD")) {
+        pid_t child = fork();
+        if (child == 0) {
+            dup2(2, 1);
+            execl("/usr/bin/sed", "sed", "-n", "s/^\\(Cap\\|NoNewPrivs\\)/child \\1/p", "/proc/self/status", (char *)0);
+            _exit(127);
+        }
+        waitpid(child, 0, 0);
+    }
+    fputs("said\n", stderr);
+    fflush(stderr);
+    for (;;) pause();
+}
+"#;
+
+/// What the service's program, made from [`SAYS_WHAT_IT_HOLDS`] and the
+/// service's user's own, says it holds once started; given a second link,
+/// so that it is not given the low ports, and the low-ports capability set
+/// on its file by hand, when `not_given` says so; `more` given to its
+/// variables.
+async fn what_the_program_holds(not_given: bool, more: &str) -> String {
+    let trial = as_root_trial();
+    let source = trial.place.path().join("holds.c");
+    let made = trial.place.path().join("holds");
+    fs::write(&source, SAYS_WHAT_IT_HOLDS).unwrap();
+    let compiled = Command::new("cc")
+        .arg("-o")
+        .arg(&made)
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(compiled.success(), "the test needs a C compiler");
+    let service = trial.service(more);
+    let directory = trial.place.path().join("host/echo");
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let program = directory.join("files/bin/serve");
+    fs::remove_file(&program).unwrap();
+    fs::copy(&made, &program).unwrap();
+    std::os::unix::fs::chown(&program, Some(NOBODY), Some(NOBODY)).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    if not_given {
+        fs::hard_link(&program, directory.join("files/bin/serve.again")).unwrap();
+        let path = std::ffi::CString::new(program.as_os_str().as_bytes()).unwrap();
+        let value = low_ports();
+        // SAFETY: the path and the name are NUL-terminated, the value a live
+        // buffer of its length.
+        let set = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"security.capability".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        assert_eq!(set, 0, "the capability is set by hand");
+    }
+    let log_before = fs::read_to_string(directory.join("log"))
+        .unwrap_or_default()
+        .len();
+    let started = hosts.prepare(&service).unwrap();
+    let mut said = String::new();
+    for _ in 0..300 {
+        said = fs::read_to_string(directory.join("log")).unwrap()[log_before..].to_owned();
+        if said.contains("said\n") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill(started.process.pid());
+    said
+}
+
+/// What `said` says of `what`, as /proc/<pid>/status writes it.
+fn held(said: &str, what: &str) -> String {
+    said.lines()
+        .find_map(|line| line.strip_prefix(&format!("{what}:")))
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|| panic!("{what} not said in {said:?}"))
+}
+
+const NONE: &str = "0000000000000000";
+
+/// A service given the low ports holds that capability, and only it, as
+/// its program's own; it may gain no other, and a program it starts holds
+/// none.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_service_given_the_low_ports_holds_that_capability_alone() {
+    let said = what_the_program_holds(false, r#", CHILD = "1""#).await;
+    let low_ports = format!("{:016x}", 1_u64 << CAP_NET_BIND_SERVICE);
+    assert_eq!(held(&said, "CapEff"), low_ports, "{said}");
+    assert_eq!(held(&said, "CapPrm"), low_ports, "{said}");
+    assert_eq!(held(&said, "CapInh"), NONE, "{said}");
+    assert_eq!(held(&said, "CapAmb"), NONE, "{said}");
+    assert_eq!(held(&said, "NoNewPrivs"), "1", "{said}");
+    for what in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(held(&said, &format!("child {what}")), NONE, "{said}");
+    }
+    assert_eq!(held(&said, "child NoNewPrivs"), "1", "{said}");
+}
+
+/// A service not given the low ports (its program has a second link) holds
+/// no capability, even with one on its program's file.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_service_not_given_the_low_ports_holds_none_whatever_its_file_carries() {
+    let said = what_the_program_holds(true, "").await;
+    for what in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(held(&said, what), NONE, "{what}: {said}");
+    }
+    assert_eq!(held(&said, "NoNewPrivs"), "1", "{said}");
+}
+
+/// No descriptor of the worker's reaches a host service but its standard
+/// input, output and error, whatever the worker opened without O_CLOEXEC.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_no_descriptor_of_the_workers_reaches_a_service() {
+    let trial = as_root_trial();
+    let leaked = trial.place.path().join("the-workers-own");
+    fs::write(&leaked, "the worker's").unwrap();
+    let path = std::ffi::CString::new(leaked.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the path is NUL-terminated; the descriptor is closed below.
+    let open = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+    assert!(open >= 0);
+    let started = trial.hosts_as(Arc::new(Nobody)).prepare(&trial.service(""));
+    let reached: Vec<PathBuf> = started
+        .as_ref()
+        .map(|started| {
+            fs::read_dir(format!("/proc/{}/fd", started.process.pid()))
+                .unwrap()
+                .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    // SAFETY: the descriptor was opened above and is closed once.
+    unsafe { libc::close(open) };
+    let started = started.unwrap();
+    kill(started.process.pid());
+    assert!(!reached.is_empty(), "its descriptors are read");
+    assert!(
+        !reached.contains(&leaked),
+        "a descriptor of the worker's reaches the service: {reached:?}"
+    );
+}
+
+/// A host service may lock 8 MiB of memory, soft and hard, whatever the
+/// worker may lock: this test's own process, as the worker's unit, may lock
+/// any amount.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_host_service_locks_at_most_8_mib_whatever_the_worker_may() {
+    let any = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: `any` is a live rlimit the call reads.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const any) };
+    assert_eq!(set, 0, "root may lock any amount");
+    let trial = as_root_trial();
+    let stop = CancellationToken::new();
+    trial
+        .hosts_as(Arc::new(Nobody))
+        .keep(&[trial.service("")], &stop);
+    trial.until_started(1).await;
+    stop.cancel();
+    assert_eq!(
+        trial.started("memlock")[0].trim(),
+        "8192 8192",
+        "in KiB, soft and hard"
+    );
 }
