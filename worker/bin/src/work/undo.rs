@@ -39,18 +39,46 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::warn!(%id, phase = %wanted.phase, "a vmm holds the machine paused while the cluster has it {}: it is no run of the machine any more, and is ended, never let run; nothing of its disks is taken back from it", wanted.phase);
         self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Goes)
             .await?;
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        self.give_up_let_go(id, &volumes).await
+    }
+
+    /// Gives up each of `volumes` that the storage server here still holds
+    /// let go for a switch, before a vmm is made for `id` here: what was let
+    /// go here is another worker's to write, or was all in the pool when it
+    /// was let go, so the machine's start or wake opens what the cluster has
+    /// of it. Known once the server has said, on this conversation, what it
+    /// holds. The GiveUp is ordered before the start's Warm, and a storage
+    /// server takes one volume's orders in turn, so a give-up whose answer
+    /// does not come in time still goes before it.
+    pub(super) async fn give_up_let_go(
+        &self,
+        id: &MachineId,
+        volumes: &[VolumeName],
+    ) -> anyhow::Result<()> {
+        self.until_heard(
+            super::WARMING,
+            "the storage server to say what it holds",
+            |_| false,
+            |heard| !heard.warms_wait(),
+        )
+        .await?;
         let released: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
-            wanted
-                .disks
+            volumes
                 .iter()
-                .filter(|disk| heard.released.contains_key(&disk.volume))
-                .map(|disk| disk.volume.clone())
+                .filter(|volume| heard.released.contains_key(*volume))
+                .cloned()
                 .collect()
         });
-        if !released.is_empty() {
-            self.give_up_disks(&released).await?;
-            tracing::info!(%id, disks = released.len(), "the disks let go here of a vmm that was no run of its machine are given up: its next start opens what the cluster has of them");
+        if released.is_empty() {
+            return Ok(());
         }
+        self.give_up_disks(&released).await?;
+        tracing::info!(%id, disks = released.len(), "the disks the storage server here held let go are given up before the machine is started here: it opens what the cluster has of them");
         Ok(())
     }
 

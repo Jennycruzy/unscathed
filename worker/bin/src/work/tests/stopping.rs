@@ -1043,6 +1043,62 @@ async fn a_vmm_found_holding_a_machine_the_cluster_has_stopped_waits_to_hear_its
     .await;
 }
 
+/// A machine of this worker's whose disk the storage server here still holds
+/// let go for a switch, and whose vmm ended with the worker's program; the
+/// cluster has it here, in `phase`, wanted running. Its start gives the disk
+/// up before it opens it, and the machine runs in a vmm of its own.
+async fn let_go_with_no_vmm_is_given_up_at_the_start(machine: &str, phase: Phase) {
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    worker.stop().await;
+    let socket = held_at(&worker, machine).expect("a vmm holds the machine");
+    crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
+        .await
+        .expect("the vmm ends");
+    worker
+        .local
+        .change(|state| {
+            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            here.on = Some("worker-0".into());
+            here.moving = None;
+            here.wanted = Phase::Running;
+            here.phase = phase;
+        })
+        .unwrap();
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .released_on_connect
+        .push(format!("{machine}.root"));
+    worker.start();
+    eventually("the machine runs in a vmm of its own", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        given_up_disks(&worker, machine),
+        1,
+        "the disk let go here is given up before the start opens it"
+    );
+    assert_eq!(
+        resumed_disks(&worker, machine),
+        0,
+        "nothing of it is taken back"
+    );
+    worker.end().await;
+}
+
+#[tokio::test]
+async fn a_disk_let_go_here_of_a_machine_stopped_since_is_given_up_before_its_start() {
+    let_go_with_no_vmm_is_given_up_at_the_start("let-go-stopped", Phase::Stopped).await;
+}
+
+#[tokio::test]
+async fn a_disk_let_go_here_of_a_machine_whose_vmm_ended_is_given_up_before_its_start() {
+    let_go_with_no_vmm_is_given_up_at_the_start("let-go-ended", Phase::Running).await;
+}
+
 /// The machine then starts as any does, in a vmm of its own.
 #[tokio::test]
 async fn a_machine_stopped_elsewhere_whose_old_vmm_is_ended_starts_as_any_does() {

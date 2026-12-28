@@ -11306,10 +11306,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let disks_ready = match taken_over {
             true => self.take_over_disks(&volumes).await,
-            false => {
-                self.warm_as(id, &wanted.disks, wanted.arriving.is_some())
-                    .await
-            }
+            false => match self.give_up_let_go(id, &volumes).await {
+                Ok(()) => {
+                    self.warm_as(id, &wanted.disks, wanted.arriving.is_some())
+                        .await
+                }
+                Err(error) => Err(error),
+            },
         };
         if let Err(error) = disks_ready {
             // The disks first, whatever becomes of giving the machine up: a
