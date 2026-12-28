@@ -255,6 +255,16 @@ pub fn layers_of(state: &State, thing: Thing<'_>) -> BTreeSet<LayerKey> {
                     of_disk(&mut layers, &disk.disk);
                 }
                 layers.insert(LayerKey::State(carrier.clone()));
+            } else if crate::rules::fourteenth(state)
+                && state
+                    .table::<crate::state::Carried>()
+                    .count::<crate::state::ByHidden>(&key)
+                    > 0
+            {
+                // A hidden point some point carries, as a machine made from
+                // that point names it once placed: its own state, and its
+                // memory below.
+                layers.insert(LayerKey::State(key.clone()));
             }
             if let Some(taken) = state.table::<Taken>().get(&carrier) {
                 layers.extend(

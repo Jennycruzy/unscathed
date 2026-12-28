@@ -519,6 +519,18 @@ fn from_the_fourteenth_rules_a_carried_point_keeps_the_memory_and_state_it_carri
             wanted,
             "at rules {rules}"
         );
+        // A machine made from p1 is placed from then on as coming from h1,
+        // the point it carries: from the fourteenth rules it reads h1's
+        // state and memory there too.
+        let mut from_hidden = BTreeSet::from([LayerKey::Memory(String::from("m1"))]);
+        if memory {
+            from_hidden.insert(LayerKey::State(String::from("h1")));
+        }
+        assert_eq!(
+            layers_of(&state, Thing::Point("h1")),
+            from_hidden,
+            "at rules {rules}: as the hidden point"
+        );
     }
 }
 
