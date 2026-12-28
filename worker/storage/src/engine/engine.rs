@@ -2147,8 +2147,11 @@ impl Engine {
                                         Err(error) => {
                                             tracing::error!(layer = %name, %error, "the parts of this worker's copy of a frozen layer past where the pool's read ended could not be kept safe: the copy is put back as it was, and the layer is not opened");
                                             layer.store.fetches_ended();
-                                            remove_layer_dir(&layer)?;
-                                            self.put_held_back(name, &held)?;
+                                            // The copy is put back whether the
+                                            // removal went or not: never left held.
+                                            let removed = remove_layer_dir(&layer);
+                                            let back = self.put_held_back(name, &held);
+                                            removed.and(back)?;
                                             return Err(error.into());
                                         }
                                     };
