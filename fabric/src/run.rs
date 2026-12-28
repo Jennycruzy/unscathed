@@ -163,17 +163,19 @@ pub async fn run(
     };
     let table = KernelTable::open(endpoint).map_err(Begin::Host)?;
     // The learned map of the builds before has ways with no number of their
-    // own: this build makes its own, and lets that one's pin go.
-    match crate::host::let_go_of_the_learned_map_before(pins) {
-        Ok(true) => tracing::info!(
+    // own: what it holds is carried over into this build's, before what the
+    // host held is read back, so that it is held as at any start.
+    match crate::host::carry_over_the_learned_map_before(pins) {
+        Ok(Some(carried)) => tracing::info!(
             map = virtax_fabric_maps::LEARNED_BEFORE,
-            "the learned map of the build before is let go: this build keeps its own"
+            carried,
+            "what the learned map of the build before held is carried over, under each network's own number, and its pin let go"
         ),
-        Ok(false) => {}
+        Ok(None) => {}
         Err(error) => tracing::warn!(
             map = virtax_fabric_maps::LEARNED_BEFORE,
             %error,
-            "the learned map of the build before is not let go: nothing of this build reads it"
+            "what the learned map of the build before held is not carried over: the routes it held come back as the switches tell them again"
         ),
     }
     let reconciler = Reconciler::new(

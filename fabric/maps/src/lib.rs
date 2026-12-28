@@ -4,10 +4,31 @@
 /// came under, so that no build reads another's layout: a host's map of the
 /// layout before is [`LEARNED_BEFORE`].
 pub const LEARNED: &str = "fabric_reach";
-/// The learned map of the builds before: ways with no number of their own.
-/// The speaker of this build lets its pin go at its start; a worker of the
-/// build before that still has it keeps it until it starts again.
+/// The learned map of the builds before: ways with no number of their own
+/// ([`WaysBefore`]). The speaker of this build carries what it holds over
+/// into [`LEARNED`] at its start, each way under its network's own number,
+/// and lets its pin go; a worker of the build before that still has it
+/// keeps it until it starts again.
 pub const LEARNED_BEFORE: &str = "fabric_learned";
+
+/// A way of [`LEARNED_BEFORE`]: [`Way`] without its number.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct WayBefore {
+    pub endpoint: [u8; 4],
+    pub router: [u8; 6],
+    pub _pad: [u8; 2],
+}
+
+/// The value of [`LEARNED_BEFORE`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct WaysBefore {
+    pub count: u32,
+    pub ways: [WayBefore; MOST_WAYS],
+}
+
+const _: () = assert!(core::mem::size_of::<WaysBefore>() == 100);
 // What the map holds at most, and BPF_F_NO_PREALLOC, which an LPM trie requires:
 // the speaker makes the map in this shape when the loader has not.
 const LEARNED_ENTRIES: u32 = 1 << 18;
@@ -85,6 +106,13 @@ pub const LEARNED_SHAPE: Shape = Shape {
     flags: LEARNED_FLAGS,
 };
 
+/// [`LEARNED_BEFORE`], as the builds before made it.
+pub const LEARNED_BEFORE_SHAPE: Shape = Shape {
+    name: LEARNED_BEFORE,
+    value: core::mem::size_of::<WaysBefore>() as u32,
+    ..LEARNED_SHAPE
+};
+
 /// [`ENDPOINTS`].
 pub const ENDPOINTS_SHAPE: Shape = Shape {
     name: ENDPOINTS,
@@ -149,6 +177,10 @@ mod user {
     unsafe impl aya::Pod for super::Way {}
     // SAFETY: as above.
     unsafe impl aya::Pod for super::Ways {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for super::WayBefore {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for super::WaysBefore {}
 
     impl super::Shape {
         /// [`Shape::judge`] of a map the kernel has.

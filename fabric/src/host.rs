@@ -517,16 +517,52 @@ pub struct Lazy<M> {
     map: Option<M>,
 }
 
-/// Lets go of the pin of the learned map of the builds before
-/// ([`virtax_fabric_maps::LEARNED_BEFORE`]) in `pins`: nothing of this build
-/// reads it, and a program of the build before that still holds it keeps it
-/// as long as it runs. Says whether there was one.
-pub fn let_go_of_the_learned_map_before(pins: &Path) -> io::Result<bool> {
-    match std::fs::remove_file(pins.join(virtax_fabric_maps::LEARNED_BEFORE)) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+/// Carries what the learned map of the builds before
+/// ([`virtax_fabric_maps::LEARNED_BEFORE`]) in `pins` holds over into this
+/// build's ([`LEARNED`]), each way under its network's own number (0), and
+/// then lets its pin go: so that a speaker started anew at an upgrade holds
+/// what the host held, as it does at any start. A program of the build
+/// before that still holds the old map keeps it as long as it runs. Says how
+/// many entries were carried over, or none when there was no such pin.
+pub fn carry_over_the_learned_map_before(pins: &Path) -> io::Result<Option<usize>> {
+    let before = pins.join(virtax_fabric_maps::LEARNED_BEFORE);
+    let data = match MapData::from_pin(&before) {
+        Ok(data) => data,
+        Err(_) if !before.exists() => return Ok(None),
+        Err(error) => return Err(not_open(error)),
+    };
+    judged(&data, virtax_fabric_maps::LEARNED_BEFORE_SHAPE)?;
+    let old = LpmTrie::<_, Reached, virtax_fabric_maps::WaysBefore>::try_from(
+        aya::maps::Map::LpmTrie(data),
+    )
+    .map_err(not_open)?;
+    let entries: Vec<(Key<Reached>, virtax_fabric_maps::WaysBefore)> =
+        old.iter().collect::<Result<_, _>>().map_err(not_open)?;
+    let mut learned = match LearnedMap::open(pins) {
+        Ok(map) => map,
+        Err(_) if !pins.join(LEARNED).exists() => LearnedMap::make(pins)?,
+        Err(error) => return Err(error),
+    };
+    for (key, before) in &entries {
+        let mut ways = Ways {
+            count: before.count.min(MOST_WAYS as u32),
+            ..Ways::default()
+        };
+        for (way, was) in ways.ways.iter_mut().zip(&before.ways) {
+            *way = Way {
+                endpoint: was.endpoint,
+                router: was.router,
+                _pad: [0; 2],
+                vni: 0,
+            };
+        }
+        learned
+            .map
+            .insert(key, &ways, 0)
+            .map_err(|error| refused(error, LEARNED_SHAPE.entries))?;
     }
+    std::fs::remove_file(&before)?;
+    Ok(Some(entries.len()))
 }
 
 pub type LazyLearned = Lazy<LearnedMap>;
