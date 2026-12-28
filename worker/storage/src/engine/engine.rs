@@ -164,6 +164,12 @@ type Answered = (super::cluster::Volume, Vec<Segment>);
 pub struct Engine {
     pub(super) shared: Arc<Shared>,
     volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
+    /// Each volume's let-gos (a drop, a give-up, a removed volume's let-go):
+    /// how many ended, and how many are under way. A warm that opens the
+    /// volume opens nothing if one is under way or one ended since it
+    /// began: it would else open, after the let-go, a volume the let-go
+    /// found not open and told let go.
+    letting_go: Mutex<HashMap<VolumeName, (u64, u32)>>,
     layers: Mutex<HashMap<LayerName, Arc<Layer>>>,
     followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
     doors: Mutex<HashMap<LayerName, Arc<Mutex<()>>>>,
@@ -303,6 +309,7 @@ impl Engine {
             volumes: Arc::clone(&volumes),
             layers: Mutex::new(HashMap::new()),
             followers: Mutex::new(HashMap::new()),
+            letting_go: Mutex::new(HashMap::new()),
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
             last_room: Mutex::new(None),
@@ -746,13 +753,42 @@ impl Engine {
         true
     }
 
+    /// Marks a let-go of `volume` under way until the answer is dropped,
+    /// then ended.
+    pub(super) fn letting_go_of<'a>(&'a self, volume: &'a VolumeName) -> LettingGo<'a> {
+        if let Ok(mut letting) = self.letting_go.lock() {
+            letting.entry(volume.clone()).or_default().1 += 1;
+        }
+        LettingGo {
+            engine: self,
+            volume,
+        }
+    }
+
+    /// How many let-gos of `volume` ended so far.
+    fn let_gos_ended(&self, volume: &VolumeName) -> u64 {
+        self.letting_go.lock().map_or(0, |letting| {
+            letting.get(volume).map_or(0, |(ended, _)| *ended)
+        })
+    }
+
+    /// Whether a let-go of `volume` is under way, or one ended since `ended`
+    /// were counted.
+    fn let_go_overtook(&self, volume: &VolumeName, ended: u64) -> bool {
+        self.letting_go.lock().map_or(true, |letting| {
+            letting
+                .get(volume)
+                .is_some_and(|(now, under_way)| *under_way > 0 || *now != ended)
+        })
+    }
+
     pub fn disk(&self, volume: &VolumeName) -> Option<Arc<Disk>> {
         let slot = self.volumes.lock().ok()?.get(volume).cloned()?;
         slot.lock().ok()?.clone()
     }
 
     pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, false)
+        self.warm_as(volume, false, true)
     }
 
     /// Warms `volume` for a machine on its way here that has not run here: a
@@ -760,12 +796,19 @@ impl Engine {
     /// one taken over is, and nothing of it is given back. A volume warm here
     /// already is answered as it is.
     pub fn warm_until_resumed(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        self.warm_as(volume, true)
+        self.warm_as(volume, true, true)
     }
 
-    fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
+    /// `overtaken`: whether a let-go under way or ended since it began keeps
+    /// it from opening the volume; false only for a let-go's own warm.
+    fn warm_as(
+        &self,
+        volume: &VolumeName,
+        until_resumed: bool,
+        overtaken: bool,
+    ) -> Result<Arc<Disk>, EngineError> {
         let warmed = self.asking_again(volume, ASKED_AGAIN_MOST, |last| {
-            self.warm_as_once(volume, until_resumed, last)
+            self.warm_as_once(volume, until_resumed, last, overtaken)
         });
         if warmed.is_err() {
             self.forget_empty_slot(volume);
@@ -887,6 +930,7 @@ impl Engine {
         volume: &VolumeName,
         until_resumed: bool,
         last: bool,
+        overtaken: bool,
     ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
@@ -900,11 +944,23 @@ impl Engine {
             }
         }
         let started = Instant::now();
+        let ended = self.let_gos_ended(volume);
         let ((record, segments), opening) = self.volume_then_opening(volume)?;
+        #[cfg(feature = "testing")]
+        warm_paused::reached(volume.as_str());
         let slot = self.slot(volume)?;
         let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
         if let Some(disk) = slot.as_ref() {
             return Ok(Arc::clone(disk));
+        }
+        // A let-go of the volume under way, or one ended since this warm
+        // began, overtook it: the let-go found it not open here and told it
+        // let go, so nothing of it is opened after.
+        if overtaken && self.let_go_overtook(volume, ended) {
+            tracing::info!(%volume, "a let-go of the volume overtook its warm: nothing of it is opened");
+            return Err(EngineError::NoSuchVolume(super::cluster::NoSuchVolume {
+                volume: volume.clone(),
+            }));
         }
         if let Some(on) = &record.open
             && *on != self.shared.pools.node
@@ -3570,6 +3626,7 @@ impl Engine {
         volume: &VolumeName,
         dropping: DropFor,
     ) -> Result<(), EngineError> {
+        let _letting = self.letting_go_of(volume);
         let started = Instant::now();
         // Not open here: a slot left by a warm or a take-over that did not
         // open goes with the drop (a warm below makes its own again).
@@ -3668,7 +3725,8 @@ impl Engine {
                 self.tell_dropped(volume)?;
                 return Ok(());
             }
-            match self.warm(volume) {
+            // The let-go's own warm: its mark is not an overtaking.
+            match self.warm_as(volume, false, false) {
                 Ok(_) => {}
                 // A layer the record named that no storage server ever made
                 // keeps the disk from opening: it is let go as it is, with
@@ -4445,6 +4503,87 @@ fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
                     what: format!("removing layer {} from this worker's disk", layer.name),
                     source,
                 });
+            }
+        }
+    }
+}
+
+/// A let-go of a volume under way, counted ended when dropped.
+pub(super) struct LettingGo<'a> {
+    engine: &'a Engine,
+    volume: &'a VolumeName,
+}
+
+impl Drop for LettingGo<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut letting) = self.engine.letting_go.lock() {
+            let entry = letting.entry(self.volume.clone()).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_sub(1);
+        }
+    }
+}
+
+/// For a test: a warm of a volume named here waits, once it has read the
+/// volume's record and before it takes the volume's slot, until let go on.
+#[cfg(feature = "testing")]
+pub mod warm_paused {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+    /// `reached` once the warm waits; `go` to let it go on.
+    #[derive(Default)]
+    pub struct Pause {
+        state: Mutex<(bool, bool)>,
+        changed: Condvar,
+    }
+
+    impl Pause {
+        /// Waits until the warm has reached the pause.
+        pub fn reached(&self) {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.0 {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        pub fn go(&self) {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    static PAUSES: Mutex<Vec<(String, Arc<Pause>)>> = Mutex::new(Vec::new());
+
+    /// The next warm of `volume` pauses before it takes the volume's slot.
+    pub fn before_its_slot(volume: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((volume.to_owned(), Arc::clone(&pause)));
+        pause
+    }
+
+    pub(super) fn reached(volume: &str) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = pauses.iter().position(|(paused, _)| paused == volume);
+            at.map(|at| pauses.remove(at).1)
+        };
+        if let Some(pause) = pause {
+            {
+                let mut state = pause.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.0 = true;
+                pause.changed.notify_all();
+                while !state.1 {
+                    state = pause
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
             }
         }
     }

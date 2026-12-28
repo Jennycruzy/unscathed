@@ -725,6 +725,7 @@ impl Engine {
     /// it holds are that worker's now.
     /// A volume not warm here is given up already: that is told at once.
     pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        let _letting = self.letting_go_of(volume);
         let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let Some(disk) = self.disk(volume) else {
             drop(opening);

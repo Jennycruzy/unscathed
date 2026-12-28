@@ -33,6 +33,7 @@ impl Engine {
         layers: &[LayerName],
         within: Duration,
     ) -> Result<(), EngineError> {
+        let _letting = self.letting_go_of(volume);
         let until = Instant::now() + within;
         let named = self.named(layers);
         for layer in &named {
