@@ -7,7 +7,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 use virtax_cluster::apply::Named;
 use virtax_cluster::proto::{
-    Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
+    Health, Ingress, Learner, Member, Membership, Placed, Placement, Worker, learner,
 };
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
@@ -401,6 +401,30 @@ impl ControlSession {
         }
     }
 
+    /// The machines still arriving from `worker`, as the leader's state has
+    /// them (see [`arriving_said`]). The list is not filtered by `on`: a
+    /// machine arriving is `on` the worker it went to, while the worker it
+    /// came from, named by its `arriving`, still holds it still and whole.
+    pub async fn arriving_from(&self, worker: &str) -> Result<Vec<String>> {
+        let mut cluster = cluster_client_on_port(self.tunnel.local_port()).await?;
+        let rules = cluster
+            .version(authorized_request(VersionRequest {}, &self.api_key)?)
+            .await
+            .context("Cluster/Version RPC failed")?
+            .into_inner()
+            .rules;
+        let mut client = machine_client_on_port(self.tunnel.local_port()).await?;
+        let request = authorized_request(ListRequest::default(), &self.api_key)?;
+        let answer = client
+            .list(request)
+            .await
+            .with_context(|| {
+                format!("Machine/List failed asking which machines arrive from worker '{worker}'")
+            })?
+            .into_inner();
+        arriving_said(rules, worker, &answer.machines)
+    }
+
     pub async fn machines_on(&self, worker: &str) -> Result<Vec<String>> {
         let mut client = machine_client_on_port(self.tunnel.local_port()).await?;
         let request = authorized_request(
@@ -731,4 +755,33 @@ const fn rejection(why: virtax_control_api::license::Rejection) -> virtax_licens
         Wire::UnboundEvaluation => Rejection::UnboundEvaluation,
         Wire::BadDates => Rejection::BadDates,
     }
+}
+
+/// The rules from which a machine that moved is recorded arriving from the
+/// worker it left until it runs where it went: the second rules.
+pub const ARRIVING_RULES: u32 = 2;
+
+/// The ids of `machines` arriving from `worker`, sorted, as a cluster that
+/// agreed `rules` answers them. Under rules older than [`ARRIVING_RULES`]
+/// no machine is ever recorded arriving, so an answer with none says
+/// nothing of what the worker still holds: it is refused, never read as
+/// none arriving.
+pub fn arriving_said(rules: u32, worker: &str, machines: &[Placed]) -> Result<Vec<String>> {
+    if rules < ARRIVING_RULES {
+        bail!(
+            "the cluster has agreed rules {rules}, older than the second rules, under which a machine that moved is recorded arriving from the worker it left until it runs where it went: whether a machine still arrives from worker '{worker}' cannot be asked, so the run stops before it leaves; raise the cluster's rules (update every control node and worker) and run up again"
+        );
+    }
+    let mut ids: Vec<String> = machines
+        .iter()
+        .filter(|placed| {
+            placed
+                .arriving
+                .as_ref()
+                .is_some_and(|arriving| arriving.from == worker)
+        })
+        .map(|placed| placed.id.clone())
+        .collect();
+    ids.sort();
+    Ok(ids)
 }
