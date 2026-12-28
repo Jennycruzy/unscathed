@@ -1930,6 +1930,12 @@ mod slowed {
             self.0.seen_agreed()
         }
 
+        fn cut_at_marker(
+            &self,
+        ) -> impl std::future::Future<Output = Option<crate::cluster::Cut>> + Send {
+            self.0.cut_at_marker()
+        }
+
         fn state(&self) -> Arc<State> {
             self.0.state()
         }
