@@ -959,3 +959,88 @@ fn from_the_fourteenth_rules_a_node_that_leaves_holds_no_address() {
         );
     }
 }
+
+/// At the raise to the fourteenth rules an address held by a node that left
+/// before it is held by none, and the hosts' records are made again; an
+/// address a member or a known control node holds stays held.
+#[test]
+fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_others() {
+    let mut state = State::from(proto::State {
+        rules: 13,
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<crate::state::ControlBuilds>(crate::state::ControlBuild {
+        node: String::from("ctl-0"),
+        build: String::from("build"),
+        ..Default::default()
+    });
+    for name in ["i1", "i2"] {
+        done::<proto::Member>(run(
+            &mut state,
+            Change::Join(proto::JoinNode {
+                name: String::from(name),
+                at: String::from("10.0.0.9"),
+                kind: proto::NodeKind::Ingress as i32,
+                applies: Some(crate::APPLIES),
+                has: None,
+            }),
+        ));
+    }
+    let hold = |state: &mut State, node: &str, range: &str, address: &str| {
+        done::<proto::Noted>(run(
+            state,
+            Change::HoldAddresses(proto::HoldAddresses {
+                node: String::from(node),
+                held: vec![proto::RangeHeld {
+                    range: String::from(range),
+                    address: String::from(address),
+                    r#use: proto::RangeUse::Hosts as i32,
+                    blocks: vec![format!("{address}/32")],
+                    only: Vec::new(),
+                }],
+                dns: None,
+            }),
+        ));
+    };
+    hold(&mut state, "i1", "gone", "198.51.100.1");
+    hold(&mut state, "i2", "member", "198.51.100.2");
+    hold(&mut state, "ctl-0", "control", "198.51.100.3");
+    done::<proto::Left>(run(
+        &mut state,
+        Change::Leave(proto::LeaveNode {
+            node: String::from("i1"),
+        }),
+    ));
+    let held = |state: &State| -> Vec<(String, String)> {
+        let mut held: Vec<(String, String)> = state
+            .table::<Ranges>()
+            .in_order()
+            .flat_map(|range| range.held.iter())
+            .map(|held| (held.address.clone(), held.by.clone()))
+            .collect();
+        held.sort();
+        held
+    };
+    let pair = |address: &str, by: &str| (String::from(address), String::from(by));
+    assert_eq!(
+        held(&state),
+        [
+            pair("198.51.100.1", "i1"),
+            pair("198.51.100.2", "i2"),
+            pair("198.51.100.3", "ctl-0")
+        ],
+        "at the thirteenth a node that leaves goes on holding"
+    );
+    done::<proto::Noted>(run(
+        &mut state,
+        Change::RaiseRules(proto::RaiseRules {
+            to: 14,
+            judged: Vec::new(),
+        }),
+    ));
+    assert_eq!(
+        held(&state),
+        [pair("198.51.100.2", "i2"), pair("198.51.100.3", "ctl-0")],
+        "the raise frees what the node that left held, and nothing else"
+    );
+}
