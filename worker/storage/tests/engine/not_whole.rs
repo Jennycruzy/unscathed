@@ -684,7 +684,9 @@ impl SlowFirst {
     fn wait(&self) {
         let left = self
             .slow
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
         if left.is_ok() {
             thread::sleep(self.delay);
         }
