@@ -1964,3 +1964,41 @@ fn a_failed_part_that_still_reads_as_written_is_pushed_as_any() {
     drop(disk);
     let _ = other.stop();
 }
+
+/// A freeze while a part of the copy that failed a sync is ahead of the
+/// push: the freeze's own sync of it answers well, but nothing on this
+/// worker's disk speaks for the part, so its end is not recorded there and
+/// the pool is waited for instead. With the pool taking none of the push's
+/// writes, the freeze is refused; once the pool takes them, the layer goes on
+/// and reads as written, here and on another worker.
+#[test]
+fn a_freeze_over_a_part_whose_sync_failed_waits_for_the_pool() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let frozen = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    assert!(
+        frozen.is_err(),
+        "refused: its end is not recorded on the disk, and the pool lacks it: {frozen:?}"
+    );
+    held.let_go();
+    settle(&engine);
+    assert_eq!(differing(&model, &disk), 0, "it reads as written here");
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
+    assert_eq!(differing(&model, &disk), 0, "and as written from the pool");
+    drop(disk);
+    let _ = other.stop();
+}

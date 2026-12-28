@@ -2529,6 +2529,23 @@ impl Layer {
             self.store.sync(ordinal)?;
             self.synced(ordinal, written);
         }
+        // A part from `from` on whose sync failed, here or in another sync
+        // of it, is not made safe whatever this one answered: nothing on this
+        // worker's disk speaks for it, and the pool is waited for instead.
+        let failed: Vec<u32> = self
+            .store
+            .failed_parts()
+            .into_iter()
+            .filter(|ordinal| *ordinal >= from)
+            .collect();
+        if !failed.is_empty() {
+            return Err(StoreError::Io {
+                what: format!("syncing layer {} locally from part {from}", self.name),
+                source: std::io::Error::other(format!(
+                    "parts {failed:?} of the copy failed a sync: they are not made safe here"
+                )),
+            });
+        }
         Ok(())
     }
 
