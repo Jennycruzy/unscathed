@@ -448,7 +448,7 @@ fn run_service_convergence_holding(
     vmm_changed: bool,
     holds: &str,
 ) -> (bool, Vec<String>) {
-    run_service_convergence_at(
+    let (ok, calls) = run_service_convergence_at(
         role,
         active_units,
         restart_flags,
@@ -456,13 +456,40 @@ fn run_service_convergence_holding(
         drained,
         vmm_changed,
         holds,
-        None,
-    )
+        &Speaker::NONE,
+    );
+    (ok, said_apart(calls))
 }
 
-/// As [`run_service_convergence_holding`], on a host whose endpoint's
-/// settings are under `endpoint` (VIRTAX_ENDPOINT_ROOT) when given: a worker
-/// with a speaker.
+/// `calls` without what the script said between them.
+fn said_apart(calls: Vec<String>) -> Vec<String> {
+    calls
+        .into_iter()
+        .filter(|call| !call.starts_with("said: "))
+        .collect()
+}
+
+/// A worker's speaker, as the tail of install-node.sh finds it.
+struct Speaker<'a> {
+    /// Where the endpoint's settings are (`$endpoint_root`): a worker with a
+    /// speaker when given.
+    endpoint: Option<&'a std::path::Path>,
+    /// Whether this run wrote the speaker's unit on a host that had none.
+    unit_new: bool,
+    /// The units whose start and restart fail.
+    failing: &'a [&'a str],
+}
+
+impl Speaker<'_> {
+    const NONE: Speaker<'static> = Speaker {
+        endpoint: None,
+        unit_new: false,
+        failing: &[],
+    };
+}
+
+/// As [`run_service_convergence_holding`], with the worker's speaker as
+/// `speaker` says.
 #[allow(clippy::too_many_arguments)]
 fn run_service_convergence_at(
     role: &str,
@@ -472,7 +499,7 @@ fn run_service_convergence_at(
     drained: bool,
     vmm_changed: bool,
     holds: &str,
-    endpoint: Option<&std::path::Path>,
+    speaker: &Speaker<'_>,
 ) -> (bool, Vec<String>) {
     let mark_start = INSTALL_NODE
         .find("mark_restart() {")
@@ -499,10 +526,18 @@ fn run_service_convergence_at(
             active_units.join("|")
         )
     };
+    let failing_case = if speaker.failing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "case \"$2\" in {}) case \"$1\" in start|restart) exit 1 ;; esac ;; esac\n",
+            speaker.failing.join("|")
+        )
+    };
     crate::stubs::executable(
         &bin.join("systemctl"),
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then\n    {active_case}\nfi\necho \"$*\" >> {}\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then\n    {active_case}\nfi\necho \"$*\" >> {}\n{failing_case}exit 0\n",
             log.display()
         ),
     );
@@ -513,10 +548,16 @@ fn run_service_convergence_at(
     }
 
     let script = format!(
-        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\nrestart_speaker=0\ndaemon_reload={}\nprograms_down=0\nsay() {{ :; }}\nworker_holds() {{ printf '{}'; }}\n{}\n{}\n{}\n{}\n{}",
+        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\nrestart_speaker=0\nendpoint_root='{}'\nspeaker_unit_new={}\ndaemon_reload={}\nprograms_down=0\nsay() {{ echo \"said: $*\" >> {}; }}\nworker_holds() {{ printf '{}'; }}\n{}\n{}\n{}\n{}\n{}",
         usize::from(drained),
         usize::from(vmm_changed),
+        speaker
+            .endpoint
+            .map(|endpoint| endpoint.display().to_string())
+            .unwrap_or_default(),
+        usize::from(speaker.unit_new),
         usize::from(daemon_reload),
+        log.display(),
         holds,
         install_node_function("holds_nothing"),
         install_node_function("end_spare_vmms"),
@@ -525,11 +566,7 @@ fn run_service_convergence_at(
         &INSTALL_NODE[tail_start..],
     );
 
-    let mut command = Command::new("bash");
-    if let Some(endpoint) = endpoint {
-        command.env("VIRTAX_ENDPOINT_ROOT", endpoint);
-    }
-    let output = command
+    let output = Command::new("bash")
         .arg("-c")
         .arg(script)
         .env(
@@ -627,6 +664,27 @@ fn with_endpoint(
     drained: bool,
     vmm_changed: bool,
 ) -> Vec<String> {
+    said_apart(with_endpoint_saying(
+        active_units,
+        restart_flags,
+        drained,
+        vmm_changed,
+        false,
+        &[],
+    ))
+}
+
+/// As [`with_endpoint`], the speaker's unit new on the host when `unit_new`,
+/// the `failing` units' starts failing, with what the script said between
+/// the calls ("said: …").
+fn with_endpoint_saying(
+    active_units: &[&str],
+    restart_flags: &[&str],
+    drained: bool,
+    vmm_changed: bool,
+    unit_new: bool,
+    failing: &[&str],
+) -> Vec<String> {
     let root = TempDir::new().expect("temp dir");
     std::fs::create_dir_all(root.path().join("etc/virtax")).expect("etc/virtax");
     std::fs::write(
@@ -642,7 +700,11 @@ fn with_endpoint(
         drained,
         vmm_changed,
         NOTHING_HELD,
-        Some(root.path()),
+        &Speaker {
+            endpoint: Some(root.path()),
+            unit_new,
+            failing,
+        },
     );
     assert!(ok);
     calls
@@ -728,6 +790,159 @@ fn install_node_starts_the_speaker_before_the_worker() {
             false
         ),
         ["restart virtax-speaker.service"]
+    );
+}
+
+/// A worker that failed beside a speaker of the build before that still runs
+/// (a failure of the worker is not passed on to its speaker): wherever the
+/// installer starts the worker itself and the worker's program changed, the
+/// speaker is restarted first, so that the new speaker runs beside the new
+/// worker.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_failed_worker_beside_a_running_speaker_gets_the_new_speaker_first() {
+    let beside = ["virtax-storage.service", "virtax-speaker.service"];
+    assert_eq!(
+        with_endpoint(&beside, &["virtax-worker.service"], false, false),
+        [
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "the worker not active"
+    );
+    assert_eq!(
+        with_endpoint(&beside, &["virtax-storage.service"], false, false),
+        [
+            "restart virtax-storage.service",
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "the storage server changed"
+    );
+    assert_eq!(
+        with_endpoint(&beside, &["virtax-worker.service"], true, true),
+        [
+            "kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "spare vmms refreshed on a drained worker"
+    );
+    assert_eq!(
+        with_endpoint(&beside, &[], false, false),
+        ["start virtax-worker.service"],
+        "nothing changed: the speaker that runs is left"
+    );
+}
+
+/// A speaker whose unit was there before this run and is down when the
+/// worker's program changed has a learned map to carry over: the worker is
+/// stopped, the speaker started, and the worker started, as where the storage
+/// server changed. One whose unit this run wrote (a build before had none) is
+/// started after the worker's restart.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_speaker_that_is_down_starts_before_the_changed_worker() {
+    let up = ["virtax-storage.service", "virtax-worker.service"];
+    assert_eq!(
+        with_endpoint(&up, &["virtax-worker.service"], false, false),
+        [
+            "stop virtax-worker.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    assert_eq!(
+        said_apart(with_endpoint_saying(
+            &up,
+            &["virtax-worker.service", "virtax-speaker.service"],
+            false,
+            false,
+            true,
+            &[]
+        )),
+        [
+            "restart virtax-worker.service",
+            "start virtax-speaker.service"
+        ],
+        "its unit new here"
+    );
+}
+
+/// A speaker that does not start does not keep the worker down: it is said,
+/// and the worker starts without it.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_speaker_that_does_not_start_leaves_the_worker_to_start_without_it() {
+    let failing = ["virtax-speaker.service"];
+    let calls = with_endpoint_saying(
+        &["virtax-storage.service"],
+        &[],
+        false,
+        false,
+        false,
+        &failing,
+    );
+    let at = |wanted: &dyn Fn(&str) -> bool| {
+        calls
+            .iter()
+            .position(|call| wanted(call))
+            .unwrap_or_else(|| panic!("{calls:?}"))
+    };
+    let start = at(&|call| call == "start virtax-speaker.service");
+    let said = at(&|call| {
+        call.starts_with("said: virtax-speaker.service did not start")
+            && call.ends_with("the worker starts without it")
+    });
+    let worker = at(&|call| call == "start virtax-worker.service");
+    assert!(start < said && said < worker, "{calls:?}");
+    let calls = with_endpoint_saying(
+        &["virtax-storage.service", "virtax-speaker.service"],
+        &["virtax-storage.service"],
+        false,
+        false,
+        false,
+        &failing,
+    );
+    assert_eq!(
+        said_apart(calls.clone()),
+        [
+            "restart virtax-storage.service",
+            "restart virtax-speaker.service",
+            "start virtax-worker.service"
+        ]
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("said: virtax-speaker.service did not start again")),
+        "{calls:?}"
+    );
+    let calls = with_endpoint_saying(
+        &["virtax-storage.service", "virtax-worker.service"],
+        &["virtax-worker.service"],
+        false,
+        false,
+        false,
+        &failing,
+    );
+    assert_eq!(
+        said_apart(calls),
+        [
+            "stop virtax-worker.service",
+            "start virtax-speaker.service",
+            "start virtax-worker.service"
+        ],
+        "a speaker down before the changed worker"
     );
 }
 

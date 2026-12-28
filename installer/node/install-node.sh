@@ -13,6 +13,8 @@ restart_storage=0
 restart_worker=0
 restart_ingress=0
 restart_speaker=0
+# Whether this run writes the speaker's unit on a host that had none: a build before had no speaker there.
+speaker_unit_new=0
 daemon_reload=0
 
 usage() {
@@ -2291,6 +2293,7 @@ ensure_endpoint() {
     if [ "${endpoint_speaker:-1}" = 1 ]; then
         unit=$(endpoint_speaker_unit)$'\n'
         if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-speaker.service"; then
+            [ -e "$endpoint_root/etc/systemd/system/virtax-speaker.service" ] || speaker_unit_new=1
             put_text "$endpoint_root/etc/systemd/system/virtax-speaker.service" 0644 "$unit"
             systemctl daemon-reload
             restart_speaker=1
@@ -2474,16 +2477,27 @@ worker)
     # it. So wherever the worker is started here, its speaker is started first: a speaker of a new build carries over
     # what the host's learned map held before the worker's programs read it, and nothing learned goes missing.
     speaker=0
-    [ -s "${VIRTAX_ENDPOINT_ROOT:-}/etc/virtax/endpoint.env" ] && speaker=1
+    [ -s "$endpoint_root/etc/virtax/endpoint.env" ] && speaker=1
+    # Whether the speaker's program or unit changed: a speaker of the build before that still runs beside a worker
+    # that failed (a failure of the worker is not passed on to its speaker) is restarted too.
+    speaker_changed=$((restart_worker | restart_speaker))
+    # Starts the speaker when it does not run, and restarts it when $1 says so. The worker does not need it: a speaker
+    # that does not start is said, and the worker starts without it.
     speaker_first() {
         [ "$speaker" -eq 1 ] || return 0
         systemctl enable virtax-speaker.service >/dev/null
         if ! systemctl is-active --quiet virtax-speaker.service; then
-            systemctl start virtax-speaker.service
-            say "virtax-speaker.service started"
+            if systemctl start virtax-speaker.service; then
+                say "virtax-speaker.service started"
+            else
+                say "virtax-speaker.service did not start (journalctl -u virtax-speaker.service says why): the worker starts without it"
+            fi
         elif [ "$1" -eq 1 ]; then
-            systemctl restart virtax-speaker.service
-            say "virtax-speaker.service restarted"
+            if systemctl restart virtax-speaker.service; then
+                say "virtax-speaker.service restarted"
+            else
+                say "virtax-speaker.service did not start again (journalctl -u virtax-speaker.service says why): the worker starts without it"
+            fi
         fi
     }
     if [ "$restart_storage" -eq 1 ]; then
@@ -2498,7 +2512,7 @@ worker)
         else
             systemctl start virtax-storage.service
         fi
-        speaker_first 0
+        speaker_first "$speaker_changed"
         systemctl start virtax-worker.service
         say "virtax-storage and virtax-worker restarted"
     else
@@ -2508,17 +2522,26 @@ worker)
                 systemctl stop virtax-worker.service
             fi
             end_spare_vmms
-            speaker_first 0
+            speaker_first "$speaker_changed"
             systemctl start virtax-worker.service
             say "virtax-worker restarted (refreshed spare VMMs)"
         elif ! systemctl is-active --quiet virtax-worker.service; then
-            speaker_first 0
+            speaker_first "$speaker_changed"
             ensure_service virtax-worker.service 0
         elif [ "$restart_worker" -eq 1 ]; then
-            # The speaker, when it runs, is restarted with the worker and before it. One whose unit is new here
-            # (a build before had none, and so no learned map of its own to carry over) is started after it.
-            ensure_service virtax-worker.service 1
-            speaker_first 0
+            if [ "$speaker" -eq 1 ] && [ "$speaker_unit_new" -eq 0 ] && ! systemctl is-active --quiet virtax-speaker.service; then
+                # A speaker that was here and is down has a learned map to carry over: it starts before the worker's
+                # programs read it, as where the storage server changes.
+                systemctl stop virtax-worker.service
+                speaker_first 0
+                systemctl start virtax-worker.service
+                say "virtax-worker restarted, its speaker first"
+            else
+                # A running speaker is restarted with the worker and before it. One whose unit is new here (a build
+                # before had none, and so no learned map of its own to carry over) is started after it.
+                ensure_service virtax-worker.service 1
+                speaker_first 0
+            fi
         else
             say "virtax-worker.service is already up to date"
             speaker_first "$restart_speaker"
