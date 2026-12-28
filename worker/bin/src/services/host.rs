@@ -39,6 +39,10 @@ const DATA_VARIABLE: &str = "VIRTAX_DATA";
 /// service's user before they are renamed into place: no one else can reach
 /// any of them while that goes on, whatever modes the image gives them.
 const MAKING: &str = ".files.making";
+/// Where the files an image change replaces are set aside, the worker's
+/// name, before the new ones are renamed in and they are removed: files/
+/// is always one image's whole files, or not there.
+const REPLACED: &str = ".files.replaced";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const WATCH: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -999,6 +1003,7 @@ fn keep_files(
     let aside = place.directory.join(MAKING);
     let directory = Held::open(&place.directory)?;
     directory.remove_tree(MAKING.as_ref())?;
+    directory.remove_tree(REPLACED.as_ref())?;
     // 0700 from the moment it is made: the umask can only take from it.
     fs::DirBuilder::new().mode(0o700).create(&aside)?;
     let making = aside.join(FILES);
@@ -1028,8 +1033,14 @@ fn keep_files(
         made.give(uid, gid)?;
     }
     durable::sync_tree(steps, &making)?;
-    directory.remove_tree(FILES.as_ref())?;
+    let replaced = place.directory.join(REPLACED);
+    if directory.found_at(FILES.as_ref())?.is_some() {
+        durable::rename_kept(steps, &files, &replaced)?;
+    }
     durable::rename_kept(steps, &making, &files)?;
+    if let Err(error) = directory.remove_tree(REPLACED.as_ref()) {
+        tracing::warn!(service = %service.name, "the files replaced are removed at the next image: {error:#}");
+    }
     // Empty now; one left by a stop here is removed at the next unpack.
     let _ = fs::remove_dir(&aside);
     durable::replace(

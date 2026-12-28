@@ -1665,21 +1665,6 @@ impl Users for Other {
     }
 }
 
-/// Lets this process hold as many descriptors as it may: a removal holds one
-/// a level, as the worker's unit lets it.
-fn as_many_descriptors_as_may_be() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a live rlimit the calls read and write.
-    unsafe {
-        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
-        limit.rlim_cur = limit.rlim_max;
-        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
-    }
-}
-
 /// A chain of directories `depth` deep below `top`, each named `a`, made as
 /// the service's user would: by descriptor, so no path is ever too long.
 fn chain(top: &Path, depth: usize) {
@@ -1700,23 +1685,23 @@ fn chain(top: &Path, depth: usize) {
     }
 }
 
-async fn until_gone(directory: &Path) {
-    for _ in 0..3000 {
-        if !directory.exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("{} is never removed", directory.display());
+/// The kilobytes of `field` in this process's status, as `VmHWM` or `VmRSS`.
+fn status_kib(field: &str) -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{field}:")))
+        .and_then(|rest| rest.trim().trim_end_matches(" kB").parse().ok())
+        .unwrap()
 }
 
 /// However deep a tree the service's user makes in what it owns, the worker
-/// removes it with the service, on the blocking thread it removes it on,
-/// and lives on.
+/// removes it with the service, on the blocking thread it removes it on, in
+/// memory and descriptors that do not grow with its depth, and lives on.
 #[tokio::test]
 #[ignore = "needs root: ./check runs it with sudo"]
-async fn as_root_a_tree_of_any_depth_is_removed_with_its_service_and_the_worker_lives() {
-    as_many_descriptors_as_may_be();
+async fn as_root_a_tree_of_any_depth_is_removed_with_its_service_in_bounded_memory() {
+    const DEPTH: usize = 1_000_000;
     let trial = as_root_trial();
     let service = trial.service("");
     let directory = trial.place.path().join("host/echo");
@@ -1724,14 +1709,52 @@ async fn as_root_a_tree_of_any_depth_is_removed_with_its_service_and_the_worker_
     kill(started.process.pid());
     let (data, files) = (directory.join("data"), directory.join("files"));
     as_the_services_user(move || {
-        chain(&data, 50_000);
+        chain(&data, DEPTH);
         chain(&files, 1_000);
     })
     .join()
     .unwrap();
+    // The peak from here on is the removal's: "5" sets VmHWM to VmRSS.
+    fs::write("/proc/self/clear_refs", "5").unwrap();
+    let before = status_kib("VmRSS");
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let most_open = {
+        let watching = Arc::clone(&watching);
+        std::thread::spawn(move || {
+            let mut most = 0;
+            while watching.load(std::sync::atomic::Ordering::SeqCst) {
+                most = most.max(fs::read_dir("/proc/self/fd").unwrap().count());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            most
+        })
+    };
+    let open_before = fs::read_dir("/proc/self/fd").unwrap().count();
+    let since = Instant::now();
     let without = CancellationToken::new();
     trial.hosts_as(Arc::new(Nobody)).keep(&[], &without);
-    until_gone(&directory).await;
+    for _ in 0..30_000 {
+        if !directory.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = since.elapsed();
+    watching.store(false, std::sync::atomic::Ordering::SeqCst);
+    let most_open = most_open.join().unwrap();
+    let grown = status_kib("VmHWM").saturating_sub(before);
+    eprintln!(
+        "{DEPTH} deep: removed in {took:?}, peak resident {grown} KiB above the start, at most {most_open} descriptors open ({open_before} before)"
+    );
+    assert!(!directory.exists(), "it is gone with the service");
+    assert!(
+        grown < 64 * 1024,
+        "the removal's memory does not grow with the depth: {grown} KiB"
+    );
+    assert!(
+        most_open < open_before + 256,
+        "nor its descriptors: {most_open}, {open_before} before"
+    );
     without.cancel();
 }
 
@@ -1771,4 +1794,86 @@ async fn as_root_a_mount_in_a_services_directory_is_never_gone_into() {
     assert_eq!(on_it.unwrap(), "another filesystem's");
     assert!(!beside, "what is beside the mount is removed");
     assert!(!config, "and the rest of the directory");
+}
+
+/// An image change replaces the service's files whole or not at all: the
+/// files before are set aside first, and what cannot be removed of them, a
+/// mount in them here, is left aside; the files in place are the new
+/// image's whole, and the service runs on them.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_files_are_replaced_whole_though_those_before_cannot_be_removed() {
+    let trial = as_root_trial();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let mounted = directory.join("files/mounted");
+    fs::create_dir(&mounted).unwrap();
+    let mount = Command::new("mount")
+        .args(["-t", "tmpfs", "tmpfs"])
+        .arg(&mounted)
+        .status()
+        .unwrap();
+    assert!(mount.success());
+    *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
+    let again = hosts.prepare(&service);
+    let replaced = directory.join(".files.replaced");
+    let aside = replaced.join("mounted").is_dir();
+    let new_files = fs::read_to_string(directory.join("files/bin/serve"));
+    let digest = fs::read_to_string(directory.join(DIGEST));
+    let stray = directory.join("files/mounted").exists();
+    if let Ok(again) = &again {
+        kill(again.process.pid());
+    }
+    let _ = Command::new("umount")
+        .arg(replaced.join("mounted"))
+        .status();
+    let _ = Command::new("umount").arg(&mounted).status();
+    again.unwrap();
+    assert!(aside, "what could not be removed is left aside");
+    assert_eq!(new_files.unwrap(), SERVE);
+    assert_eq!(digest.unwrap(), "sha256:abc2");
+    assert!(!stray, "the files in place are the new image's alone");
+}
+
+/// A tree both wide and deep, read in many reads and moved up at many
+/// depths, is removed whole: 30,000 files beside 200 chains 200 deep with a
+/// file at each level.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_tree_wide_and_deep_is_removed_whole() {
+    let trial = as_root_trial();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let started = trial.hosts_as(Arc::new(Nobody)).prepare(&service).unwrap();
+    kill(started.process.pid());
+    let data = directory.join("data");
+    as_the_services_user(move || {
+        for at in 0..30_000 {
+            fs::write(data.join(format!("file-{at}")), "x").unwrap();
+        }
+        for at in 0..200 {
+            let mut below = data.join(format!("chain-{at}"));
+            for _ in 0..200 {
+                fs::create_dir(&below).unwrap();
+                fs::write(below.join("f"), "x").unwrap();
+                below = below.join("d");
+            }
+        }
+    })
+    .join()
+    .unwrap();
+    let without = CancellationToken::new();
+    trial.hosts_as(Arc::new(Nobody)).keep(&[], &without);
+    for _ in 0..3000 {
+        if !directory.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!directory.exists(), "removed whole");
+    without.cancel();
 }
