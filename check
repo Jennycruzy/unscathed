@@ -199,6 +199,16 @@ CC_x86_64_pc_windows_gnu="$PWD/release/zig-windows-cc" AR_x86_64_pc_windows_gnu=
     cargo clippy --target x86_64-pc-windows-gnu --package virtax-cli --package virtax-install --all-targets
 # shellcheck disable=SC2086
 cargo test --workspace $on_this
+# The storage engine's tests again over a pool of a bucket held in memory, as a bucket pool's reads, puts and losses are
+# (plain, and appending as S3 Express and a zonal bucket do), the two side by side: the workspace's run above has them
+# over a file pool only, which writes in place and answers every read, and so shows nothing a bucket's buffered puts or
+# absent objects do. Each ends the check if it fails.
+VIRTAX_TEST_POOL=bucket cargo test --package virtax-storage --test engine &
+over_a_bucket=$!
+VIRTAX_TEST_POOL=bucket VIRTAX_TEST_BUCKET_APPENDS=1 cargo test --package virtax-storage --test engine &
+over_an_appending_bucket=$!
+wait "$over_a_bucket"
+wait "$over_an_appending_bucket"
 built=$(cargo test --package virtax-network --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored

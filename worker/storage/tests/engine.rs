@@ -11832,3 +11832,76 @@ fn a_checkpoint_whose_body_was_never_put_whole_gives_way_to_the_other_slot() {
         model.check(&disk);
     }
 }
+
+/// A save of a layer of memory that fails part way leaves nothing of its
+/// own to be put by a later flush: its places, given to another layer that
+/// writes there, keep that layer's bytes when the worker's pool flushes for
+/// a write of its own, and the flush is not refused. On a bucket held in
+/// memory, appending and not.
+#[test]
+fn a_failed_save_leaves_nothing_a_later_flush_puts_in_its_places() {
+    for appending in [false, true] {
+        let (place, _objects) = Place::small_on_memory(appending);
+        let size = 32 * MIB;
+        let memory = pattern(41, size as usize);
+        let pages = vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }];
+        let layer = MemoryLayerName::try_from("point-1").expect("a name");
+        let any = AnyLayer::Memory(layer.clone());
+        place
+            .record
+            .put("w", 8 * MIB, &[], Some("w-0"), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let failing = Source {
+            pages,
+            memory,
+            fail_after: Some(16 * MIB),
+            reads: AtomicU64::new(0),
+        };
+        assert!(
+            engine.save_memory(&layer, &failing).is_err(),
+            "the save fails part way"
+        );
+        // The cut save's places are another layer's now, which writes there.
+        let other = AnyLayer::Memory(MemoryLayerName::try_from("other").expect("a name"));
+        let taken: Vec<u64> = {
+            let mut state = place.record.state.lock().expect("record");
+            state
+                .segments
+                .iter_mut()
+                .filter(|segment| segment.layer() == Some(&any))
+                .map(|segment| {
+                    segment.usage = Use::Held {
+                        by: NodeName::from("worker-9"),
+                        layer: other.clone(),
+                    };
+                    segment.at
+                })
+                .collect()
+        };
+        assert!(!taken.is_empty(), "the cut save held places");
+        let theirs = vec![0x5a; 4096];
+        for at in &taken {
+            place.pool_write(at + 4096, &theirs);
+        }
+        // A write of the worker's own, and its flush: the pool puts whatever
+        // it holds unflushed.
+        let disk = engine.warm(&VolumeName::from("w")).expect("warm");
+        disk.write(0, &pattern(5, 64 * 1024)).expect("a write");
+        disk.flush().unwrap_or_else(|error| {
+            panic!("the flush is not refused (appending: {appending}): {error}")
+        });
+        settle(&engine);
+        for at in &taken {
+            let mut there = vec![0; theirs.len()];
+            place.pool_read(at + 4096, &mut there);
+            assert!(
+                there == theirs,
+                "the other layer's bytes at {at} (appending: {appending})"
+            );
+        }
+        let _ = engine.stop();
+    }
+}
