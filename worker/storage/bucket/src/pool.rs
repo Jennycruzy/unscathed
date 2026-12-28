@@ -715,6 +715,32 @@ impl BucketPool {
         }
     }
 
+    /// Lets go of the writes into `[at, at + len)` the bucket does not have
+    /// yet and no one waits on: a save that failed there, to be written
+    /// again from its start or in places of its own, whose buffered pieces
+    /// a later flush must never put in a place that may be another's by
+    /// then. What the bucket has of a piece is known as before (its tag
+    /// kept); a piece whose put is on its way, or whose writes wait for it,
+    /// is left as it is.
+    pub fn let_go_unwritten(&self, at: u64, len: u64) {
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        let mut state = self.inner.lock();
+        for id in &ids {
+            let unflushed = state.pieces.get(id).is_some_and(|piece| {
+                piece.dirty
+                    && !piece.putting
+                    && piece.waiting.is_empty()
+                    && piece.answering.is_empty()
+            });
+            if unflushed {
+                Inner::let_go(&mut state, *id);
+            }
+        }
+        state.kept.retain(|kept| !ids.contains(kept));
+        self.inner.changed.notify_all();
+    }
+
     /// Lets go of what it keeps of `[at, at + len)`: the copies of pieces
     /// whose writing the bucket has (clean), and the fresh mark of pieces not
     /// written yet, as another worker writes them from now on. A piece with

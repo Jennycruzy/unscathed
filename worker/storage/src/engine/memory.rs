@@ -522,6 +522,14 @@ impl Engine {
                 self.save_saving(layer, sum, done, &places)?;
             }
         }
+        // Should this save fail from here on, what it wrote and did not make
+        // safe is let go of in its places: a later flush never puts it in a
+        // place the cluster may give another layer meanwhile.
+        let mut unflushed = Unflushed {
+            places: places.values().cloned().collect(),
+            segment: self.shared.segment,
+            armed: true,
+        };
         let pieces = runs.total.div_ceil(PIECE);
         let mut crcs = vec![0u32; pieces as usize];
         let resumed = done / PIECE;
@@ -670,6 +678,7 @@ impl Engine {
         })?;
         layout.write(&places, 0, &encoded, SegmentKind::Memory)?;
         flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+        unflushed.armed = false;
         if let Err(error) = fs::remove_file(self.saving_path(layer)) {
             tracing::warn!(%layer, %error, "the record of a saved layer of memory was not removed");
         }
@@ -1154,6 +1163,24 @@ fn one_answer(
         Err(_) => {
             *in_flight = 0;
             Err(EngineError::Stopped)
+        }
+    }
+}
+
+/// The places of a save on its way: armed, when dropped, each lets go of
+/// the writes into it that are not safe yet (a save that failed there).
+struct Unflushed {
+    places: Vec<PoolPlace>,
+    segment: u64,
+    armed: bool,
+}
+
+impl Drop for Unflushed {
+    fn drop(&mut self) {
+        if self.armed {
+            for place in &self.places {
+                place.pool.let_go_unwritten(place.at, self.segment);
+            }
         }
     }
 }

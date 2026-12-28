@@ -100,6 +100,10 @@ pub trait Through: Send + Sync {
         self.inner().held_by(holds);
     }
 
+    fn let_go_unwritten(&self, at: u64, len: u64) {
+        self.inner().let_go_unwritten(at, len);
+    }
+
     fn written(&self, at: u64, len: u64) {
         self.inner().written(at, len);
     }
@@ -223,6 +227,10 @@ macro_rules! through {
 
             fn held_by(&self, holds: virtax_storage::bucket::Holds) {
                 crate::through::Through::held_by(self, holds);
+            }
+
+            fn let_go_unwritten(&self, at: u64, len: u64) {
+                crate::through::Through::let_go_unwritten(self, at, len);
             }
 
             fn written(&self, at: u64, len: u64) {
