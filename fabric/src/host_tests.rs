@@ -300,3 +300,24 @@ fn a_map_that_refuses_for_want_of_room_is_said_full() {
         io::ErrorKind::StorageFull
     );
 }
+
+/// The speaker lets go of the pin of the learned map of the builds before,
+/// whose layout it does not read, and says whether there was one.
+#[test]
+fn the_learned_map_of_the_build_before_is_let_go() {
+    let pins = tempfile::tempdir().expect("a directory");
+    std::fs::write(pins.path().join(virtax_fabric_maps::LEARNED_BEFORE), b"").expect("a pin");
+    std::fs::write(pins.path().join(virtax_fabric_maps::LEARNED), b"").expect("this build's");
+    assert!(let_go_of_the_learned_map_before(pins.path()).expect("let go"));
+    assert!(
+        !pins
+            .path()
+            .join(virtax_fabric_maps::LEARNED_BEFORE)
+            .exists()
+    );
+    assert!(
+        pins.path().join(virtax_fabric_maps::LEARNED).exists(),
+        "this build's own stays"
+    );
+    assert!(!let_go_of_the_learned_map_before(pins.path()).expect("nothing to let go"));
+}

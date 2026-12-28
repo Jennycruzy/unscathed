@@ -1,10 +1,13 @@
 #![no_std]
 
 /// Named anew for the layout where each way carries the number its route
-/// came under: a host's map of the layout before (`fabric_learned`) is left
-/// as it is and used by nothing of this build, so that no build reads
-/// another's layout.
+/// came under, so that no build reads another's layout: a host's map of the
+/// layout before is [`LEARNED_BEFORE`].
 pub const LEARNED: &str = "fabric_reach";
+/// The learned map of the builds before: ways with no number of their own.
+/// The speaker of this build lets its pin go at its start; a worker of the
+/// build before that still has it keeps it until it starts again.
+pub const LEARNED_BEFORE: &str = "fabric_learned";
 // What the map holds at most, and BPF_F_NO_PREALLOC, which an LPM trie requires:
 // the speaker makes the map in this shape when the loader has not.
 const LEARNED_ENTRIES: u32 = 1 << 18;

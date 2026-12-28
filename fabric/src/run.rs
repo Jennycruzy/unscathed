@@ -162,6 +162,20 @@ pub async fn run(
         router: RouterAddress::new(virtax_fabric_maps::router_address(endpoint.get().octets())),
     };
     let table = KernelTable::open(endpoint).map_err(Begin::Host)?;
+    // The learned map of the builds before has ways with no number of their
+    // own: this build makes its own, and lets that one's pin go.
+    match crate::host::let_go_of_the_learned_map_before(pins) {
+        Ok(true) => tracing::info!(
+            map = virtax_fabric_maps::LEARNED_BEFORE,
+            "the learned map of the build before is let go: this build keeps its own"
+        ),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(
+            map = virtax_fabric_maps::LEARNED_BEFORE,
+            %error,
+            "the learned map of the build before is not let go: nothing of this build reads it"
+        ),
+    }
     let reconciler = Reconciler::new(
         table,
         LazyLearned::new(pins.to_owned()),

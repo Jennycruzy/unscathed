@@ -517,6 +517,18 @@ pub struct Lazy<M> {
     map: Option<M>,
 }
 
+/// Lets go of the pin of the learned map of the builds before
+/// ([`virtax_fabric_maps::LEARNED_BEFORE`]) in `pins`: nothing of this build
+/// reads it, and a program of the build before that still holds it keeps it
+/// as long as it runs. Says whether there was one.
+pub fn let_go_of_the_learned_map_before(pins: &Path) -> io::Result<bool> {
+    match std::fs::remove_file(pins.join(virtax_fabric_maps::LEARNED_BEFORE)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub type LazyLearned = Lazy<LearnedMap>;
 pub type LazyEndpoints = Lazy<EndpointsMap>;
 
