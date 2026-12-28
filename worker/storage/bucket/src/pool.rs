@@ -1457,9 +1457,12 @@ impl Inner {
         };
         // The tag there is the one the put was asked on: no one wrote since,
         // and the refusal was the store's alone. The same put is asked again,
-        // an append still an append, never the piece put whole for it.
+        // an append still an append, never the piece put whole for it; but
+        // an append on a writing the store holds finished is never asked
+        // again, and the piece is put whole on that tag below.
         if let (Condition::IfMatch(asked), Some(there)) = (&put.condition, &etag)
             && asked == there
+            && (put.append.is_none() || self.objects.appends_to(there))
         {
             let again = Put {
                 held: true,
