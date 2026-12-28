@@ -292,3 +292,89 @@ fn a_watch_a_question_begins_is_said_once_as_one_the_look_begins_is() {
         assert_eq!(count(), 2, "newer rules begin it again, and say so");
     });
 }
+
+/// A state at `rules` in which "ingress-7" holds 203.0.113.9 and is no
+/// member, "ingress-0" holds 203.0.113.1 and is one, and "ctl-0", a control
+/// node the cluster knows, holds 203.0.113.2.
+fn holding(rules: u32) -> virtax_cluster::state::State {
+    use virtax_cluster::proto;
+    let mut state = virtax_cluster::state::State::from(proto::State {
+        rules,
+        ..Default::default()
+    });
+    let held = |address: &str, by: &str| proto::range::Held {
+        address: String::from(address),
+        by: String::from(by),
+    };
+    let Ok(_) = state.put::<virtax_cluster::state::Ranges>(proto::Range {
+        name: String::from("web"),
+        r#use: proto::RangeUse::Hosts as i32,
+        blocks: vec![String::from("203.0.113.0/28")],
+        held: vec![
+            held("203.0.113.1", "ingress-0"),
+            held("203.0.113.2", "ctl-0"),
+            held("203.0.113.9", "ingress-7"),
+        ],
+        only: Vec::new(),
+    });
+    let Ok(_) = state.put::<virtax_cluster::state::Members>(proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Ingress(proto::Ingress {
+                name: String::from("ingress-0"),
+                at: String::from("10.0.0.1"),
+            })),
+        }),
+        ..Default::default()
+    });
+    let Ok(_) =
+        state.put::<virtax_cluster::state::ControlBuilds>(virtax_cluster::state::ControlBuild {
+            node: String::from("ctl-0"),
+            build: String::from("build"),
+            ..Default::default()
+        });
+    state
+}
+
+/// The leader does not raise into the fourteenth rules while a node that
+/// holds an address, and is neither a member nor a known control node, said
+/// `here` within the window; one not heard within it does not hold the raise
+/// back, nor does any holder a raise that stays below the fourteenth.
+#[test]
+fn a_raise_into_the_fourteenth_waits_while_a_live_node_that_is_no_member_holds_an_address() {
+    let now = Instant::now();
+    let within = Duration::from_secs(60);
+    let state = holding(13);
+    let seen = |ago: u64| {
+        ["ingress-0", "ctl-0", "ingress-7"]
+            .into_iter()
+            .map(|node| (String::from(node), now - Duration::from_secs(ago)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let live = super::live_holders(&state, &seen(5), now, within);
+    assert_eq!(
+        live,
+        std::collections::BTreeMap::from([(
+            String::from("ingress-7"),
+            vec![String::from("203.0.113.9")]
+        )]),
+        "only the one that is no member"
+    );
+    assert_eq!(super::raise_to(&state, Some(14), &live), None, "held back");
+    assert_eq!(
+        super::raise_to(&holding(12), Some(13), &live),
+        Some(13),
+        "a raise below the fourteenth is not held back"
+    );
+    let silent = super::live_holders(&state, &seen(120), now, within);
+    assert!(silent.is_empty(), "{silent:?}");
+    assert_eq!(
+        super::raise_to(&state, Some(14), &silent),
+        Some(14),
+        "a silent holder does not hold the raise back: the raise frees it"
+    );
+    assert_eq!(
+        super::raise_to(&holding(14), Some(15), &live),
+        Some(15),
+        "past the fourteenth, nothing is freed by a raise"
+    );
+}

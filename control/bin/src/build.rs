@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::Cluster;
 use virtax_cluster::proto::{Built, Noted, RaiseRules, change::Change};
-use virtax_cluster::state::{ControlApplies, ControlBuilds};
+
+use virtax_cluster::state::{ControlApplies, ControlBuilds, Members, Ranges, State};
 
 use crate::api::Api;
 
@@ -149,6 +151,90 @@ pub fn looked_after(
     }
 }
 
+/// The nodes that hold an address of a range and are neither a member nor a
+/// control node the cluster knows, and that said `here` within `within` of
+/// `now` as `seen` has it: each with the addresses it holds. From the
+/// fourteenth rules such a node holds nothing, and the raise into them frees
+/// what it holds, so the leader does not raise into them while one is alive.
+pub fn live_holders(
+    state: &State,
+    seen: &BTreeMap<String, Instant>,
+    now: Instant,
+    within: Duration,
+) -> BTreeMap<String, Vec<String>> {
+    let known = |node: &String| {
+        state.table::<Members>().get(node).is_some()
+            || state.table::<ControlBuilds>().get(node).is_some()
+    };
+    let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for range in state.table::<Ranges>().in_order() {
+        for held in &range.held {
+            let alive = seen
+                .get(&held.by)
+                .is_some_and(|at| now.saturating_duration_since(*at) <= within);
+            if alive && !known(&held.by) {
+                holders
+                    .entry(held.by.clone())
+                    .or_default()
+                    .push(held.address.clone());
+            }
+        }
+    }
+    holders
+}
+
+/// The rules the leader raises to: `to`, unless it raises into the fourteenth
+/// rules while `holders` (as [`live_holders`] finds them) hold addresses.
+pub fn raise_to(
+    state: &State,
+    to: Option<u32>,
+    holders: &BTreeMap<String, Vec<String>>,
+) -> Option<u32> {
+    let into_the_fourteenth = to.is_some_and(|to| {
+        !virtax_cluster::rules::fourteenth(state) && virtax_cluster::rules::fourteenth_number(to)
+    });
+    to.filter(|_| !into_the_fourteenth || holders.is_empty())
+}
+
+/// The live holders of `cluster`'s state that are no members, as
+/// [`live_holders`] finds them from what the cluster has seen.
+fn holders_of(cluster: &Cluster, state: &State) -> BTreeMap<String, Vec<String>> {
+    let seen = cluster
+        .seen()
+        .lock()
+        .map(|seen| seen.clone())
+        .unwrap_or_default();
+    let within = Duration::from_secs(cluster.common().dead_after.0);
+    live_holders(state, &seen, Instant::now(), within)
+}
+
+/// How often the leader says again that a node holds its raise back.
+const SAID_AGAIN: Duration = Duration::from_secs(3600);
+
+/// Says, at warn, each node that holds the raise into the fourteenth rules
+/// back: once when it starts, and once every [`SAID_AGAIN`] while it does.
+fn say_holders(
+    said: &mut BTreeMap<String, Instant>,
+    holders: &BTreeMap<String, Vec<String>>,
+    now: Instant,
+) {
+    said.retain(|node, _| holders.contains_key(node));
+    for (node, addresses) in holders {
+        if said
+            .get(node)
+            .is_some_and(|at| now.saturating_duration_since(*at) < SAID_AGAIN)
+        {
+            continue;
+        }
+        tracing::warn!(
+            node,
+            addresses = addresses.join(", "),
+            "the raise to rules 14 waits: this node holds addresses and is not a member: join it, or its addresses are held by none at the raise to rules 14"
+        );
+        said.insert(node.clone(), now);
+    }
+}
+
 /// Says that the leader watches newer rules every node can apply.
 fn begins(to: u32, after: Duration) {
     tracing::info!(
@@ -172,7 +258,8 @@ pub fn due_here(cluster: &Cluster, raise: &Watch) -> Option<(u32, SystemTime)> {
         .iter()
         .map(|control| control.name.to_string())
         .collect();
-    let to = virtax_cluster::rules::raisable(&state, &controls)?;
+    let to = virtax_cluster::rules::raisable(&state, &controls);
+    let to = raise_to(&state, to, &holders_of(cluster, &state))?;
     let after = Duration::from_secs(cluster.common().raise_after.0);
     let due = raise.due_or_begin(to, after, Instant::now(), SystemTime::now(), |to, due| {
         cluster.say_raise_due(Some((to, due)));
@@ -198,6 +285,7 @@ pub fn answer_raise_due(cluster: &Arc<Cluster>, raise: &Arc<Watch>) {
 /// the newest rules its own build applies.
 pub async fn raise(api: Api, stop: CancellationToken) {
     let after = Duration::from_secs(api.cluster.common().raise_after.0);
+    let mut said: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -233,6 +321,16 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         let to = leading
             .then(|| virtax_cluster::rules::raisable(&state, &controls))
             .flatten();
+        let holders = match to {
+            Some(_) => holders_of(&api.cluster, &state),
+            None => BTreeMap::new(),
+        };
+        let held_back = to.is_some() && raise_to(&state, to, &holders).is_none();
+        match held_back {
+            true => say_holders(&mut said, &holders, Instant::now()),
+            false => said.clear(),
+        }
+        let to = raise_to(&state, to, &holders);
         let now = {
             let mut watched = api.raise.0.lock().unwrap_or_else(PoisonError::into_inner);
             let before = *watched;
