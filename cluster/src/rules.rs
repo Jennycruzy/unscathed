@@ -200,6 +200,26 @@ pub fn doubt_held_number(rules: u32) -> bool {
     rules >= DOUBT_HELD
 }
 
+/// The number of the fourteenth rules: a draining worker is drained only
+/// once no machine is on it, it holds no disk it has not let go, and no
+/// machine that moved from it is still on its way; a disk it said lost does
+/// not hold its drain, since it can never let such a disk go; a worker that
+/// is dead is drained once no machine is on it, as before. A worker that still holds a
+/// disk does not leave, and is told which disks; a dead one leaves, and the
+/// disks it held are said lost by it and stay held by it, never nobody's. The
+/// raise repairs nothing: a worker drained before it stays drained.
+pub const FOURTEENTH: u32 = 14;
+
+/// Whether `state` applies changes by the fourteenth rules or newer.
+pub fn fourteenth(state: &crate::state::State) -> bool {
+    fourteenth_number(crate::rules_of(state))
+}
+
+/// [`fourteenth`] for a number of rules that no state holds yet.
+pub fn fourteenth_number(rules: u32) -> bool {
+    rules >= FOURTEENTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {
