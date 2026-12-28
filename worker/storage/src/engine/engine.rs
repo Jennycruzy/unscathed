@@ -2039,7 +2039,15 @@ impl Engine {
             name.as_str(),
         )?;
         let layer = if self.set_aside_unless_fits(name, &found, true, None)? {
-            self.recovered(name, &found, Phase::Sealed)?
+            match self.recovered(name, &found, Phase::Sealed)? {
+                Recovered::Opened(layer) => layer,
+                Recovered::PoolGoesOn(why) => {
+                    let dir = self.shared.layers_root.join(escaped(name.as_str()));
+                    let pushed = pushed_through(&dir, name);
+                    self.set_aside(name, &why)?;
+                    self.replayed(name, &found, end, Phase::Sealed, pushed)?
+                }
+            }
         } else if mine && !found.log.is_empty() {
             self.replayed(name, &found, end, Phase::Sealed, None)?
         } else {
@@ -2548,12 +2556,15 @@ impl Engine {
         Ok(Some(layer))
     }
 
+    /// The layer opened from this worker's copy of it, or, where the pool
+    /// has more of its log than the copy, why it is read from the pool: the
+    /// copy is left where it is, for the caller to hold or set aside.
     fn recovered(
         &self,
         name: &LayerName,
         found: &Found,
         phase: Phase,
-    ) -> Result<Arc<Layer>, EngineError> {
+    ) -> Result<Recovered, EngineError> {
         self.shared.refuse_unread_store(name.as_str())?;
         let store = LayerStore::open(
             &self.shared.layers_root,
@@ -2581,23 +2592,15 @@ impl Engine {
         // batches' checksums tell. Where the pool has the batch that comes
         // next, it has every batch before it too (the push goes in order),
         // and more of the layer than the copy: as after a power loss here.
-        // The layer is then read from the pool, and the copy set aside.
+        // The layer is then read from the pool in the copy's place.
         if reading.goes_on_in(&follow::Pooled::new(&found.log, self.shared.segment, None))? {
             let at = reading.at;
             drop(reading);
             store.fetches_ended();
-            let pushed = pushed_through(store.dir(), name);
             drop(store);
-            self.set_aside(
-                name,
-                &format!("the pool has more of its log than this copy, which ends at {at}"),
-            )?;
-            let end = found
-                .log
-                .keys()
-                .next_back()
-                .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-            return self.replayed(name, found, end, phase, pushed);
+            return Ok(Recovered::PoolGoesOn(format!(
+                "the pool has more of its log than this copy, which ends at {at}"
+            )));
         }
         let ended_short = reading.ended_short;
         let replayed = reading.replayed();
@@ -2701,7 +2704,7 @@ impl Engine {
         refuse_unplaced(name, &layer)?;
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
-        Ok(layer)
+        Ok(Recovered::Opened(layer))
     }
 
     fn replayed(
@@ -2718,7 +2721,7 @@ impl Engine {
             name.as_str(),
             self.shared.segment,
             self.shared.chunk,
-            Opening::Fresh { local_from: end },
+            Opening::Replaying { local_from: end },
             self.shared.writer()?,
         )?
         .ok_or(EngineError::Stopped)?;
@@ -2808,6 +2811,7 @@ impl Engine {
         refuse_unplaced(name, &layer)?;
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
+        layer.store.taken()?;
         Ok(layer)
     }
 
@@ -2921,17 +2925,27 @@ impl Engine {
             },
             false => Err("it has no record".to_owned()),
         };
+        // A copy that fits is read first. Where the pool has more of the
+        // log than it, it is held as an unfit one is, and put back if the
+        // pool's read is refused: it may hold the only mark of how far the
+        // log was pushed.
+        let (fits, recovered) = match fits {
+            Ok(()) => match self.recovered(name, &found, Phase::Live) {
+                Ok(Recovered::Opened(layer)) => (Ok(()), Some(Ok(layer))),
+                Ok(Recovered::PoolGoesOn(why)) => (Err(why), None),
+                Err(error) => (Ok(()), Some(Err(error))),
+            },
+            Err(why) => (Err(why), None),
+        };
         let held = match &fits {
             Ok(()) => None,
             Err(_) => self.hold(name)?,
         };
         let pushed = held.as_deref().and_then(|held| pushed_through(held, name));
-        let opened = match fits {
-            Ok(()) => self.recovered(name, &found, Phase::Live),
-            Err(_) if !found.log.is_empty() => {
-                self.replayed(name, &found, end, Phase::Live, pushed)
-            }
-            Err(_) => {
+        let opened = match recovered {
+            Some(opened) => opened,
+            None if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live, pushed),
+            None => {
                 if open_here && !segments.iter().any(|segment| segment.layer() == Some(&any)) {
                     tracing::warn!(%volume, layer = %name, "a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost");
                 }
@@ -4426,6 +4440,13 @@ fn fresh_live(volume: &VolumeName) -> LayerName {
 
 /// How far this worker's push of layer `name` reached, by the marker in
 /// its dir `dir`: none without one of that layer's.
+/// What an open of a layer from this worker's copy came to.
+enum Recovered {
+    Opened(Arc<Layer>),
+    /// The pool has more of the log than the copy, which is not read.
+    PoolGoesOn(String),
+}
+
 fn pushed_through(dir: &std::path::Path, name: &LayerName) -> Option<u64> {
     fs::read(dir.join("pushed"))
         .ok()

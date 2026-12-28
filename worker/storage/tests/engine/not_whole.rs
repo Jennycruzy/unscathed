@@ -240,6 +240,70 @@ fn a_local_copy_refused_keeps_its_parts_as_they_were() {
     let _ = again.stop();
 }
 
+/// A copy that ends before the pool's log (its part before the last cut
+/// short, as by a power loss), with the pool's tail lost past what this
+/// worker pushed: the open, and every open after it, is refused, and the
+/// copy that holds the push marker is kept as it was.
+#[test]
+fn a_copy_the_pool_goes_on_past_is_kept_while_the_pool_read_is_refused() {
+    let place = Place::small();
+    let (_, places) = written_on(&place, "worker-0", 14);
+    let last = *places.keys().next_back().expect("a last segment");
+    first_batch_lost(&place, places[&last]);
+    let dir = place.dir.path().join("worker-0/layers/v-0");
+    let part = dir.join((last - 1).to_string());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .expect("the part before the last")
+        .set_len(SEGMENT / 2)
+        .expect("cut to half");
+    let before = files_of(&dir);
+    assert!(
+        before.contains_key("pushed"),
+        "the copy holds its push marker"
+    );
+    for round in 0..2 {
+        let again = place.worker("worker-0");
+        again.asking_again_at_most(Duration::from_secs(1));
+        let refused = again
+            .warm(&v())
+            .err()
+            .unwrap_or_else(|| panic!("open {round} is refused, not opened short"));
+        assert!(
+            refused.to_string().contains("pushed it through"),
+            "{refused}"
+        );
+        let _ = again.stop();
+        drop(again);
+        assert!(
+            files_of(&dir) == before,
+            "the copy is as it was after open {round}"
+        );
+    }
+}
+
+fn files_of(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name == "pushed" || name.chars().all(|c| c.is_ascii_digit())
+                })
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(entry.path()).unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A pool that answers the reads of one range as zeros, the first time it
 /// is read, as a bucket answering an object absent once does.
 struct AbsentOnce {
@@ -305,5 +369,82 @@ fn a_batch_read_absent_once_is_read_again_and_the_layer_opens() {
     model.check(&disk);
     assert_eq!(told_behind_why(&place), None, "nothing is told");
     drop(disk);
+    let _ = other.stop();
+}
+
+/// A pool whose reads of one range fail while `failing` is set.
+struct FailsWhile {
+    pool: Arc<dyn PoolIo>,
+    at: u64,
+    len: u64,
+    failing: AtomicBool,
+}
+
+impl FailsWhile {
+    fn fails(&self, at: u64, len: usize) -> bool {
+        at < self.at + self.len && self.at < at + len as u64 && self.failing.load(Ordering::SeqCst)
+    }
+}
+
+impl Through for FailsWhile {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        if self.fails(at, into.len()) {
+            return Err(PoolFailure(String::from("a read the pool did not answer")));
+        }
+        self.pool.read(at, into)
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        if self.fails(at, len) {
+            done(Err(PoolFailure(String::from(
+                "a read the pool did not answer",
+            ))));
+            return;
+        }
+        self.pool.read_then(at, len, done);
+    }
+}
+
+through!(FailsWhile);
+
+/// A read of the log from the pool that fails part way leaves nothing this
+/// worker takes as its own copy: with a hole in the pool's log, the open
+/// after it is refused as one with no read before it is.
+#[test]
+fn a_pool_read_that_failed_leaves_no_copy_of_the_layer() {
+    let place = Place::small();
+    let (_, places) = written_on(&place, "worker-0", 14);
+    assert!(places.len() >= 3, "three segments at least: {places:?}");
+    first_batch_lost(&place, places[&1]);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let pool = Arc::new(FailsWhile {
+        pool: place.base(),
+        at: places[&2] + 4096,
+        len: SEGMENT - 4096,
+        failing: AtomicBool::new(true),
+    });
+    let other = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    other.asking_again_at_most(Duration::from_secs(1));
+    let failed = other
+        .warm(&v())
+        .err()
+        .expect("not opened while the pool fails");
+    assert!(
+        !failed.to_string().contains("does not read back whole"),
+        "failed on the pool's read, not refused: {failed}"
+    );
+    pool.failing.store(false, Ordering::SeqCst);
+    let refused = other
+        .warm(&v())
+        .err()
+        .expect("refused, not opened from what the failed read left");
+    assert!(
+        refused.to_string().contains("does not read back whole"),
+        "{refused}"
+    );
     let _ = other.stop();
 }
