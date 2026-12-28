@@ -208,11 +208,10 @@ fn holders_of(cluster: &Cluster, state: &State) -> BTreeMap<String, Vec<String>>
     live_holders(state, &seen, Instant::now(), within)
 }
 
-/// How often the leader says again that a node holds its raise back.
-const SAID_AGAIN: Duration = Duration::from_secs(3600);
-
 /// Says, at warn, each node that holds the raise into the fourteenth rules
-/// back: once when it starts, and once every [`SAID_AGAIN`] while it does.
+/// back, in the words of [`virtax_cluster::proposer::NOT_A_MEMBER`]: once when
+/// it starts, and once every [`virtax_cluster::proposer::SAID_AGAIN`] while it
+/// does.
 fn say_holders(
     said: &mut BTreeMap<String, Instant>,
     holders: &BTreeMap<String, Vec<String>>,
@@ -220,16 +219,16 @@ fn say_holders(
 ) {
     said.retain(|node, _| holders.contains_key(node));
     for (node, addresses) in holders {
-        if said
-            .get(node)
-            .is_some_and(|at| now.saturating_duration_since(*at) < SAID_AGAIN)
-        {
+        if said.get(node).is_some_and(|at| {
+            now.saturating_duration_since(*at) < virtax_cluster::proposer::SAID_AGAIN
+        }) {
             continue;
         }
         tracing::warn!(
             node,
             addresses = addresses.join(", "),
-            "the raise to rules 14 waits: this node holds addresses and is not a member: join it, or its addresses are held by none at the raise to rules 14"
+            "the raise to rules 14 waits: {}",
+            virtax_cluster::proposer::NOT_A_MEMBER
         );
         said.insert(node.clone(), now);
     }
