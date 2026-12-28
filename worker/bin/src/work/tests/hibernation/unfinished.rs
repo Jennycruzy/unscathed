@@ -82,6 +82,79 @@ async fn a_start_left_unfinished_by_a_worker_that_stopped_is_started_again_and_n
     staged.down().await;
 }
 
+/// As above, at the current rules: the point asked of the run that ended
+/// unseen fails as one whose run ended before it was taken, never as one
+/// whose machine stopped, and the machine runs, recorded Running.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_current_rules_a_start_left_unfinished_fails_its_point_for_the_run_that_ended_and_the_machine_runs()
+ {
+    let mut staged = Staged::up_applying(74, virtax_cluster::APPLIES).await;
+    let machine = "mch-unfinished-now";
+    staged.machine(machine, SMALL).await;
+    staged.stop_worker().await;
+    kill_vmm(&staged, machine).await;
+    staged
+        .propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: machine.into(),
+                point: "pnt-unfinished-now".into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: "dsk-pnt-unfinished-now".into(),
+                    live: "lyr-pnt-unfinished-now".into(),
+                }],
+            },
+        ))
+        .await;
+    let processes = Arc::clone(&staged.processes);
+    let gate = &processes.starts.gate;
+    *gate.at.lock().unwrap() = Some(crate::work::tests::overtaken::Step::Start);
+    staged.start_worker();
+    tokio::time::timeout(PATIENCE, gate.reached.cancelled())
+        .await
+        .expect("the start again reaches its vmm");
+    staged.stop_worker().await;
+    staged.start_worker();
+    tokio::time::timeout(PATIENCE, async {
+        while !vmm_runs(&staged, machine) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine runs again");
+    until_captures_let_go(&staged, machine).await;
+    let failed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(failed) = point_of(&staged, "pnt-unfinished-now")
+                .expect("the point is there")
+                .failed
+            {
+                return failed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the point asked of the run that ended is failed");
+    assert!(
+        failed.contains("its machine's run ended before the point was taken"),
+        "failed for the run that ended: {failed}"
+    );
+    assert!(
+        !failed.contains("its machine stopped before the point's state was kept"),
+        "never for a stop: {failed}"
+    );
+    assert!(vmm_runs(&staged, machine), "the machine runs");
+    assert_eq!(
+        staged.placed(machine).map(|placed| placed.phase()),
+        Some(model::Phase::Running),
+        "and is recorded Running"
+    );
+    staged.down().await;
+}
+
 /// A wake cut the same way: the vmm holds the machine and has not yet taken
 /// its state. At the worker's next start the machine is woken again from the
 /// same point, as it was hibernated: it is never reported stopped, which
