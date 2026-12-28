@@ -461,3 +461,66 @@ fn a_target_of_the_four_octet_type_meets_the_same_numbers_written() {
         "imported by the written 65100:1001"
     );
 }
+
+/// Two of the cluster's networks on two routed networks the fabric joins (A
+/// at 100 importing what B at 200 exports, and B what A exports) do not take
+/// each other's blocks in from the fabric, whichever host told them; a third
+/// party's route in the same joined network is still taken in. Each such
+/// pair is named for the speaker to say.
+#[test]
+fn the_clusters_own_networks_on_two_routed_networks_never_reach_each_other_through_the_fabric() {
+    let a = Network {
+        vni: Vni::new(100).expect("a VNI"),
+        import: BTreeSet::from(["65000:200".parse().expect("a target")]),
+        range: "10.50.8.0/24".parse().expect("a block"),
+    };
+    let b = Network {
+        vni: Vni::new(200).expect("a VNI"),
+        import: BTreeSet::from(["65000:100".parse().expect("a target")]),
+        range: "10.60.0.0/24".parse().expect("a block"),
+    };
+    let under = |change: Change, vni: u32| match change {
+        Change::Evpn {
+            key,
+            reach: Some(mut reach),
+        } => {
+            reach.vni = Vni::new(vni).expect("a VNI");
+            Change::Evpn {
+                key,
+                reach: Some(reach),
+            }
+        }
+        other => other,
+    };
+    let mut rib = two_links();
+    rib.heard(
+        &link("up1"),
+        4,
+        Heard::Changes(vec![
+            // B's machine, told by another of the cluster's hosts.
+            under(prefix("10.60.0.9/32", [10, 255, 0, 2], &["65000:200"]), 200),
+            // A's machine, told by another of the cluster's hosts.
+            under(prefix("10.50.8.9/32", [10, 255, 0, 2], &["65000:100"]), 100),
+            // A third party in the joined network B is on.
+            under(prefix("10.70.0.0/24", [10, 255, 0, 3], &["65000:200"]), 200),
+        ]),
+    );
+    let networks = [a.clone(), b.clone()];
+    let learned = rib.wanted(&networks).learned;
+    let blocks: Vec<(u32, Ipv4Net)> = learned
+        .keys()
+        .map(|(vni, block)| (vni.get(), *block))
+        .collect();
+    assert_eq!(
+        blocks,
+        [(100, "10.70.0.0/24".parse().expect("a block"))],
+        "only the third party's, for A"
+    );
+    assert_eq!(
+        rib.joined_own(&networks),
+        BTreeSet::from([
+            (a.vni, a.range, b.vni, b.range),
+            (b.vni, b.range, a.vni, a.range)
+        ])
+    );
+}

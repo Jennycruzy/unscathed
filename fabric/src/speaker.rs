@@ -347,6 +347,9 @@ pub struct Core<T, L, F> {
     gate: Gate,
     read_at: Option<Instant>,
     withheld: Option<Instant>,
+    /// The pairs of the cluster's networks on two routed networks whose
+    /// routes were passed over, said once each.
+    joined_said: BTreeSet<(Vni, Ipv4Net, Vni, Ipv4Net)>,
 }
 
 impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
@@ -387,6 +390,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             record,
             gate,
             read_at: None,
+            joined_said: BTreeSet::new(),
         }
     }
 
@@ -476,7 +480,22 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             self.read_at = Some(now);
         }
         self.reconciler.renew();
-        let wanted = self.rib.wanted(&self.record.networks());
+        let networks = self.record.networks();
+        let wanted = self.rib.wanted(&networks);
+        for (vni, range, other_vni, other_range) in self.rib.joined_own(&networks) {
+            if self
+                .joined_said
+                .insert((vni, range, other_vni, other_range))
+            {
+                tracing::info!(
+                    vni = vni.get(),
+                    %range,
+                    other_vni = other_vni.get(),
+                    %other_range,
+                    "a route of another network of the cluster, on another routed network, is passed over: the cluster's own networks do not reach each other through a joined routed network"
+                );
+            }
+        }
         let removing = self.gate.removing(now, self.rib.all_said());
         let applied = self
             .reconciler

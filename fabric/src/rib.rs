@@ -194,6 +194,33 @@ impl Rib {
         }
     }
 
+    /// The pairs of the cluster's networks on two routed networks where a
+    /// route of one's range, carrying a target the other imports, was passed
+    /// over: the learner's number and range, then the other's.
+    pub fn joined_own(&self, networks: &[Network]) -> BTreeSet<(Vni, Ipv4Net, Vni, Ipv4Net)> {
+        let mut pairs = BTreeSet::new();
+        for reach in self
+            .links
+            .values()
+            .filter(|heard| heard.alive.carries())
+            .flat_map(|heard| heard.evpn.values())
+        {
+            for network in networks {
+                let imported = reach
+                    .targets
+                    .iter()
+                    .any(|target| network.import.contains(target));
+                if !imported || network.range.contains(&reach.block) {
+                    continue;
+                }
+                if let Some(other) = joined_own(networks, network, reach.block) {
+                    pairs.insert((network.vni, network.range, other.vni, other.range));
+                }
+            }
+        }
+        pairs
+    }
+
     /// Whether the switch of `link` has said all it holds of EVPN.
     pub fn evpn_told(&self, link: &Link) -> bool {
         self.links
@@ -308,7 +335,10 @@ impl Rib {
                 let ours = network.range.contains(&reach.block);
                 // Taken in by its target, whatever number it came under: a
                 // joined routed network keeps its own, which its way keeps.
-                if imported && !ours {
+                // Never a block of another of the cluster's networks on
+                // another routed network: that reach would follow placement
+                // (a host's own routes are never learned), so it is not given.
+                if imported && !ours && joined_own(networks, network, reach.block).is_none() {
                     learned
                         .entry((network.vni, reach.block))
                         .or_default()
@@ -327,6 +357,19 @@ impl Rib {
 #[cfg(test)]
 #[path = "rib_tests.rs"]
 mod tests;
+
+/// The network of `networks`, on another routed network than `network`'s,
+/// whose range holds `block`: one of the cluster's own, which `network` does
+/// not take in through the fabric.
+fn joined_own<'a>(
+    networks: &'a [Network],
+    network: &Network,
+    block: Ipv4Net,
+) -> Option<&'a Network> {
+    networks
+        .iter()
+        .find(|other| other.vni != network.vni && other.range.contains(&block))
+}
 
 /// What is our own is told by our endpoint, never by our number: an EVPN route
 /// under a distinguisher of our endpoint's address is ours coming back (as is one
