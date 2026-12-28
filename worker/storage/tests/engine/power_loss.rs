@@ -828,6 +828,49 @@ fn a_copy_whose_sync_failed_is_never_recorded_safe() {
     let _ = engine.stop();
 }
 
+/// A part whose sync fails while its pages are dirty (a disk that answered
+/// EIO), then a checkpoint whose own sync of it answers well: no slot ever
+/// speaks for those pages, and after a power loss the layer reads as written
+/// on its worker.
+#[test]
+fn a_part_whose_sync_failed_is_never_spoken_for_by_a_slot() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    fail_syncs(&root, true);
+    // Past a segment: the filled one's sync, behind the writes, fails with
+    // its pages dirty.
+    for index in 0..5u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    settle(&engine);
+    thread::sleep(Duration::from_millis(300));
+    fail_syncs(&root, false);
+    // A checkpoint: its own sync of the same parts answers well.
+    assert!(engine.checkpoint_turn(&volume));
+    settle(&engine);
+    drop(disk);
+    power_lost(&root, engine, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
 /// A freeze whose end can be made safe neither on the worker's disk (its
 /// record fails) nor in the pool (the push held back) within its bounds is
 /// refused: nothing of it is told, and the layer takes writes on.

@@ -3678,6 +3678,31 @@ fn write_checkpoint(
     layer: &Arc<Layer>,
     snapshot: &Snapshot,
 ) -> Result<u8, EngineError> {
+    // No slot speaks for a part whose sync failed: once the push has passed
+    // every such part, the copy lets go of its own log below what is pushed,
+    // which is then read from the pool; until then no checkpoint is written.
+    let failed = layer.store.failed_parts();
+    if !failed.is_empty() {
+        let pushed = layer.log().pushed / shared.segment * shared.segment;
+        let passed = failed
+            .iter()
+            .all(|ordinal| (u64::from(*ordinal) + 1) * shared.segment <= pushed);
+        if !passed {
+            return Err(EngineError::Invalid(format!(
+                "parts {failed:?} of the copy failed a sync, and the push has not passed them yet: no checkpoint speaks for them"
+            )));
+        }
+        let doomed = layer
+            .drop_local(pushed)
+            .map_err(|error| EngineError::Invalid(error.to_string()))?;
+        tracing::warn!(layer = %layer.name, parts = ?failed, below = pushed, "this worker's copy of the layer lets go of its own log below what is pushed, as parts of it failed a sync: that is read from the pool from now on");
+        super::room::deleted(&doomed);
+        if !layer.store.failed_parts().is_empty() {
+            return Err(EngineError::Invalid(format!(
+                "parts {failed:?} of the copy failed a sync, and the copy could not let go of them"
+            )));
+        }
+    }
     let since = layer.checkpoints().at.max(layer.store.local_from());
     let first = layer.store.ordinal(since);
     let last = layer.store.ordinal(snapshot.safe.saturating_sub(1));

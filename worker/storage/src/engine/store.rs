@@ -503,6 +503,10 @@ pub struct LayerStore {
     /// later sync answers well with the bytes not on the disk. The copy is
     /// never recorded safe again.
     sync_failed: std::sync::atomic::AtomicBool,
+    /// The parts whose sync failed, of the copy's own log: no slot speaks
+    /// for them (their pages may be lost while a later sync answers well),
+    /// until the copy lets go of its log below them.
+    failed_parts: Mutex<std::collections::BTreeSet<u32>>,
     /// The layer this one follows, made by a freeze here, as its record or
     /// its `follows` file had it when it was opened: kept in every record
     /// written of it.
@@ -949,6 +953,7 @@ impl LayerStore {
             fetched: Condvar::new(),
             dropping: std::sync::atomic::AtomicBool::new(false),
             sync_failed: std::sync::atomic::AtomicBool::new(false),
+            failed_parts: Mutex::new(std::collections::BTreeSet::new()),
             writer,
             follows,
         });
@@ -1268,6 +1273,15 @@ impl LayerStore {
             have.extend((0..words).map(|_| AtomicU64::new(0)));
         }
         self.local_from.store(local_from, Ordering::Release);
+        // A part whose sync failed, now below the copy's own log, is read
+        // from the pool: nothing of the copy speaks for it any more.
+        if local_from != u64::MAX {
+            let own = self.ordinal(local_from);
+            self.failed_parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|ordinal| *ordinal >= own);
+        }
         #[cfg(test)]
         tests::between_forgetting_and_setting_aside();
         let doomed: Vec<u32> = self
@@ -1563,6 +1577,7 @@ impl LayerStore {
         };
         if let Err(error) = synced {
             self.sync_failed.store(true, Ordering::Release);
+            self.part_failed(ordinal);
             return Err(io(format!("syncing layer {} locally", self.name))(error));
         }
         // A part made in this process has its name in the layer's dir made
@@ -1578,6 +1593,7 @@ impl LayerStore {
         if new {
             if let Err(error) = sync_dir(&self.dir) {
                 self.sync_failed.store(true, Ordering::Release);
+                self.part_failed(ordinal);
                 return Err(io(format!("syncing {}", self.dir.display()))(error));
             }
             self.new_parts
@@ -1628,6 +1644,27 @@ impl LayerStore {
     }
 
     /// Whether a sync of this copy ever failed in this process.
+    /// Notes part `ordinal`'s sync failed, said at warn with the part.
+    fn part_failed(&self, ordinal: u32) {
+        tracing::warn!(layer = %self.name, part = ordinal, path = %self.dir.join(ordinal.to_string()).display(), "a sync of this worker's copy of a layer failed (the disk answered an error): no checkpoint speaks for the part, and the copy lets go of its own log below what is pushed once the push has passed it");
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ordinal);
+    }
+
+    /// The parts of the copy's own log whose sync failed.
+    pub(super) fn failed_parts(&self) -> Vec<u32> {
+        let own = self.ordinal(self.local_from().min(u64::MAX - 1));
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .filter(|ordinal| *ordinal >= own)
+            .collect()
+    }
+
     pub fn sync_failed(&self) -> bool {
         self.sync_failed.load(Ordering::Acquire)
     }
