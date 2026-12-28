@@ -81,3 +81,89 @@ async fn a_start_left_unfinished_by_a_worker_that_stopped_is_started_again_and_n
     );
     staged.down().await;
 }
+
+/// A wake cut the same way: the vmm holds the machine and has not yet taken
+/// its state. At the worker's next start the machine is woken again from the
+/// same point, as it was hibernated: it is never reported stopped, which
+/// would start it afresh without its memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_left_unfinished_by_a_worker_that_stopped_is_woken_again_from_its_point() {
+    let mut staged = Staged::up_applying(70, cluster::Applies { from: 5, to: 12 }).await;
+    let machine = "mch-unwoken";
+    staged.machine(machine, SMALL).await;
+    staged.hibernate(machine).await;
+    staged.until_phase(machine, model::Phase::Hibernated).await;
+    let restored = staged.states.restored_of(machine).len();
+    let processes = Arc::clone(&staged.processes);
+    let gate = &processes.starts.gate;
+    *gate.at.lock().unwrap() = Some(crate::work::tests::overtaken::Step::Start);
+    staged.wake(machine).await;
+    tokio::time::timeout(PATIENCE, gate.reached.cancelled())
+        .await
+        .expect("the wake reaches its vmm");
+    staged.stop_worker().await;
+    staged.start_worker();
+    staged.until_phase(machine, model::Phase::Running).await;
+    assert_eq!(
+        staged.memories.wrong(),
+        Vec::<String>::new(),
+        "its memory came back as saved"
+    );
+    let now = staged.states.restored_of(machine);
+    assert!(
+        now.len() > restored,
+        "it was taken from a state, not started afresh"
+    );
+    assert_eq!(
+        now.last(),
+        staged.states.last(machine).as_ref(),
+        "from the last state saved of it: its point is whole"
+    );
+    staged.down().await;
+}
+
+/// A start of a machine wanted paused, cut the same way, is started again,
+/// and the machine is paused as it was wanted, never reported stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_start_left_unfinished_by_a_worker_that_stopped_is_started_again_paused() {
+    let mut staged = Staged::up_applying(71, cluster::Applies { from: 5, to: 12 }).await;
+    let machine = "mch-unpaused";
+    staged.machine(machine, SMALL).await;
+    staged.stop_worker().await;
+    kill_vmm(&staged, machine).await;
+    staged
+        .propose(cluster::change::Change::PauseMachine(
+            cluster::PauseMachine {
+                machine: machine.into(),
+            },
+        ))
+        .await;
+    let processes = Arc::clone(&staged.processes);
+    let gate = &processes.starts.gate;
+    *gate.at.lock().unwrap() = Some(crate::work::tests::overtaken::Step::Start);
+    staged.start_worker();
+    tokio::time::timeout(PATIENCE, gate.reached.cancelled())
+        .await
+        .expect("the start again reaches its vmm");
+    staged.stop_worker().await;
+    staged.start_worker();
+    staged.until_phase(machine, model::Phase::Paused).await;
+    assert!(
+        staged
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, vmm)| vmm
+                .0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .is_some_and(|(held, phase)| held.id == machine
+                    && *phase == i32::from(machine::Phase::Paused))),
+        "its vmm holds it paused"
+    );
+    staged.down().await;
+}
