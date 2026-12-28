@@ -5485,6 +5485,21 @@ fn a_host_whose_forward_path_drops_what_machines_send_out_is_found_by_its_rules(
             "iptables-nft -P FORWARD DROP\niptables-nft -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT\niptables-nft -I FORWARD 1 -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
             None,
         ),
+        (
+            "out alone",
+            "iptables-nft -P FORWARD DROP\niptables-nft -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT",
+            Some("table ip filter, chain FORWARD"),
+        ),
+        (
+            "a drop before the lines",
+            "iptables-nft -P FORWARD DROP\niptables-nft -A FORWARD -s 10.64.0.0/10 -j DROP\niptables-nft -A FORWARD -s 10.64.0.0/10 -j ACCEPT\niptables-nft -A FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            Some("table ip filter, chain FORWARD"),
+        ),
+        (
+            "let through by iptables-legacy",
+            "iptables-legacy -P FORWARD DROP\niptables-legacy -I FORWARD 1 -s 10.64.0.0/10 -j ACCEPT\niptables-legacy -I FORWARD 1 -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            None,
+        ),
     ] {
         let host = Named::new("vx-fwd");
         for rule in rules.lines() {
