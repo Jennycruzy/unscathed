@@ -54,3 +54,36 @@ test("an exec, a process and a guest's service given up by their signal fail wit
   const metrics = client.machine.service("mch_m1", "metrics");
   expect(((await given(stop, metrics.unary("Read", new Uint8Array(), { signal: stop.signal }))) as Error).message).toBe("enough");
 });
+
+/** A tunnel or a console has no answer a caller could take for whole, and giving it up or closing it is how a caller ends one: what is read of it ends where it is, quietly, while a command given up still fails with the reason. */
+test("a tunnel and a console given up by their signal or closed while read end quietly; an exec still fails with the reason", async () => {
+  server = await fake({
+    "Inside.Tunnel": writesPart({ bytes: encoder.encode("part of a page") }),
+    "Machine.Console": writesPart({ bytes: encoder.encode("login: ") }),
+    "Inside.Exec": writesPart({ output: encoder.encode("part of a dump") }),
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const read = async (output: AsyncIterable<Uint8Array>) => {
+    let bytes = 0;
+    for await (const chunk of output) bytes += chunk.length;
+    return bytes;
+  };
+  const ended = (reading: Promise<number>) =>
+    Promise.race([reading.then((bytes) => ({ ended: bytes > 0 }), (error: unknown) => (error as Error).message), new Promise((resolve) => setTimeout(() => resolve("still going"), 3_000))]);
+  const opens = [
+    ["tunnel", (signal?: AbortSignal) => client!.machine.tunnel("mch_m1", 8080, signal ? { signal } : {})],
+    ["console", (signal?: AbortSignal) => client!.machine.console("mch_m1", signal ? { signal } : {})],
+  ] as const;
+  for (const [what, open] of opens) {
+    const stop = new AbortController();
+    const given = await open(stop.signal);
+    setTimeout(() => stop.abort(new Error("enough")), 200);
+    expect([what, "given up", await ended(read(given.output))]).toEqual([what, "given up", { ended: true }]);
+    const closed = await open();
+    setTimeout(() => void closed.close(), 200);
+    expect([what, "closed", await ended(read(closed.output))]).toEqual([what, "closed", { ended: true }]);
+  }
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(new Error("enough")), 200);
+  expect(await client.machine.exec("mch_m1", ["pg_dump", "app"], { signal: stop.signal }).then(() => "answered", (error: unknown) => (error as Error).message)).toBe("enough");
+});

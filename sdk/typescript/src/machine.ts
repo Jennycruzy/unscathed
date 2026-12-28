@@ -379,6 +379,7 @@ export interface Machines {
   setEgress(machine: Ref<Machine>, net: string, egress: Egress): Promise<Machine>;
   setNames(machine: Ref<Machine>, net: string, names: readonly string[]): Promise<Machine>;
 
+  /** The machine's serial console. Closed, or given up by its `signal`, its `output` ends where it is, without a failure. */
   console(machine: Ref<Machine>, options?: Cancel): Promise<Duplex>;
 
   setEnvironment(machine: Inside, environment: Environment): Promise<OciMachine>;
@@ -399,7 +400,7 @@ export interface Machines {
   /** Joins again a kept command by the name it was given (`as`): what is written to it from now on is its input, and what it writes comes here. The caller that had it is told `{ taken: true }`. */
   join(machine: Inside, as: string, options?: { had?: number } & Cancel): Promise<Process>;
   connect(machine: Inside, options?: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel): Promise<Process>;
-  /** A connection to a port inside an oci machine. Each direction ends by itself: `end` ends what is written, and `output` ends where the machine's end ends what it sends, while what is written after still reaches it. */
+  /** A connection to a port inside an oci machine. Each direction ends by itself: `end` ends what is written, and `output` ends where the machine's end ends what it sends, while what is written after still reaches it. Closed, or given up by its `signal`, its `output` ends where it is, without a failure. */
   tunnel(machine: Inside, port: number, options?: Cancel): Promise<Duplex>;
 
   readonly fs: MachineFs;

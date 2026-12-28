@@ -733,10 +733,15 @@ export class Wire {
     return this.#answers(`${service}.${name}`, async () => call, signal, waiting, false, true);
   }
 
-  duplex(service: string, name: string, cancel?: Cancel): Duplex {
+  /**
+   * A call both ways. `quiet` is for one that is not an answer a caller could take for whole, a tunnel or a console:
+   * given up by its signal or closed by its caller, what it answers ends as it is, which is how it is closed.
+   */
+  duplex(service: string, name: string, cancel?: Cancel, quiet = false): Duplex {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
     let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
+    let closed = false;
     let written = false;
     // Once the API has ended the call (a command is over, a tunnel's other end has closed), what is still sent is let
     // fall: what the call answered up to then is read whole, and nothing said after it fails.
@@ -763,7 +768,7 @@ export class Wire {
     return {
       // Given up, a call to a command or a guest's service fails as given up: its end is never taken for the end of
       // the command or of the answer.
-      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false, false),
+      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false, quiet, quiet ? () => closed : undefined),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           try {
@@ -779,7 +784,10 @@ export class Wire {
       end: async () => {
         if (!over) endQuietly(opened());
       },
-      cancel: () => call?.cancel(),
+      cancel: () => {
+        closed = true;
+        call?.cancel();
+      },
       answered,
     };
   }
@@ -792,6 +800,8 @@ export class Wire {
     again: boolean,
     /** Whether a stream given up ends as it is, as what is read or followed does; else it fails with the reason. */
     endsWhenGivenUp: boolean,
+    /** Whether the caller has closed it, which ends it as it is. */
+    closedHere?: () => boolean,
   ): AsyncGenerator<any> {
     let call: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown> | undefined;
     const abort = () => call?.cancel();
@@ -821,6 +831,7 @@ export class Wire {
         watching?.failed(operation, error);
         throw error;
       }
+      if (closedHere?.() && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
       if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) {
         if (endsWhenGivenUp) return;
         throw signal.reason;

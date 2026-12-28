@@ -762,7 +762,7 @@ export class Machines$ implements Machines {
   }
 
   async console(machine: Ref<Machine>, options: Cancel = {}): Promise<Duplex> {
-    const call = this.wire.duplex("Machine", "Console", options);
+    const call = this.wire.duplex("Machine", "Console", options, true);
     await call.send({ machine: inward("machine", ref(machine)) });
     return chunks(call, "typed");
   }
@@ -883,7 +883,7 @@ export class Machines$ implements Machines {
   }
 
   async tunnel(machine: OciMachine | MachineId, port: number, options: Cancel = {}): Promise<Duplex> {
-    const call = this.wire.duplex("Inside", "Tunnel", options);
+    const call = this.wire.duplex("Inside", "Tunnel", options, true);
     await call.send({ start: { machine: inward("machine", ref(machine)), port: { port }, halves: true } });
     return halves(call);
   }
