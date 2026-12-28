@@ -475,24 +475,32 @@ impl Pools {
             asked += 1;
         }
         drop(sender);
+        let mut read: Vec<(PoolPlace, Vec<u8>)> = Vec::with_capacity(asked);
         for _ in 0..asked {
-            let (place, read) = receiver
+            let (place, block) = receiver
                 .recv()
                 .map_err(|_| PoolFailure("a read of a segment header was dropped".to_owned()))?;
-            let mut block = read?;
+            read.push((place, block?));
+        }
+        // No header where the record holds the segment for this layer, its
+        // bytes read as never written: a store that may answer that an
+        // object is not there a while is asked again within its patience
+        // before that is taken, every such place together, against one
+        // deadline.
+        let absent_here = |place: &PoolPlace, block: &[u8]| {
             let key = (place.name.to_string(), place.at);
-            // No header where the record holds the segment for this layer,
-            // its bytes read as never written: a store that may answer that
-            // an object is not there a while is asked again within its
-            // patience before that is taken.
+            block.iter().all(|byte| *byte == 0)
+                && (held_here.contains(&key) || sealed.contains(&key))
+                && place.pool.patience().is_some()
+        };
+        let waited: Vec<usize> = (0..read.len())
+            .filter(|index| absent_here(&read[*index].0, &read[*index].1))
+            .collect();
+        headers_again(&mut read, &waited)?;
+        for (place, block) in read {
+            let key = (place.name.to_string(), place.at);
             let absent = block.iter().all(|byte| *byte == 0);
             let patience = place.pool.patience();
-            if absent
-                && (held_here.contains(&key) || sealed.contains(&key))
-                && let Some(patience) = patience
-            {
-                block = header_again(&place, patience)?;
-            }
             let header = match SegmentHeader::decode(&block) {
                 Ok(header) => header,
                 // A sealed segment was written whole: one with no header of
@@ -800,18 +808,28 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
     }
 }
 
-/// The header block of `place` read again until it holds anything, or
-/// until `patience` has passed: the block as last read.
-fn header_again(place: &PoolPlace, patience: std::time::Duration) -> Result<Vec<u8>, EngineError> {
+/// The header blocks of the places `waited` names in `read`, read again
+/// together until each holds anything or the most patience of their pools
+/// has passed, against one deadline: each block as last read.
+fn headers_again(read: &mut [(PoolPlace, Vec<u8>)], waited: &[usize]) -> Result<(), EngineError> {
+    let Some(patience) = waited
+        .iter()
+        .filter_map(|index| read[*index].0.pool.patience())
+        .max()
+    else {
+        return Ok(());
+    };
     let ends = std::time::Instant::now() + patience;
-    loop {
+    let mut left: Vec<usize> = waited.to_vec();
+    while !left.is_empty() && std::time::Instant::now() < ends {
         std::thread::sleep(HEADER_AGAIN_AFTER);
-        let mut block = vec![0; BLOCK];
-        place.pool.read(place.at, &mut block)?;
-        if block.iter().any(|byte| *byte != 0) || std::time::Instant::now() >= ends {
-            return Ok(block);
+        for index in &left {
+            let (place, block) = &mut read[*index];
+            place.pool.read(place.at, block)?;
         }
+        left.retain(|index| read[*index].1.iter().all(|byte| *byte == 0));
     }
+    Ok(())
 }
 
 /// Whether the block after `place`'s header holds what `layer_tag`'s layer
@@ -835,6 +853,39 @@ const HEADER_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis
 #[cfg(test)]
 mod every_answer_tests {
     use super::*;
+
+    /// Places whose headers read as never written are read again together,
+    /// against one deadline: two that never come back cost one patience, not
+    /// two.
+    #[test]
+    fn headers_read_again_wait_one_patience_together() {
+        const MIB: u64 = 1 << 20;
+        let objects = Arc::new(crate::bucket::MemoryObjects::default());
+        let mut settings = crate::bucket::Settings::new("test/pool-a", 64 * MIB, 4 * MIB);
+        settings.patience = std::time::Duration::from_secs(2);
+        let pool: Arc<dyn PoolIo> = Arc::new(crate::bucket::BucketPool::new(
+            Arc::new(Arc::clone(&objects)),
+            settings,
+        ));
+        let mut read: Vec<(PoolPlace, Vec<u8>)> = (0..2u64)
+            .map(|index| {
+                let place =
+                    PoolPlace::local(Arc::clone(&pool), PoolName::from("pool-a"), index * 4 * MIB);
+                (place, vec![0; BLOCK])
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        headers_again(&mut read, &[0, 1]).expect("read again");
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "one patience for both: {took:?}"
+        );
+        assert!(
+            read.iter()
+                .all(|(_, block)| block.iter().all(|byte| *byte == 0))
+        );
+    }
 
     #[test]
     fn a_failed_write_is_answered_only_once_every_other_write_has_landed() {
