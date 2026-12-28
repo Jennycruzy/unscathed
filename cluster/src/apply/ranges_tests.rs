@@ -890,6 +890,24 @@ fn from_the_fourteenth_rules_a_node_that_leaves_holds_no_address() {
         hold(&mut state, "i1");
         assert_eq!(holder(&state), ["i1"], "at rules {rules}");
         assert_eq!(published(&state), [SHARED], "at rules {rules}");
+        let Ok(_) = state.put::<crate::state::Gateways>(proto::KeptGateway {
+            gateway: Some(proto::Gateway {
+                id: String::from("g-1"),
+                address: String::from(SHARED),
+                port: 20_022,
+                held: String::from("i1"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let gateway_held = |state: &State| -> String {
+            state
+                .table::<crate::state::Gateways>()
+                .get(&String::from("g-1"))
+                .and_then(|kept| kept.gateway.as_ref())
+                .map(|gateway| gateway.held.clone())
+                .unwrap_or_default()
+        };
         done::<proto::Left>(run(
             &mut state,
             Change::Leave(proto::LeaveNode {
@@ -914,8 +932,30 @@ fn from_the_fourteenth_rules_a_node_that_leaves_holds_no_address() {
         // every node does at each report: from the fourteenth it holds
         // nothing by it.
         hold(&mut state, "i1");
-        assert_eq!(holder(&state), left, "at rules {rules}: after i1's hold again");
+        assert_eq!(
+            holder(&state),
+            left,
+            "at rules {rules}: after i1's hold again"
+        );
+        let gateway_after_leave = match rules {
+            13 => "i1",
+            _ => "",
+        };
+        assert_eq!(
+            gateway_held(&state),
+            gateway_after_leave,
+            "at rules {rules}: the gateway's holder after the leave"
+        );
         hold(&mut state, "i2");
         assert_eq!(holder(&state), after, "at rules {rules}: after i2's hold");
+        let gateway_after = match rules {
+            13 => "i1",
+            _ => "i2",
+        };
+        assert_eq!(
+            gateway_held(&state),
+            gateway_after,
+            "at rules {rules}: the gateway's holder after i2's hold"
+        );
     }
 }
