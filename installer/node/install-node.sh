@@ -1201,22 +1201,12 @@ module_buildable_rpm() {
     no_side_upgrade $needed
 }
 
-# What a worker uses of kernel $1 that a kernel may be built without, found before anything on the host is changed,
-# each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
-# tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
-# and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
-# boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
-# host) the veth between the host and its ingress node. A driver is had when the kernel is built with it, or, as a module or not
-# at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
-# built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
-# are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
-# host already, and nothing is said here. POSIX sh, as module_buildable.
-worker_drivers() {
-    running=$1 fabric=${2:-} single=${3:-}
-    config=/lib/modules/$running/build/include/config/auto.conf
-    [ -f "$config" ] || config=/boot/config-$running
-    [ -f "$config" ] || return 0
-    without="" wanted=""
+# Of the drivers on stdin, one a line as driver:symbol:what it is for[:wanted], those kernel $running (its configuration
+# $config) does not have, added to $without, and those wanted only to $wanted. A driver is had when the kernel is built
+# with it, or, as a module or not at all, when modinfo finds a module of that name for this kernel (one DKMS built
+# included); a module the kernel is built to load whose file is not here is not had. A driver of - is the kernel's own
+# or not at all. POSIX sh, as module_buildable.
+drivers_lacked() {
     while IFS=: read -r driver symbol use only; do
         [ -n "$driver" ] || continue
         built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
@@ -1236,7 +1226,26 @@ worker_drivers() {
         else
             without="$without; the kernel's $driver driver, for $use, which this kernel is built without (CONFIG_$symbol) and no module of which is installed for it"
         fi
-    done <<DRIVERS
+    done
+}
+
+# What a worker uses of kernel $1 that a kernel may be built without, found before anything on the host is changed,
+# each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
+# tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
+# and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
+# boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
+# host) the veth between the host and its ingress node. A driver is had when the kernel is built with it, or, as a module or not
+# at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
+# built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
+# are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
+# host already, and nothing is said here. POSIX sh, as module_buildable.
+worker_drivers() {
+    running=$1 fabric=${2:-} single=${3:-}
+    config=/lib/modules/$running/build/include/config/auto.conf
+    [ -f "$config" ] || config=/boot/config-$running
+    [ -f "$config" ] || return 0
+    without="" wanted=""
+    drivers_lacked <<DRIVERS
 dummy:DUMMY:the device its machines' gateway is on
 geneve:GENEVE:the tunnel between the workers
 tun:TUN:a machine's network card
@@ -1257,6 +1266,28 @@ DRIVERS
     fi
     if [ -n "$without" ]; then
         echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
+        return 1
+    fi
+}
+
+# What the cluster's own network uses of kernel $1 on an ingress node's host, which the node joins at its start with or
+# without an edge card, found before anything on the host is changed and said in worker_drivers' words: the device the
+# network answers from, the tunnel to the workers, and the BPF programs with the links of tc they are attached by. With
+# no configuration to read nothing is said. POSIX sh, as module_buildable.
+ingress_drivers() {
+    running=$1
+    config=/lib/modules/$running/build/include/config/auto.conf
+    [ -f "$config" ] || config=/boot/config-$running
+    [ -f "$config" ] || return 0
+    without="" wanted=""
+    drivers_lacked <<DRIVERS
+dummy:DUMMY:the device the cluster's network answers from on its host
+geneve:GENEVE:the tunnel to the workers
+-:BPF_SYSCALL:the BPF programs of the cluster's network
+-:NET_XGRESS:tc's links (tcx) its programs are attached by
+DRIVERS
+    if [ -n "$without" ]; then
+        echo "this host runs kernel $running, which an ingress node cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
         return 1
     fi
 }
