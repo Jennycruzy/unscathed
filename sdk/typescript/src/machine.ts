@@ -213,7 +213,7 @@ export interface Process extends Duplex {
   readonly errors: AsyncIterable<Uint8Array>;
   resize(size: { columns: number; rows: number }): Promise<void>;
   signal(signal: "INT" | "TERM" | "KILL" | "HUP"): Promise<void>;
-  /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. */
+  /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. Given up by its `signal`, it fails with the signal's reason, as `output` and `errors` do. */
   readonly exit: Promise<{ code: number } | { signal: string } | { taken: true }>;
   /** How many bytes of what the command wrote, output and errors together, this caller has had so far, those of the calls before a `joinAgain` too, and those a join was told are gone ({@link Process.missed}). */
   had(): number;
@@ -389,7 +389,7 @@ export interface Machines {
   removeService(machine: Inside, service: ServiceName): Promise<OciMachine>;
   service(machine: Inside, service: ServiceName): GuestChannel;
 
-  /** Runs a command inside an oci machine and answers when it has ended. It runs as root unless `user` is given, with the machine's environment, secrets' values included. */
+  /** Runs a command inside an oci machine and answers when it has ended; given up by its `signal`, it fails with the signal's reason, never with what had come. It runs as root unless `user` is given, with the machine's environment, secrets' values included. */
   exec(
     machine: Inside,
     command: readonly string[],
