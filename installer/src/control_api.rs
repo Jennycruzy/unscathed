@@ -225,33 +225,31 @@ pub struct ControlSession {
 }
 
 impl ControlSession {
+    /// A session with the leader, as any control node of the cluster file
+    /// names it (see [`leader_among`]), within [`LEADER_BOUND`].
     pub async fn connect_leader(controls: &[ControlNode], api_key: &str) -> Result<Self> {
-        let first = controls
-            .first()
-            .context("cluster has no control nodes to connect to")?;
-        let tunnel = Tunnel::open(&first.ssh, &first.at, virtax_control_api::PORT).await?;
-
-        let leader_name = wait_for_leader(tunnel.local_port(), api_key).await?;
-        if leader_name == first.name {
-            return Ok(Self {
-                leader_name,
-                tunnel,
-                api_key: api_key.to_owned(),
-                applies: None,
-            });
-        }
-
-        tunnel.close().await;
+        let names: Vec<String> = controls.iter().map(|node| node.name.clone()).collect();
+        let (_, leader_name) = leader_among(
+            &names,
+            |at| {
+                let node = controls[at].clone();
+                let api_key = api_key.to_owned();
+                async move { asked_of(&node, &api_key).await }
+            },
+            LEADER_BOUND,
+            Duration::from_secs(1),
+        )
+        .await?;
         let leader = controls
             .iter()
             .find(|node| node.name == leader_name)
             .with_context(|| {
                 format!("cluster reported leader '{leader_name}', which is not in cluster.toml")
             })?;
-        let leader_tunnel = Tunnel::open(&leader.ssh, &leader.at, virtax_control_api::PORT).await?;
+        let tunnel = Tunnel::open(&leader.ssh, &leader.at, virtax_control_api::PORT).await?;
         Ok(Self {
             leader_name,
-            tunnel: leader_tunnel,
+            tunnel,
             api_key: api_key.to_owned(),
             applies: None,
         })
@@ -617,17 +615,41 @@ pub async fn agreed_rules(node: &ControlNode, api_key: &str) -> Result<u32> {
     asked
 }
 
-async fn wait_for_leader(local_port: u16, api_key: &str) -> Result<String> {
-    for _ in 0..60 {
-        if let Ok(answer) = nodes_on_port(local_port, api_key).await
-            && let Some(leader) = answer.leader
-            && !leader.is_empty()
+/// How long a run asks the control nodes which of them leads before it
+/// gives up, as it waited for an election before.
+pub(crate) const LEADER_BOUND: Duration = Duration::from_secs(60);
+
+/// What control node `node` answers when asked which node leads, through a
+/// tunnel of its own that is closed again.
+async fn asked_of(node: &ControlNode, api_key: &str) -> Asked {
+    let tunnel = match Tunnel::open(&node.ssh, &node.at, virtax_control_api::PORT).await {
+        Ok(tunnel) => tunnel,
+        Err(error) => return Asked::Unreached(format!("{error:#}")),
+    };
+    let answered = nodes_on_port(tunnel.local_port(), api_key).await;
+    tunnel.close().await;
+    classified(answered)
+}
+
+/// What an answer to Cluster/Nodes says of who leads: a key the node refuses
+/// (Unauthenticated, PermissionDenied) apart from every other failure.
+pub(crate) fn classified(answered: Result<NodesAnswer>) -> Asked {
+    match answered {
+        Ok(answer) => match answer.leader.filter(|leader| !leader.is_empty()) {
+            Some(leader) => Asked::Leader(leader),
+            None => Asked::NoLeaderYet,
+        },
+        Err(error) => match error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Status>())
+            .map(Status::code)
         {
-            return Ok(leader);
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+            Some(Code::Unauthenticated | Code::PermissionDenied) => {
+                Asked::Refused(format!("{error:#}"))
+            }
+            _ => Asked::Unreached(format!("{error:#}")),
+        },
     }
-    bail!("timed out waiting for control plane leader election")
 }
 
 async fn nodes_on_port(local_port: u16, api_key: &str) -> Result<NodesAnswer> {
@@ -784,4 +806,64 @@ pub fn arriving_said(rules: u32, worker: &str, machines: &[Placed]) -> Result<Ve
         .collect();
     ids.sort();
     Ok(ids)
+}
+
+/// What one control node answered when asked which node leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// It named the leader.
+    Leader(String),
+    /// It answered and named none: an election is under way.
+    NoLeaderYet,
+    /// It refused the installer's API key: no other node takes it either.
+    Refused(String),
+    /// It could not be reached or asked, and why.
+    Unreached(String),
+}
+
+/// The leader as `controls` name it: each asked in turn, the cluster file's
+/// order, round after round with `pause` between, until one names it or
+/// `bound` has passed. A node that cannot be reached, or names no leader yet,
+/// is passed over for the next; a refused API key ends it at once, since no
+/// other node takes it either. Which node named it, and the leader's name.
+pub(crate) async fn leader_among<Ask, Asking>(
+    controls: &[String],
+    mut ask: Ask,
+    bound: Duration,
+    pause: Duration,
+) -> Result<(usize, String)>
+where
+    Ask: FnMut(usize) -> Asking,
+    Asking: Future<Output = Asked>,
+{
+    if controls.is_empty() {
+        bail!("cluster has no control nodes to connect to");
+    }
+    let began = Instant::now();
+    let mut last: Vec<String> = vec![String::from("not asked"); controls.len()];
+    loop {
+        for (at, name) in controls.iter().enumerate() {
+            match ask(at).await {
+                Asked::Leader(leader) => return Ok((at, leader)),
+                Asked::Refused(why) => bail!(
+                    "control node '{name}' refused the installer's API key: {why}; no other control node takes it either: the state's api-key is not one this cluster knows"
+                ),
+                Asked::NoLeaderYet => last[at] = String::from("it answers and names no leader yet"),
+                Asked::Unreached(why) => last[at] = why,
+            }
+        }
+        if began.elapsed() >= bound {
+            let said: Vec<String> = controls
+                .iter()
+                .zip(&last)
+                .map(|(name, why)| format!("{name}: {why}"))
+                .collect();
+            bail!(
+                "no control node named a leader within {}s: {}",
+                bound.as_secs(),
+                said.join("; ")
+            );
+        }
+        tokio::time::sleep(pause).await;
+    }
 }

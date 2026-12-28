@@ -39,6 +39,8 @@ mod join_tests;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]
+mod leader_tests;
+#[cfg(test)]
 mod license_tests;
 #[cfg(test)]
 mod machines_block_tests;
