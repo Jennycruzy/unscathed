@@ -2604,6 +2604,10 @@ impl Layer {
     /// cleaner end as for a drop, and its push ends before it writes anything
     /// more to the pool.
     pub fn removed(&self) {
+        let _recording = self
+            .recording
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.removed
             .store(true, std::sync::atomic::Ordering::Release);
         self.log().dropped = true;
@@ -2660,6 +2664,12 @@ impl Layer {
     }
 
     pub fn dropped(&self) {
+        // Under the recording lock: a record of the copy being written now
+        // is written before the layer is dropped, and none is begun after.
+        let _recording = self
+            .recording
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.log().dropped = true;
         self.changed.notify_all();
         // Another worker may write its places from here: what the pool keeps
@@ -5843,6 +5853,11 @@ impl Layer {
             false => fs::File::open(&path).and_then(|file| file.sync_all()),
         };
         if let Err(error) = synced {
+            // A layer given up here meanwhile has no link left to keep: its
+            // dir went with it, and that is not said.
+            if self.log().dropped {
+                return false;
+            }
             tracing::warn!(layer = %self.name, %error, "the record of the layer this one follows was not made safe: nothing of the layer is made safe before it is");
             return false;
         }
@@ -5863,7 +5878,9 @@ impl Layer {
             .follows_unsafe
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            if shared.is_stopped() || self.is_removed() {
+            // A layer given up here (dropped) has no link left to make
+            // safe: its dir is gone with it, and its push ends.
+            if shared.is_stopped() || self.is_removed() || self.log().dropped {
                 return false;
             }
             // Made safe here past LINK_WAITS, tried again each second while
@@ -6106,6 +6123,12 @@ fn made_safe_behind(layer: &Layer, end: u64) {
         layer.store.distrust_own_log(end);
         return;
     }
+    // The check and the record under the recording lock that dropped()
+    // takes: a copy let go of on purpose is never recorded, nor said.
+    let _recording = layer
+        .recording
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if layer.is_removed() || layer.log().dropped {
         return;
     }

@@ -3894,6 +3894,7 @@ impl Engine {
         self.settle_to_give_up(layer)?;
         layer.dropped();
         layer.store.fetches_ended();
+        pushes_end(layer);
         if let Ok(mut layers) = self.layers.lock() {
             layers.remove(&layer.name);
         }
@@ -4023,6 +4024,7 @@ impl Engine {
         };
         layer.dropped();
         layer.store.fetches_ended();
+        pushes_end(&layer);
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !Arc::ptr_eq(held, &layer));
         }
@@ -4331,6 +4333,21 @@ fn fresh_live(volume: &VolumeName) -> LayerName {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     LayerName::from(format!("{volume}.{nanos:x}"))
+}
+
+/// Waits, a layer being given up here (dropped), until its push threads
+/// have returned, at most [`STOP_WAITS_MOST`]: its dir is removed only once
+/// nothing of it runs on it. A push held past that, in a pool write that
+/// does not answer, has nothing left to write here and is said.
+fn pushes_end(layer: &Layer) {
+    let until = Instant::now() + STOP_WAITS_MOST;
+    while !layer.pushes_ended() {
+        if Instant::now() >= until {
+            tracing::warn!(layer = %layer.name, waited = ?STOP_WAITS_MOST, "a push of a layer given up here has not ended; its dir is removed beside it");
+            return;
+        }
+        layer.wait_changed(Duration::from_millis(20));
+    }
 }
 
 fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
