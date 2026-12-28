@@ -176,19 +176,47 @@ impl Vouch {
     /// Whether `said` is what a node of the cluster said of `vouched`,
     /// within [`VOUCHED_WITHIN`] of `now`.
     pub fn holds(&self, vouched: &Vouched, said: &[u8], now: std::time::SystemTime) -> bool {
+        self.judge(vouched, said, now) == Judged::Holds
+    }
+
+    /// What `said` is of `vouched` at `now`: its MAC is judged first, so
+    /// that a node whose clock is off is told apart from a vouch no node
+    /// made.
+    pub fn judge(&self, vouched: &Vouched, said: &[u8], now: std::time::SystemTime) -> Judged {
         use subtle::ConstantTimeEq as _;
         let Some((at, mac)) = said.split_first_chunk::<8>() else {
-            return false;
+            return Judged::Not;
         };
         if mac.len() != 32 {
-            return false;
+            return Judged::Not;
         }
         let at = u64::from_be_bytes(*at);
-        if seconds(now).abs_diff(at) > VOUCHED_WITHIN.as_secs() {
-            return false;
+        if !bool::from(self.mac(vouched, at).ct_eq(mac)) {
+            return Judged::Not;
         }
-        bool::from(self.mac(vouched, at).ct_eq(mac))
+        let now = seconds(now);
+        match now.abs_diff(at) > VOUCHED_WITHIN.as_secs() {
+            true => Judged::Off {
+                ahead: i64::try_from(at)
+                    .unwrap_or(i64::MAX)
+                    .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX)),
+            },
+            false => Judged::Holds,
+        }
     }
+}
+
+/// What a vouch is when it is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judged {
+    /// A node of the cluster said it, within [`VOUCHED_WITHIN`].
+    Holds,
+    /// A node of the cluster said it, but its clock and this one's are
+    /// further apart than [`VOUCHED_WITHIN`]: `ahead` seconds, behind when
+    /// negative.
+    Off { ahead: i64 },
+    /// No node of the cluster said it of this.
+    Not,
 }
 
 #[cfg(test)]
@@ -277,6 +305,20 @@ mod tests {
             &said,
             now + VOUCHED_WITHIN + std::time::Duration::from_secs(1)
         ));
+        assert_eq!(
+            vouch.judge(&carried, &said, now + std::time::Duration::from_secs(100)),
+            Judged::Off { ahead: -100 },
+            "a node 100 s behind this one"
+        );
+        assert_eq!(
+            Vouch::new(&key("other")).judge(
+                &carried,
+                &said,
+                now + std::time::Duration::from_secs(100)
+            ),
+            Judged::Not,
+            "another's key is no node's, whatever its time"
+        );
         assert!(!Vouch::new(&key("other")).holds(&carried, &said, now));
         assert!(!vouch.holds(&carried, &said[..VOUCH_LENGTH - 1], now));
         let Vouched::Carried {

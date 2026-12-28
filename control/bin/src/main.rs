@@ -345,7 +345,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
                 from: named.from,
                 to: named.to,
             };
-            vouch.holds(&carried, said, std::time::SystemTime::now())
+            crate::by_address::believed(&vouch, &carried, said)
         });
     let served = tokio::try_join!(
         virtax_program::carried::serve_carried_within(

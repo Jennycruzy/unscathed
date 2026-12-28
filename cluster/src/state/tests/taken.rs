@@ -174,9 +174,9 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
 /// spec's rules-5 passage says, and are not read here.
 const ORDER_FREE: &[(&str, &str, &str)] = &[
     (
-        "control/bin/src/access.rs",
-        "hold",
-        "asks whether any member's node is at the caller's address",
+        "control/bin/src/by_address.rs",
+        "asks_for_others",
+        "asks whether any ingress node is at the caller's address",
     ),
     (
         "control/bin/src/network.rs",

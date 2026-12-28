@@ -45,7 +45,7 @@ impl a::access_server::Access for Control {
     }
 }
 
-async fn signed_in(running: &mut Running, at: SocketAddr, forwarded: Option<&str>) -> String {
+async fn signed_in(running: &mut Running, at: SocketAddr, headers: &str) -> String {
     let started = Instant::now();
     let mut stream = loop {
         match TcpStream::connect(at).await {
@@ -64,11 +64,8 @@ async fn signed_in(running: &mut Running, at: SocketAddr, forwarded: Option<&str
             }
         }
     };
-    let forwarded = forwarded
-        .map(|forwarded| format!("X-Forwarded-For: {forwarded}\r\n"))
-        .unwrap_or_default();
     let request = format!(
-        "POST /console/signIn HTTP/1.1\r\nHost: console\r\n{forwarded}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /console/signIn HTTP/1.1\r\nHost: console\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -86,10 +83,9 @@ async fn signed_in(running: &mut Running, at: SocketAddr, forwarded: Option<&str
         .to_owned()
 }
 
-/// The console names to control the browser a sign-in is begun for, as the
-/// ingress node that carried it wrote it last in X-Forwarded-For, with what
-/// the console, a node of the cluster, says of it; and names none it cannot
-/// tell.
+/// The console hands control the browser a sign-in is begun for as the
+/// ingress node named it, with what that node says of it, as they came; and
+/// names none that no ingress node named, whatever X-Forwarded-For says.
 #[tokio::test]
 async fn a_sign_in_names_its_browser_with_what_the_console_says_of_it() {
     let host = loopback();
@@ -126,30 +122,27 @@ async fn a_sign_in_names_its_browser_with_what_the_console_says_of_it() {
         ],
     );
 
-    for forwarded in [Some("192.0.2.1, 203.0.113.9"), None, Some("not an address")] {
-        let status = signed_in(&mut console, at, forwarded).await;
+    let browser: IpAddr = "203.0.113.9".parse().expect("an address");
+    let said = base64::engine::general_purpose::STANDARD_NO_PAD
+        .encode(vouch.of(&Vouched::Browser(browser), SystemTime::now()));
+    let named = format!("virtax-browser: {browser}\r\nvirtax-browser-vouch: {said}\r\n");
+    for headers in [
+        named.as_str(),
+        "X-Forwarded-For: 192.0.2.1, 203.0.113.9\r\n",
+        "virtax-browser: 203.0.113.9\r\n",
+    ] {
+        let status = signed_in(&mut console, at, headers).await;
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     }
     let told = TOLD.lock().expect("told").clone();
-    let [(Some(browser), Some(said)), (None, None), (None, None)] = told.as_slice() else {
-        panic!("{told:?}");
-    };
     assert_eq!(
-        browser, "203.0.113.9",
-        "the address the ingress node wrote, last"
+        told,
+        [
+            (Some(browser.to_string()), Some(said)),
+            (None, None),
+            (None, None),
+        ],
+        "the browser and its vouch as the ingress node gave them, and nothing of its own"
     );
-    let said = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(said)
-        .expect("base64");
-    let browser: IpAddr = browser.parse().expect("an address");
-    assert!(
-        vouch.holds(&Vouched::Browser(browser), &said, SystemTime::now()),
-        "a vouch a control node believes"
-    );
-    assert!(!vouch.holds(
-        &Vouched::Browser("192.0.2.1".parse().expect("an address")),
-        &said,
-        SystemTime::now()
-    ));
     assert!(console.stop().await.success());
 }

@@ -41,6 +41,11 @@ const CONSOLES: &str = "consoles";
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+/// The browser this node says a request to the console is from, and what
+/// it says of it: the console hands both on to a control node, which
+/// believes the browser by them alone.
+const BROWSER: HeaderName = HeaderName::from_static("virtax-browser");
+const BROWSER_VOUCH: HeaderName = HeaderName::from_static("virtax-browser-vouch");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const HOP_BY_HOP: [HeaderName; 6] = [
@@ -224,6 +229,16 @@ impl Forwarding {
         parts
             .headers
             .insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+        // Only this node names the browser to the console, never the caller.
+        parts.headers.remove(BROWSER);
+        parts.headers.remove(BROWSER_VOUCH);
+        if let Upstream::Console(controls, _) = &self.to
+            && let Some(vouch) = controls.vouch()
+        {
+            let (browser, said) = vouched_browser(vouch, self.caller);
+            parts.headers.insert(BROWSER, browser);
+            parts.headers.insert(BROWSER_VOUCH, said);
+        }
         parts.uri = upstream(&at, &parts.uri);
         parts.version = Version::HTTP_11;
         let mut response = match self.client.request(Request::from_parts(parts, body)).await {
@@ -666,4 +681,22 @@ impl tower::Service<Uri> for Connector {
             machine::dial(at, preface).await.map(TokioIo::new)
         })
     }
+}
+
+/// The headers that name `browser` to the console, with what `vouch` says
+/// of it, in base64.
+fn vouched_browser(
+    vouch: &virtax_cluster::proof::Vouch,
+    browser: IpAddr,
+) -> (HeaderValue, HeaderValue) {
+    use base64::Engine as _;
+    let said = vouch.of(
+        &virtax_cluster::proof::Vouched::Browser(browser),
+        std::time::SystemTime::now(),
+    );
+    let said = base64::engine::general_purpose::STANDARD_NO_PAD.encode(said);
+    (
+        HeaderValue::from_str(&browser.to_string()).expect("an address is a header's value"),
+        HeaderValue::from_str(&said).expect("base64 is a header's value"),
+    )
 }

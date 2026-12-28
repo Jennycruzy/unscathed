@@ -30,6 +30,11 @@ impl Controls {
         }
     }
 
+    /// What this node says of a caller, when it has the cluster's node key.
+    pub fn vouch(&self) -> Option<&virtax_cluster::proof::Vouch> {
+        self.vouch.as_ref()
+    }
+
     /// These control nodes, told who a caller is by what `vouch` says of it.
     pub fn vouching(self, vouch: virtax_cluster::proof::Vouch) -> Self {
         Self {

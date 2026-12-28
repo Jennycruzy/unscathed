@@ -22,11 +22,23 @@ struct SignedIn {
     answer: String,
 }
 
-/// The browser asking, as the ingress node that carried its request names it:
-/// the last of X-Forwarded-For, which the ingress node writes itself.
-fn browser(headers: &HeaderMap) -> Option<std::net::IpAddr> {
-    let forwarded = headers.get("x-forwarded-for")?.to_str().ok()?;
-    forwarded.rsplit(',').next()?.trim().parse().ok()
+/// The browser asking, as the ingress node that carried its request names
+/// it, with what it says of it: handed on as it came, for control to judge.
+/// None when no ingress node named one, as for a request that reached the
+/// console by another way.
+fn browser(headers: &HeaderMap) -> Option<crate::api::Browser> {
+    let header = |name: &str| {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+            .ok()
+    };
+    Some(crate::api::Browser {
+        named: header(crate::api::BROWSER)?,
+        said: header(crate::api::BROWSER_VOUCH)?,
+    })
 }
 
 pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Response {

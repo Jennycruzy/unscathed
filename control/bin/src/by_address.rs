@@ -46,20 +46,18 @@ pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
 pub fn browser(
     metadata: &tonic::metadata::MetadataMap,
     vouch: &virtax_cluster::proof::Vouch,
-    now: std::time::SystemTime,
 ) -> Option<IpAddr> {
     use base64::Engine as _;
     let browser: IpAddr = metadata.get(BROWSER)?.to_str().ok()?.parse().ok()?;
     let said = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(metadata.get(BROWSER_VOUCH)?.as_bytes())
         .ok()?;
-    vouch
-        .holds(
-            &virtax_cluster::proof::Vouched::Browser(browser),
-            &said,
-            now,
-        )
-        .then_some(browser)
+    believed(
+        vouch,
+        &virtax_cluster::proof::Vouched::Browser(browser),
+        &said,
+    )
+    .then_some(browser)
 }
 
 /// The caller of `request` as it is counted: the browser a console vouched
@@ -74,11 +72,90 @@ pub fn caller<T>(
     carried: bool,
     node: impl Fn(IpAddr) -> bool,
 ) -> Option<Caller> {
-    if let Some(browser) = browser(request.metadata(), vouch, std::time::SystemTime::now()) {
+    if let Some(browser) = browser(request.metadata(), vouch) {
         return Some(Caller::of(browser));
     }
     let peer = request.remote_addr()?.ip().to_canonical();
     (carried && !node(peer)).then(|| Caller::of(peer))
+}
+
+/// The last time, in seconds since the epoch, that a node's clock off this
+/// one's was said, and a vouch no node made.
+static SAID_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAID_NOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often each of those is said at most, in seconds.
+const SAID_EVERY: u64 = 60;
+
+fn once_a_while(last: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let before = last.load(Ordering::Relaxed);
+    now.saturating_sub(before) >= SAID_EVERY
+        && last
+            .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Whether what a node said of `vouched` holds; when it does not, says why
+/// at warn, at most once a minute for each why: a node whose clock is off
+/// this one's, with how far, or a vouch that no node made for this.
+pub fn believed(
+    vouch: &virtax_cluster::proof::Vouch,
+    vouched: &virtax_cluster::proof::Vouched,
+    said: &[u8],
+) -> bool {
+    use virtax_cluster::proof::Judged;
+    match vouch.judge(vouched, said, std::time::SystemTime::now()) {
+        Judged::Holds => true,
+        Judged::Off { ahead } => {
+            if once_a_while(&SAID_OFF) {
+                tracing::warn!(
+                    ahead,
+                    within = virtax_cluster::proof::VOUCHED_WITHIN.as_secs(),
+                    "a node of the cluster vouches with its clock this many seconds off this node's: what it carries is not believed until the clocks agree"
+                );
+            }
+            false
+        }
+        Judged::Not => {
+            if once_a_while(&SAID_NOT) {
+                tracing::warn!(
+                    ?vouched,
+                    "a vouch that no node of the cluster made for this: forged, sent again, or the connection's ends changed on the way, as a NAT between the ingress node and this one changes them"
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Whether `address` is a node's that asks for others: a control node's or
+/// an ingress node's, as the configuration and the cluster name them. A
+/// worker asks for nobody: its machines reach the API under its address as
+/// anyone outside does, so it is counted as any caller.
+pub fn asks_for_others(
+    controls: &[virtax_cluster::Control],
+    state: &virtax_cluster::state::State,
+    address: IpAddr,
+) -> bool {
+    let controls = controls.iter().map(|control| control.at.as_str());
+    let ingresses = state
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            virtax_cluster::proto::learner::Kind::Ingress(ingress) => Some(ingress.at.as_str()),
+            virtax_cluster::proto::learner::Kind::Worker(_) => None,
+        });
+    let address = address.to_canonical();
+    controls.chain(ingresses).any(|at| {
+        at.parse::<std::net::SocketAddr>()
+            .map(|at| at.ip())
+            .or_else(|_| at.parse::<IpAddr>())
+            .is_ok_and(|at| at.to_canonical() == address)
+    })
 }
 
 #[derive(Default)]
@@ -329,5 +406,38 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_control_or_an_ingress_node_asks_for_others_and_a_worker_never() {
+        use virtax_cluster::proto::{Ingress, Learner, Member, Worker, learner};
+        let member = |kind| Member {
+            node: Some(Learner { kind: Some(kind) }),
+            ..Member::default()
+        };
+        let mut state = virtax_cluster::state::State::default();
+        let Ok(_) =
+            state.put::<virtax_cluster::state::Members>(member(learner::Kind::Ingress(Ingress {
+                name: "i1".to_owned(),
+                at: "198.51.100.2".to_owned(),
+            })));
+        let Ok(_) =
+            state.put::<virtax_cluster::state::Members>(member(learner::Kind::Worker(Worker {
+                name: "w1".to_owned(),
+                at: "198.51.100.3".to_owned(),
+            })));
+        let controls = [virtax_cluster::Control {
+            name: "ctl-0".to_owned().into(),
+            at: "198.51.100.1".to_owned().into(),
+        }];
+        let asks = |at: &str| asks_for_others(&controls, &state, at.parse().expect("an address"));
+        assert!(asks("198.51.100.1"), "a control node");
+        assert!(asks("198.51.100.2"), "an ingress node");
+        assert!(asks("::ffff:198.51.100.2"), "an ingress node, mapped");
+        assert!(
+            !asks("198.51.100.3"),
+            "a worker, whose machines call as anyone does"
+        );
+        assert!(!asks("203.0.113.9"), "anyone else");
     }
 }

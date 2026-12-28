@@ -406,6 +406,8 @@ async fn get(send: &mut SendRequest<Empty<Bytes>>, host: &str, path: &str) -> (S
     let request = Request::get(path)
         .header("host", host)
         .header("x-forwarded-for", "192.0.2.7")
+        .header("virtax-browser", "198.51.100.66")
+        .header("virtax-browser-vouch", "a caller's own")
         .body(Empty::new())
         .unwrap();
     send.ready().await.unwrap();
@@ -911,6 +913,32 @@ async fn the_clusters_own_names_reach_a_control_nodes_api_and_its_console() {
     assert!(lines.contains(&"x-forwarded-proto: https"), "{body}");
     let forwarded = format!("x-forwarded-for: 192.0.2.7, {caller}");
     assert!(lines.contains(&forwarded.as_str()), "{body}");
+    // The console is told the browser by this node alone, with what it says
+    // of it; what the caller sent of its own is not passed on.
+    let named = format!("virtax-browser: {caller}");
+    assert!(lines.contains(&named.as_str()), "{body}");
+    assert!(
+        !body.contains("198.51.100.66") && !body.contains("a caller's own"),
+        "{body}"
+    );
+    let said = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("virtax-browser-vouch: "))
+        .expect("the browser vouched for");
+    let said = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(said)
+            .unwrap()
+    };
+    let key: virtax_cluster::configuration::NodeKey = toml::Value::String("node key".to_owned())
+        .try_into()
+        .unwrap();
+    assert!(virtax_cluster::proof::Vouch::new(&key).holds(
+        &virtax_cluster::proof::Vouched::Browser(caller),
+        &said,
+        std::time::SystemTime::now()
+    ));
 
     let stream = tls(at, "console.example.test", &[]).await.unwrap();
     let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))

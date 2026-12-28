@@ -231,49 +231,38 @@ enum Shape {
 pub struct Api {
     pool: DescriptorPool,
     route: Route,
-    vouch: Option<virtax_cluster::proof::Vouch>,
 }
 
-/// The call's header that names the browser this console asks for.
+/// The header that names the browser a request came from, as the ingress
+/// node that carried it says; the console hands it on to control as it came.
 pub const BROWSER: &str = "virtax-browser";
 
-/// The call's header with what this console, a node of the cluster, says of
+/// The header with what that ingress node, a node of the cluster, says of
 /// [`BROWSER`], in base64: a control node believes the browser only by it.
 pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
+
+/// A browser as the ingress node named it: the two headers, as they came.
+pub struct Browser {
+    pub named: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    pub said: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
 
 impl Api {
     pub fn new(route: Route) -> Self {
         Self {
             pool: shape::pool().clone(),
             route,
-            vouch: None,
         }
     }
 
-    /// This API, asked for a browser with what `vouch` says of it.
-    pub fn vouching(self, vouch: Option<virtax_cluster::proof::Vouch>) -> Self {
-        Self { vouch, ..self }
-    }
-
-    /// As [`Api::call`], for `browser`: with no vouch of this console's own
-    /// the browser is not named.
+    /// As [`Api::call`], for the browser an ingress node named, if any.
     pub async fn call_for(
         &self,
         asked: Asked,
         proof: Option<&Token>,
-        browser: Option<std::net::IpAddr>,
+        browser: Option<Browser>,
     ) -> Result<DynamicMessage, Failure> {
-        let named = browser
-            .zip(self.vouch.as_ref())
-            .and_then(|(browser, vouch)| {
-                use base64::Engine as _;
-                let said = base64::engine::general_purpose::STANDARD_NO_PAD.encode(vouch.of(
-                    &virtax_cluster::proof::Vouched::Browser(browser),
-                    std::time::SystemTime::now(),
-                ));
-                Some((browser.to_string().parse().ok()?, said.parse().ok()?))
-            });
-        self.called(asked, proof, named).await
+        self.called(asked, proof, browser).await
     }
 
     pub async fn ask(&self, asked: Asked, proof: Option<&Token>) -> Result<Value, Failure> {
@@ -293,10 +282,7 @@ impl Api {
         &self,
         asked: Asked,
         proof: Option<&Token>,
-        browser: Option<(
-            tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
-            tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
-        )>,
+        browser: Option<Browser>,
     ) -> Result<DynamicMessage, Failure> {
         let method = self.method(&asked)?;
         if let Shape::Stream = shape(&method) {
@@ -311,8 +297,8 @@ impl Api {
         let mut grpc = self.ready().await?;
         let mut request = Request::new(request);
         prove(&mut request, proof)?;
-        if let Some((browser, said)) = browser {
-            request.metadata_mut().insert(BROWSER, browser);
+        if let Some(Browser { named, said }) = browser {
+            request.metadata_mut().insert(BROWSER, named);
             request.metadata_mut().insert(BROWSER_VOUCH, said);
         }
         {

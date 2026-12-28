@@ -25,6 +25,10 @@ pub const VOUCHED: u8 = 0xE0;
 /// How long a connection has to give its header in full.
 const HEADER_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long a header's body may say it is: a node's own is under 100 bytes,
+/// and nothing longer is waited for or kept.
+const HEADER_LONGEST: usize = 512;
+
 /// What a header names, and the connection it came on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Named {
@@ -151,6 +155,9 @@ async fn header(stream: &mut TcpStream) -> io::Result<(SocketAddr, SocketAddr, O
         return Err(refused("not a PROXY v2 header that proxies"));
     }
     let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+    if length > HEADER_LONGEST {
+        return Err(refused("a header longer than a node's"));
+    }
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await?;
     let (caller, called, mut fields) = match rest[1] {
@@ -344,6 +351,10 @@ mod tests {
             header_of(caller, &[(VOUCHED, b"203.0.113.10:50000")]),
             header_of(caller, &[(VOUCHED, b"203.0.113.9:50001")]),
             header_of(caller, &[(VOUCHED, b"203.0.113.9:50000")])[..20].to_vec(),
+            header_of(
+                caller,
+                &[(0x04, &[0; 600]), (VOUCHED, b"203.0.113.9:50000")],
+            ),
         ] {
             assert!(taken(header).await.is_err());
         }

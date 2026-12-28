@@ -159,26 +159,8 @@ impl Api {
         let state = self.state();
         let common = self.cluster.common();
         let vouch = virtax_cluster::proof::Vouch::new(&common.node_key);
-        let node = |address: IpAddr| {
-            let controls = common.controls.iter().map(|control| control.at.as_str());
-            let members = state
-                .table::<virtax_cluster::state::Members>()
-                .in_order()
-                .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                    virtax_cluster::proto::learner::Kind::Ingress(ingress) => {
-                        Some(ingress.at.as_str())
-                    }
-                    virtax_cluster::proto::learner::Kind::Worker(worker) => {
-                        Some(worker.at.as_str())
-                    }
-                });
-            controls.chain(members).any(|at| {
-                at.parse::<std::net::SocketAddr>()
-                    .map(|at| at.ip())
-                    .or_else(|_| at.parse::<IpAddr>())
-                    .is_ok_and(|at| at.to_canonical() == address)
-            })
-        };
+        let node =
+            |address: IpAddr| crate::by_address::asks_for_others(&common.controls, &state, address);
         let carried = virtax_cluster::rules::fourteenth(&state);
         let Some(caller) = crate::by_address::caller(request, &vouch, carried, node) else {
             return Ok(None);
