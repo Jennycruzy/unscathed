@@ -27,7 +27,11 @@ pub(super) struct Found {
     pub device: libc::dev_t,
     pub inode: libc::ino_t,
     /// The mount it is seen through (`STATX_MNT_ID`): a bind of the same
-    /// file system has the same device but a mount of its own.
+    /// file system has the same device but a mount of its own. Such an id
+    /// is given again only after its mount is gone, and every compare here
+    /// is with the mount of a directory the worker holds open, which is not
+    /// gone while it is held: an id equal to it is that mount, so
+    /// `STATX_MNT_ID_UNIQUE` (6.8 on) would tell nothing more.
     pub mount: u64,
 }
 
@@ -184,11 +188,10 @@ impl Held {
         }
         let mount = self.found()?.mount;
         if found.mount != mount {
-            tracing::warn!(
-                entry = %self.path.join(entry).display(),
-                "a mount where the worker removes a host service's tree is left as it is"
+            bail!(
+                "{} is a mount: it is left as it is",
+                self.path.join(entry).display()
             );
-            return Ok(());
         }
         let Some(top) = opened_as(self.fd(), entry, &found)? else {
             bail!(
@@ -225,11 +228,18 @@ impl Held {
                         done.again = true;
                         done.changed = false;
                         done.read_all = false;
+                        // What is left is counted on the last read alone.
+                        done.left = 0;
                         stack.push(done);
                         continue;
                     }
                 }
-                left += 1;
+                // Left: what its last read left, and the directory itself.
+                left += done.left;
+                match stack.last_mut() {
+                    Some(level) => level.left += 1,
+                    None => left += 1,
+                }
                 continue;
             };
             let fd = level.fd.as_raw_fd();
@@ -238,7 +248,7 @@ impl Held {
             };
             if !found.is_dir() {
                 if unlink_at(fd, &name, 0).is_err() {
-                    left += 1;
+                    level.left += 1;
                 }
                 continue;
             }
@@ -247,20 +257,30 @@ impl Held {
                     entry = %self.walked(&stack, &name).display(),
                     "a mount where the worker removes a host service's tree is left as it is"
                 );
-                left += 1;
+                if let Some(level) = stack.last_mut() {
+                    level.left += 1;
+                }
                 continue;
             }
             if stack.len() >= DEEPEST {
                 let top = stack[0].fd.as_raw_fd();
                 match move_up(fd, &name, top, &mut aside) {
                     Ok(()) => stack[0].changed = true,
-                    Err(_) => left += 1,
+                    Err(_) => {
+                        if let Some(level) = stack.last_mut() {
+                            level.left += 1;
+                        }
+                    }
                 }
                 continue;
             }
             match opened_as(fd, &name, &found)? {
                 Some(below) => stack.push(Level::new(below, name)),
-                None => left += 1,
+                None => {
+                    if let Some(level) = stack.last_mut() {
+                        level.left += 1;
+                    }
+                }
             }
         }
         if out_of_time {
@@ -649,6 +669,10 @@ impl Held {
 /// order of the removal's own; a deeper cap holds more for nothing.
 const DEEPEST: usize = 64;
 
+/// What the names directories found too deep are moved up under begin with:
+/// `.virtax-removing.N`.
+pub(super) const REMOVING_PREFIX: &str = ".virtax-removing";
+
 /// How long one removal goes on at most. A million levels take 13 s here;
 /// a tree that takes longer is left part removed, with the error, and the
 /// next removal of it goes on from there.
@@ -669,6 +693,8 @@ struct Level {
     again: bool,
     /// Something was moved into it since it was last read from the start.
     changed: bool,
+    /// The names its read through so far could not remove.
+    left: usize,
 }
 
 impl Level {
@@ -680,6 +706,7 @@ impl Level {
             read_all: false,
             again: false,
             changed: false,
+            left: 0,
         }
     }
 }
@@ -844,7 +871,7 @@ fn move_up(
     top: RawFd,
     aside: &mut u64,
 ) -> std::io::Result<()> {
-    move_as(from, entry, top, ".virtax-removing", aside)
+    move_as(from, entry, top, REMOVING_PREFIX, aside)
 }
 
 /// Moves `entry` of `from` into `to` as `<prefix>.N`, the first N from

@@ -1834,8 +1834,10 @@ async fn as_root_files_are_replaced_whole_though_those_before_cannot_be_removed(
     assert!(mount.success());
     *trial.fake.digest.lock().unwrap() = "sha256:abc2".to_owned();
     let again = hosts.prepare(&service);
-    let replaced = directory.join(".files.replaced");
-    let aside = replaced.join("mounted").is_dir();
+    // What the change's end cannot remove leaves the name `.files.replaced`
+    // at once: the name means only "set aside between the two renames".
+    let aside = directory.join(".files.replaced.1/mounted").is_dir();
+    let named = directory.join(".files.replaced").exists();
     let new_files = fs::read_to_string(directory.join("files/bin/serve"));
     let digest = fs::read_to_string(directory.join(DIGEST));
     let stray = directory.join("files/mounted").exists();
@@ -1845,25 +1847,42 @@ async fn as_root_files_are_replaced_whole_though_those_before_cannot_be_removed(
     let again = again.unwrap();
     kill(again.process.pid());
     let _ = fs::remove_file(trial.place.path().join("pids/echo"));
-    // What cannot be removed stops no later image change: it is moved aside.
+    // What cannot be removed stops no later image change.
     *trial.fake.digest.lock().unwrap() = "sha256:abc3".to_owned();
     let third = hosts.prepare(&service);
     if let Ok(third) = &third {
         kill(third.process.pid());
     }
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
     let digest_after = fs::read_to_string(directory.join(DIGEST));
-    let moved = directory.join(".files.replaced.1/mounted").is_dir();
+    let still = directory.join(".files.replaced.1/mounted").is_dir();
+    // Files removed by hand to have them fetched again, the image the same:
+    // fetched anew, and the older image's tree aside is never put back.
+    let pulls = trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst);
+    fs::remove_dir_all(directory.join("files")).unwrap();
+    let fourth = hosts.prepare(&service);
+    if let Ok(fourth) = &fourth {
+        kill(fourth.process.pid());
+    }
+    let fetched = trial.fake.pulls.load(std::sync::atomic::Ordering::SeqCst) - pulls;
+    let fourth_files = fs::read_to_string(directory.join("files/bin/serve"));
+    let put_back = directory.join("files/mounted").exists();
     unmount_below(&directory);
     third.unwrap();
+    fourth.unwrap();
     assert!(aside, "what could not be removed is left aside");
+    assert!(!named, "and not under the name of a change cut short");
     assert_eq!(new_files.unwrap(), SERVE);
     assert_eq!(digest.unwrap(), "sha256:abc2");
     assert!(!stray, "the files in place are the new image's alone");
     assert_eq!(digest_after.unwrap(), "sha256:abc3");
     assert!(
-        moved,
-        "the aside that cannot be removed is moved out of the way"
+        still,
+        "the aside that cannot be removed stays out of the way"
     );
+    assert_eq!(fetched, 1, "the files are fetched anew");
+    assert_eq!(fourth_files.unwrap(), SERVE);
+    assert!(!put_back, "the older image's tree is not put back");
 }
 
 /// Unmounts, lazily, every mount below `directory`, deepest first.
@@ -2026,4 +2045,56 @@ async fn as_root_a_tree_wide_and_deep_is_removed_whole() {
     }
     assert!(!directory.exists(), "removed whole");
     without.cancel();
+}
+
+/// What a removal cut short moved up into a service's directory, as one
+/// dropped and listed again before it was removed whole, goes at the
+/// service's next start.
+#[tokio::test]
+async fn what_a_removal_cut_short_left_goes_at_the_next_start() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let service = trial.service("");
+    let hosts = trial.hosts();
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let directory = trial.directory();
+    fs::create_dir_all(directory.join(".virtax-removing.7/a/b")).unwrap();
+    fs::write(directory.join(".virtax-removing.7/a/b/f"), "x").unwrap();
+    let again = hosts.prepare(&service).unwrap();
+    kill(again.process.pid());
+    assert!(!directory.join(".virtax-removing.7").exists());
+}
+
+/// What a removal could not remove is counted once a name, however often
+/// the top was read again; and a name that is itself a mount is left, in
+/// an error that says so.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_what_is_left_is_counted_once_a_name_and_a_mount_is_said_left() {
+    let place = tempfile::tempdir().unwrap();
+    let top = place.path().join("t");
+    let mounted = top.join("m");
+    fs::create_dir_all(&mounted).unwrap();
+    // Deep enough to be moved up into the top, so that it is read again.
+    chain(&top, 300);
+    let mount = Command::new("mount")
+        .args(["-t", "tmpfs", "tmpfs"])
+        .arg(&mounted)
+        .status()
+        .unwrap();
+    assert!(mount.success());
+    let held = Held::open(place.path()).unwrap();
+    let whole = held.remove_tree("t".as_ref());
+    let itself = Held::open(&top).unwrap().remove_tree("m".as_ref());
+    let _ = Command::new("umount").arg(&mounted).status();
+    let whole = format!("{:#}", whole.unwrap_err());
+    let itself = format!("{:#}", itself.unwrap_err());
+    assert!(whole.ends_with(": 2 names are left"), "{whole}");
+    assert!(
+        itself.ends_with("is a mount: it is left as it is"),
+        "{itself}"
+    );
+    assert!(!top.join("a").exists(), "the rest is removed");
 }

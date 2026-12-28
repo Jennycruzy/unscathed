@@ -43,6 +43,9 @@ const MAKING: &str = ".files.making";
 /// name, before the new ones are renamed in and they are removed: files/
 /// is always one image's whole files, or not there.
 const REPLACED: &str = ".files.replaced";
+/// The names a removal of the worker's moves directories it found too deep
+/// up under, in the tree's top.
+const REMOVING: &str = ".virtax-removing.";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const WATCH: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -196,6 +199,18 @@ fn layout(place: &Place, user: Option<(u32, u32)>) -> anyhow::Result<Held> {
         .is_some_and(|found| !(found.is_dir() && found.uid == uid))
     {
         directory.remove(MAKING)?;
+    }
+    // What a removal cut short moved up here, as the directory of a service
+    // dropped and listed again before it was removed whole, goes now.
+    for name in directory.names()? {
+        if name.to_str().is_some_and(|name| name.starts_with(REMOVING))
+            && let Err(error) = directory.remove_tree(&name)
+        {
+            tracing::warn!(
+                directory = %place.directory.display(),
+                "what a removal cut short left is removed at the next start: {error:#}"
+            );
+        }
     }
     // A stop between the two renames of an image change leaves the files
     // before set aside and none in place, and DIGEST and SAYS still theirs:
@@ -1059,6 +1074,9 @@ fn keep_files(
     durable::rename_kept(steps, &making, &files)?;
     if let Err(error) = directory.remove_tree(REPLACED.as_ref()) {
         tracing::warn!(service = %service.name, "the files replaced are removed at the next image change: {error:#}");
+        // At once out of the name, which means only "set aside between the
+        // two renames": what is left of an older image is never put back.
+        directory.move_aside(REPLACED.as_ref(), REPLACED)?;
     }
     // Empty now; one left by a stop here is removed at the next unpack.
     let _ = fs::remove_dir(&aside);
