@@ -359,30 +359,26 @@ fn a_raise_into_the_fourteenth_waits_while_a_live_node_that_is_no_member_holds_a
         )]),
         "only the one that is no member"
     );
+    assert_eq!(super::raise_to(&state, Some(14), &live), None, "held back");
     assert_eq!(
-        super::raise_to(&state, Some(14), &held_back_by(&live)),
-        None,
-        "held back"
-    );
-    assert_eq!(
-        super::raise_to(&holding(12), Some(13), &held_back_by(&live)),
+        super::raise_to(&holding(12), Some(13), &live),
         Some(13),
         "a raise below the fourteenth is not held back"
     );
     let silent = super::live_holders(&state, &seen(120), now, within);
     assert!(silent.is_empty(), "{silent:?}");
     assert_eq!(
-        super::raise_to(&state, Some(14), &held_back_by(&silent)),
+        super::raise_to(&state, Some(14), &silent),
         Some(14),
         "a silent holder does not hold the raise back: the raise frees it"
     );
     assert_eq!(
-        super::raise_to(&holding(14), Some(15), &held_back_by(&live)),
+        super::raise_to(&holding(14), Some(15), &live),
         Some(15),
         "past the fourteenth, nothing is freed by a raise"
     );
     assert_eq!(
-        super::raise_to(&holding(12), Some(15), &held_back_by(&live)),
+        super::raise_to(&holding(12), Some(15), &live),
         None,
         "a raise from below the fourteenth to past it is held back too"
     );
@@ -405,10 +401,7 @@ fn a_raise_into_the_fourteenth_waits_while_a_live_node_that_is_no_member_holds_a
         Some(&vec![String::from("198.51.100.53")]),
         "a node that answers DNS at an address no range has holds it too"
     );
-    assert_eq!(
-        super::raise_to(&listening, Some(14), &held_back_by(&live_listener)),
-        None
-    );
+    assert_eq!(super::raise_to(&listening, Some(14), &live_listener), None);
     assert_eq!(
         super::holders_no_member(&state),
         std::collections::BTreeMap::from([(
@@ -453,7 +446,7 @@ fn a_raise_into_the_fourteenth_waits_to_hear_every_node_and_starts_again_once_he
             true,
             &state,
             Some(14),
-            &held_back_by(holders),
+            holders,
             now,
             Duration::ZERO,
             heard,
@@ -480,7 +473,7 @@ fn a_raise_into_the_fourteenth_waits_to_hear_every_node_and_starts_again_once_he
         true,
         &below,
         Some(13),
-        &held_back_by(&live),
+        &live,
         at(0),
         Duration::ZERO,
         heard,
@@ -489,77 +482,5 @@ fn a_raise_into_the_fourteenth_waits_to_hear_every_node_and_starts_again_once_he
         raised,
         Some(13),
         "a raise below the fourteenth waits as before"
-    );
-}
-
-/// What holds a raise back when only `holders` do.
-fn held_back_by(holders: &std::collections::BTreeMap<String, Vec<String>>) -> super::HeldBack {
-    super::HeldBack {
-        holders: holders.clone(),
-        translated: std::collections::BTreeMap::new(),
-    }
-}
-
-/// From the fourteenth rules the leader does not raise into them while an
-/// ingress node's calls arrive from another address than the one it says
-/// it sends them from: a translation between them would close every copied
-/// connection. One that sends from another of its own addresses than its
-/// `at`, which is what arrives, is not held; nor one that says nothing.
-#[test]
-fn a_raise_into_the_fourteenth_waits_while_an_ingress_node_s_calls_are_translated() {
-    use virtax_cluster::proposer::Reach;
-    let now = Instant::now();
-    let within = Duration::from_secs(60);
-    let state = holding(13);
-    let reach = |sent_from: Option<&str>, arrived: &str| Reach {
-        sent_from: sent_from.map(|said| said.parse().expect("an address")),
-        arrived: arrived.parse().expect("an address"),
-        at: now,
-    };
-    let reached = std::collections::BTreeMap::from([(
-        String::from("ingress-0"),
-        reach(Some("203.0.113.4"), "10.0.0.5"),
-    )]);
-    let translated = super::translated(&state, &reached, now, within);
-    assert_eq!(
-        translated.get("ingress-0"),
-        Some(&super::Translated {
-            sent_from: "203.0.113.4".parse().expect("an address"),
-            arrived: "10.0.0.5".parse().expect("an address"),
-        })
-    );
-    let held = super::HeldBack {
-        holders: std::collections::BTreeMap::new(),
-        translated,
-    };
-    assert_eq!(super::raise_to(&state, Some(14), &held), None, "held back");
-    assert_eq!(
-        super::raise_to(&holding(12), Some(13), &held),
-        Some(13),
-        "a raise below the fourteenth is not held back"
-    );
-    for (sent_from, why) in [
-        (Some("10.0.0.5"), "multi-homed: it sends from what arrives"),
-        (None, "a build that does not say"),
-    ] {
-        let reached = std::collections::BTreeMap::from([(
-            String::from("ingress-0"),
-            reach(sent_from, "10.0.0.5"),
-        )]);
-        assert!(
-            super::translated(&state, &reached, now, within).is_empty(),
-            "{why}"
-        );
-    }
-    let stale = std::collections::BTreeMap::from([(
-        String::from("ingress-0"),
-        Reach {
-            at: now - Duration::from_secs(120),
-            ..reach(Some("203.0.113.4"), "10.0.0.5")
-        },
-    )]);
-    assert!(
-        super::translated(&state, &stale, now, within).is_empty(),
-        "not heard within the window"
     );
 }

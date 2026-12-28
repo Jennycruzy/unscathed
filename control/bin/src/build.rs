@@ -206,96 +206,27 @@ pub fn holders_no_member(state: &State) -> BTreeMap<String, Vec<String>> {
     holders
 }
 
-/// What holds a raise into the fourteenth rules back: the live holders that
-/// are no members ([`live_holders`]), and the ingress nodes whose calls are
-/// translated on their way ([`translated`]).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct HeldBack {
-    pub holders: BTreeMap<String, Vec<String>>,
-    pub translated: BTreeMap<String, Translated>,
-}
-
-impl HeldBack {
-    pub fn is_empty(&self) -> bool {
-        self.holders.is_empty() && self.translated.is_empty()
-    }
-}
-
-/// An ingress node's call that arrives from another address than the one
-/// it says it sent it from: something between it and the control node
-/// translates the address, and from the fourteenth rules every API
-/// connection it copies would be closed, its vouch bound to the ends it sees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Translated {
-    pub sent_from: std::net::IpAddr,
-    pub arrived: std::net::IpAddr,
-}
-
-/// The ingress members whose `here`, heard within `within` of `now`, arrived
-/// from another address than the one it says it sent it from. An ingress
-/// node that says nothing of it (of a build before this one) is not judged;
-/// one that sends from another of its own addresses than its `at` is not
-/// held, since that address is what arrives.
-pub fn translated(
-    state: &State,
-    reached: &BTreeMap<String, virtax_cluster::proposer::Reach>,
-    now: Instant,
-    within: Duration,
-) -> BTreeMap<String, Translated> {
-    state
-        .table::<Members>()
-        .in_order()
-        .filter(|member| {
-            matches!(
-                member.node.as_ref().and_then(|node| node.kind.as_ref()),
-                Some(virtax_cluster::proto::learner::Kind::Ingress(_))
-            )
-        })
-        .filter_map(|member| {
-            let name = virtax_cluster::state::member_name(member)?;
-            let reach = reached.get(name)?;
-            let sent_from = reach.sent_from?;
-            (now.saturating_duration_since(reach.at) <= within && sent_from != reach.arrived).then(
-                || {
-                    (
-                        String::from(name),
-                        Translated {
-                            sent_from,
-                            arrived: reach.arrived,
-                        },
-                    )
-                },
-            )
-        })
-        .collect()
-}
-
 /// The rules the leader raises to: `to`, unless it raises into the fourteenth
-/// rules while something holds it back ([`HeldBack`]).
-pub fn raise_to(state: &State, to: Option<u32>, held: &HeldBack) -> Option<u32> {
+/// rules while `holders` (as [`live_holders`] finds them) hold addresses.
+pub fn raise_to(
+    state: &State,
+    to: Option<u32>,
+    holders: &BTreeMap<String, Vec<String>>,
+) -> Option<u32> {
     let into_the_fourteenth = to.is_some_and(|to| into_the_fourteenth(state, to));
-    to.filter(|_| !into_the_fourteenth || held.is_empty())
+    to.filter(|_| !into_the_fourteenth || holders.is_empty())
 }
 
-/// What holds a raise of `cluster`'s state into the fourteenth rules back,
-/// from what the cluster has seen and where its calls came from.
-pub(crate) fn holders_of(cluster: &Cluster, state: &State) -> HeldBack {
+/// The live holders of `cluster`'s state that are no members, as
+/// [`live_holders`] finds them from what the cluster has seen.
+pub(crate) fn holders_of(cluster: &Cluster, state: &State) -> BTreeMap<String, Vec<String>> {
     let seen = cluster
         .seen()
         .lock()
         .map(|seen| seen.clone())
         .unwrap_or_default();
-    let reached = cluster
-        .reached()
-        .lock()
-        .map(|reached| reached.clone())
-        .unwrap_or_default();
     let within = heard_within(Duration::from_secs(cluster.common().dead_after.0));
-    let now = Instant::now();
-    HeldBack {
-        holders: live_holders(state, &seen, now, within),
-        translated: translated(state, &reached, now, within),
-    }
+    live_holders(state, &seen, Instant::now(), within)
 }
 
 /// How often an ingress node says `here` (the ingress's `report::EVERY`).
@@ -341,7 +272,7 @@ pub fn look(
     leading: bool,
     state: &State,
     raisable: Option<u32>,
-    holders: &HeldBack,
+    holders: &BTreeMap<String, Vec<String>>,
     now: (Instant, SystemTime),
     after: Duration,
     heard: Duration,
@@ -356,23 +287,12 @@ pub fn look(
 /// back, in the words of [`virtax_cluster::proposer::NOT_A_MEMBER`]: once when
 /// it starts, and once every [`virtax_cluster::proposer::SAID_AGAIN`] while it
 /// does.
-fn say_holders(said: &mut BTreeMap<String, Instant>, held: &HeldBack, now: Instant) {
-    let holders = &held.holders;
-    said.retain(|node, _| holders.contains_key(node) || held.translated.contains_key(node));
-    for (node, translated) in &held.translated {
-        if said.get(node).is_some_and(|at| {
-            now.saturating_duration_since(*at) < virtax_cluster::proposer::SAID_AGAIN
-        }) {
-            continue;
-        }
-        tracing::warn!(
-            node,
-            sent_from = %translated.sent_from,
-            arrived = %translated.arrived,
-            "the raise to rules 14 waits: this ingress node's calls reach the control nodes from another address than the one it sends them from: an address translation between them closes every copied connection from rules 14"
-        );
-        said.insert(node.clone(), now);
-    }
+fn say_holders(
+    said: &mut BTreeMap<String, Instant>,
+    holders: &BTreeMap<String, Vec<String>>,
+    now: Instant,
+) {
+    said.retain(|node, _| holders.contains_key(node));
     for (node, addresses) in holders {
         if said.get(node).is_some_and(|at| {
             now.saturating_duration_since(*at) < virtax_cluster::proposer::SAID_AGAIN
@@ -483,7 +403,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             .flatten();
         let holders = match to {
             Some(_) => holders_of(&api.cluster, &state),
-            None => HeldBack::default(),
+            None => BTreeMap::new(),
         };
         let held_back = to.is_some() && raise_to(&state, to, &holders).is_none();
         match held_back {

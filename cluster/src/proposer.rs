@@ -600,18 +600,6 @@ pub const SAID_AGAIN: std::time::Duration = std::time::Duration::from_secs(3600)
 
 pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
-
-/// Where a node's calls last came from: the address it says it sent them
-/// from, the address they arrived from here, and when.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Reach {
-    pub sent_from: Option<std::net::IpAddr>,
-    pub arrived: std::net::IpAddr,
-    pub at: std::time::Instant,
-}
-
-/// [`Reach`] of each node that says `here`, by name.
-pub type Reached = Arc<Mutex<BTreeMap<String, Reach>>>;
 /// What holds each node up, as it last said, by name.
 pub type Helds = Arc<Mutex<BTreeMap<String, String>>>;
 /// What each node, member or not yet, last said its build applies, by name.
@@ -623,7 +611,6 @@ pub struct Nodes {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
-    reached: Reached,
     helds: Helds,
     said: Said,
     has_heard: HasHeard,
@@ -1625,26 +1612,8 @@ impl nodes_server::Nodes for Nodes {
     }
 
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
-        let arrived = request.remote_addr().map(|at| at.ip().to_canonical());
         let request = request.into_inner();
         self.saw(&request.from);
-        if let Some(arrived) = arrived {
-            let sent_from = request
-                .sent_from
-                .as_deref()
-                .and_then(|said| said.parse::<std::net::IpAddr>().ok())
-                .map(|said| said.to_canonical());
-            if let Ok(mut reached) = self.reached.lock() {
-                reached.insert(
-                    request.from.clone(),
-                    Reach {
-                        sent_from,
-                        arrived,
-                        at: std::time::Instant::now(),
-                    },
-                );
-            }
-        }
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
         self.told_has(&request.from, request.has.as_ref());
@@ -1694,7 +1663,6 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         proposer: Arc::clone(&cluster.proposer),
         usage: Arc::clone(&cluster.usage),
         seen: Arc::clone(&cluster.seen),
-        reached: Arc::clone(&cluster.reached),
         helds: Arc::clone(&cluster.helds),
         said: Arc::clone(&cluster.said),
         has_heard: Arc::clone(&cluster.has_heard),

@@ -334,7 +334,7 @@ impl Service for Api {
         let raise = match raise {
             Some(mut raise) => {
                 if crate::build::raise_to(&state, Some(raise.to), &holders).is_none() {
-                    raise.waits_for.extend(named(holders.holders));
+                    raise.waits_for.extend(named(holders));
                 }
                 Some(raise)
             }
@@ -342,7 +342,7 @@ impl Service for Api {
                 .filter(|to| crate::build::raise_to(&state, Some(*to), &holders).is_none())
                 .map(|to| Raise {
                     to,
-                    waits_for: named(holders.holders),
+                    waits_for: named(holders),
                     due: None,
                 }),
         };

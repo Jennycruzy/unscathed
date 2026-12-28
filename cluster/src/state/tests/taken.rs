@@ -174,11 +174,6 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
 /// spec's rules-5 passage says, and are not read here.
 const ORDER_FREE: &[(&str, &str, &str)] = &[
     (
-        "control/bin/src/build.rs",
-        "translated",
-        "collects the ingress members whose calls are translated into a map by name",
-    ),
-    (
         "control/bin/src/network.rs",
         "seen",
         "counts the sessions up and named over every worker's endpoint",

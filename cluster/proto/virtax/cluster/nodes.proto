@@ -184,10 +184,6 @@ message HereRequest {
   optional Sized size = 6;
   // What the ingress node's host has; a leader of rules 8 keeps it.
   optional virtax.machine.Has has = 7;
-  // The address the ingress node sends its calls to this control node from,
-  // as its own host routes them: what a control node of rules 14 compares
-  // with the address the call arrives from, before the raise into them.
-  optional string sent_from = 8;
 }
 
 message HereAnswer {}
