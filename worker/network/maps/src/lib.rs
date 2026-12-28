@@ -249,6 +249,25 @@ pub struct Pointed {
     pub _pad: [u8; 3],
 }
 
+/// What an entry of [`names::OWN_OPENED`] knows of its connection, in the
+/// two low bits of its value; the rest is the time it was last known at.
+pub mod own {
+    /// Open: the machine sent more than its opening, so it was answered.
+    pub const OPEN: u64 = 0;
+    /// The machine sent its opening, at the time kept, and no more since as
+    /// far as this entry knows: the record of openings tells the worker
+    /// whether it did.
+    pub const OPENING: u64 = 1;
+    /// The machine sent its FIN.
+    pub const CLOSING: u64 = 2;
+    pub const STATE: u64 = 3;
+
+    /// The value for `state` at `now`.
+    pub const fn value(now: u64, state: u64) -> u64 {
+        (now & !STATE) | state
+    }
+}
+
 /// A port of a machine some public port points at, whatever the public
 /// address and port: what a machine sends from it on a flow it did not open
 /// is an answer to a caller of that port.
@@ -467,6 +486,12 @@ pub mod names {
     pub const POINTED: &str = "VIRTAX_POINTED";
     pub const PUBLISHED: &str = "VIRTAX_PUBLISHED";
     pub const OWN_OPENED: &str = "VIRTAX_OWN_OPENED";
+    /// On a worker: how many of [`OWN_OPENED`] each machine has, as its
+    /// programs count them and the worker counts them again.
+    pub const OWN_COUNT: &str = "VIRTAX_OWN_COUNT";
+    /// On a worker: the machines refused a noting in [`OWN_OPENED`], and
+    /// when last: for them the guard drops nothing.
+    pub const OWN_REFUSED: &str = "VIRTAX_OWN_REFUSED";
     /// On a worker: the blocks of the ranges of its own configuration whose
     /// answers leave from the workers; no answer leaves under another.
     pub const ANSWERED_FROM: &str = "VIRTAX_ANSWERED_FROM";
@@ -489,7 +514,10 @@ pub mod most {
     pub const PORTS: u32 = 65_536;
     pub const FLOWS: u32 = 262_144;
     pub const POINTED: u32 = 262_144;
-    pub const OWN_OPENED: u32 = 65_536;
+    pub const OWN_OPENED: u32 = 262_144;
+    /// How many of [`OWN_OPENED`] one machine may have: no machine takes the
+    /// record from the others.
+    pub const OWN_SHARE: u64 = 8_192;
     pub const DIRECTLY: u32 = 16_384;
     pub const LEFT: u32 = 65_536;
     pub const BY_NODES: u32 = 1_048_576;

@@ -12,7 +12,8 @@ use tempfile::TempDir;
 use virtax_network_maps::{
     Address, Block, Config, Egress, Fabric, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS,
     MOST_RULES, MOST_SPANS, Net, PortSpan, Published, Range, Rule, Scoped, SingleNodeConfig, Tap,
-    Trace, flags, hardware, host, names, node, place, protocol, reason, scope, verdict, wrapped,
+    Trace, flags, hardware, host, names, node, own, place, protocol, reason, scope, verdict,
+    wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -4412,6 +4413,30 @@ impl Kernel {
             .is_ok()
     }
 
+    fn own_value(&mut self, key: &FlowKey) -> Option<u64> {
+        self.hash::<FlowKey, u64>(names::OWN_OPENED)
+            .get(key, 0)
+            .ok()
+    }
+
+    fn own_count(&mut self, machine: Address) -> u64 {
+        self.hash::<Address, u64>(names::OWN_COUNT)
+            .get(&machine, 0)
+            .unwrap_or(0)
+    }
+
+    fn set_own_count(&mut self, machine: Address, count: u64) {
+        self.hash::<Address, u64>(names::OWN_COUNT)
+            .insert(&machine, &count, 0)
+            .expect("a count");
+    }
+
+    fn refused(&mut self, machine: Address) -> bool {
+        self.hash::<Address, u64>(names::OWN_REFUSED)
+            .get(&machine, 0)
+            .is_ok()
+    }
+
     fn opened_flow(&mut self, key: &FlowKey) -> bool {
         self.hash::<FlowKey, u64>(names::OPENED).get(key, 0).is_ok()
     }
@@ -4630,6 +4655,19 @@ fn what_the_guard_costs_a_segment_out() {
     let opening = from_machine(SENDER, OUTSIDE, protocol::TCP, &tcp(40000, 443));
     let opens = kernel.timed(Program::AtTheMachine, &opening, &machine, RUNS);
     eprintln!("COSTS out, an opening: {opens} ns");
+    let inbound = frame(
+        hardware(SENDER),
+        hardware(GATEWAY),
+        ETHERNET_IPV4,
+        &ipv4(
+            OUTSIDE,
+            SENDER,
+            protocol::TCP,
+            &tcp_flagged(443, 40000, ACK),
+        ),
+    );
+    let host = kernel.timed(Program::FromThisHost, &inbound, &SkBuff::default(), RUNS);
+    eprintln!("COSTS in, from this host to the machine: {host} ns");
     let noted = kernel.timed(Program::AtTheMachine, &own, &machine, RUNS);
     eprintln!("COSTS out, own connection noted: {noted} ns");
     let forgotten = from_machine(
@@ -4655,4 +4693,96 @@ fn segment_in(caller: Address, port: u16, flags: u8) -> Vec<u8> {
             &tcp_flagged(port, PUBLISHED_PORT, flags),
         ),
     )
+}
+
+fn from_the_published_port(flags: u8) -> Vec<u8> {
+    from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 443, flags),
+    )
+}
+
+/// A connection a machine opens from a published port is noted as opening,
+/// closing once the machine sends its FIN, and gone at its reset, its
+/// machine's count with it.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_a_machine_opens_from_a_published_port_is_followed_to_its_end() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    let flow = sent_flow(SENDER, PUBLISHED_PORT, OUTSIDE, 443, protocol::TCP);
+    let state = |kernel: &mut Kernel| kernel.own_value(&flow).map(|value| value & own::STATE);
+    into_the_host(&kernel.sent_by_the_machine(&from_the_published_port(SYN)));
+    assert_eq!(state(&mut kernel), Some(own::OPENING));
+    assert_eq!(kernel.own_count(SENDER), 1);
+    into_the_host(&kernel.sent_by_the_machine(&from_the_published_port(ACK)));
+    into_the_host(&kernel.sent_by_the_machine(&from_the_published_port(ACK | FIN)));
+    assert_eq!(state(&mut kernel), Some(own::CLOSING), "the machine's FIN");
+    into_the_host(&kernel.sent_by_the_machine(&from_the_published_port(RST)));
+    assert_eq!(state(&mut kernel), None, "its reset");
+    assert_eq!(kernel.own_count(SENDER), 0);
+}
+
+/// A machine whose share of the record is used up, or that finds the record
+/// full, opens from its published port all the same, and what it sends after
+/// is never dropped as a caller's, its noting forgotten or never made: the
+/// guard is off for it while one of its own may be among those not noted.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_refused_a_noting_of_its_openings_has_nothing_of_its_own_dropped() {
+    for full in [false, true] {
+        let mut kernel = Kernel::new();
+        kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+        if full {
+            let mut record = kernel.hash::<FlowKey, u64>(names::OWN_OPENED);
+            for at in 0..virtax_network_maps::most::OWN_OPENED {
+                let [a, b, c, d] = at.to_be_bytes();
+                let key = sent_flow(
+                    [10, 9, a, b],
+                    u16::from_be_bytes([c, d]),
+                    OUTSIDE,
+                    443,
+                    protocol::TCP,
+                );
+                record.insert(&key, &0, 0).expect("room");
+            }
+        } else {
+            kernel.set_own_count(SENDER, virtax_network_maps::most::OWN_SHARE);
+        }
+        into_the_host(&kernel.sent_by_the_machine(&from_the_published_port(SYN)));
+        let flow = sent_flow(SENDER, PUBLISHED_PORT, OUTSIDE, 443, protocol::TCP);
+        assert!(!kernel.own_opened(&flow), "not noted (full: {full})");
+        assert!(kernel.refused(SENDER));
+        kernel.forget_connections();
+        into_the_host(&kernel.sent_by_the_machine(&from_the_published_port(ACK)));
+    }
+}
+
+/// One machine refused a noting takes the guard from no other: another's
+/// forgotten caller is still dropped.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_refused_a_noting_leaves_the_guard_to_the_others() {
+    let mut kernel = Kernel::new();
+    kernel.publish(SENDER, PUBLISHED_PORT, protocol::TCP);
+    kernel
+        .hash::<Address, u64>(names::OWN_REFUSED)
+        .insert(&NEIGHBOUR, &1, 0)
+        .expect("refused");
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    kernel.forget_connections();
+    let segment = from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::TCP,
+        &tcp_flagged(PUBLISHED_PORT, 51000, ACK),
+    );
+    dropped(&kernel.sent_by_the_machine(&segment), reason::NOT_OPENED);
 }

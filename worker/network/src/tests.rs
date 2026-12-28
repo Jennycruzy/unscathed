@@ -2528,7 +2528,7 @@ fn a_machines_own_openings_from_published_ports_are_kept_apart() {
         network.apply(&given).expect("apply");
         assert_eq!(
             own(&mut network),
-            [(4001, 4001, now)],
+            [(4001, 4001, maps::own::value(now, maps::own::OPEN))],
             "taken from the record of openings"
         );
 
@@ -2564,29 +2564,141 @@ fn a_machines_own_openings_from_published_ports_are_kept_apart() {
             "undone with the carry"
         );
 
-        // Idle past the host's record: one long idle goes, one the record of
-        // openings still has recently is refreshed and stays.
-        network.own_idle = Duration::from_secs(5);
+        // Each by its own measure, from its last segment: an open one idle
+        // past the host's record of it goes, and so does an opening nothing
+        // answered and a closing one past the host's wait; an open one the
+        // record of openings has lately is refreshed and stays.
+        network.own_idle = Duration::from_secs(600);
+        network.own_closing = Duration::from_secs(5);
+        let ago = |seconds: u64| now.saturating_sub(seconds * 1_000_000_000);
+        let state = |at: u64, state: u64| maps::own::value(at, state);
         note(
             &mut network,
             names::OWN_OPENED,
             &key(4001, 7000),
-            now.saturating_sub(60_000_000_000),
+            state(ago(900), maps::own::OPEN),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7001),
+            state(ago(240), maps::own::OPENING),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7002),
+            state(ago(60), maps::own::CLOSING),
+        );
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7003),
+            state(ago(60), maps::own::OPEN),
         );
         note(
             &mut network,
             names::OWN_OPENED,
             &key(4001, 4001),
-            now.saturating_sub(60_000_000_000),
+            state(ago(900), maps::own::OPEN),
+        );
+        // An opening the machine sent more after: answered.
+        note(
+            &mut network,
+            names::OWN_OPENED,
+            &key(4001, 7004),
+            state(ago(240), maps::own::OPENING),
         );
         let fresh = nanos(crate::system::monotonic());
         note(&mut network, names::OPENED, &key(4001, 4001), fresh);
+        note(&mut network, names::OPENED, &key(4001, 7004), fresh);
+        for (machine, at) in [(a.octets(), ago(900)), ([10, 1, 2, 9], ago(60))] {
+            table::<Address, u64>(&mut network.ebpf, names::OWN_REFUSED)
+                .expect("the refused")
+                .insert(&machine, &at, 0)
+                .expect("refused");
+        }
         network.own_swept = None;
         network.sweep_own_openings().expect("swept");
         assert_eq!(
             own(&mut network),
-            [(4001, 4001, fresh)],
-            "the idle one goes, the other is refreshed"
+            [
+                (4001, 4001, state(fresh, maps::own::OPEN)),
+                (4001, 7003, state(ago(60), maps::own::OPEN)),
+                (4001, 7004, state(fresh, maps::own::OPEN)),
+            ],
+            "each by its own measure"
+        );
+        assert_eq!(
+            table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+                .expect("the counts")
+                .get(&a.octets(), 0)
+                .expect("counted"),
+            3,
+            "the machine's share counted again"
+        );
+        let refused: Vec<Address> = table::<Address, u64>(&mut network.ebpf, names::OWN_REFUSED)
+            .expect("the refused")
+            .keys()
+            .collect::<Result<_, _>>()
+            .expect("keys");
+        assert_eq!(
+            refused,
+            [[10, 1, 2, 9]],
+            "a refusal past the host's record of a connection ends"
+        );
+    });
+}
+
+/// A machine that dialled its whole share from a published port, each dial
+/// closed by a FIN, has its share back once the host's wait after a close is
+/// past: the sweep lets the closed ones go and counts the machine again, so
+/// its next opening is noted.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_share_used_by_dials_closed_with_a_fin_comes_back_after_the_hosts_wait() {
+    isolated("own-closed", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = [10, 1, 2, 3];
+        let share = maps::most::OWN_SHARE;
+        let now = u64::try_from(crate::system::monotonic().as_nanos()).expect("nanoseconds");
+        let closed = maps::own::value(now.saturating_sub(10_000_000_000), maps::own::CLOSING);
+        {
+            let mut own = table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings");
+            for at in 0..share {
+                let [_, _, c, d] = u32::try_from(at).expect("a dial").to_be_bytes();
+                let key = maps::FlowKey {
+                    machine,
+                    caller: [203, 0, 113, c],
+                    machine_port: 4001u16.to_be_bytes(),
+                    caller_port: u16::from_be_bytes([d, 1]).to_be_bytes(),
+                    protocol: maps::protocol::TCP,
+                    _pad: [0; 3],
+                };
+                own.insert(&key, &closed, 0).expect("a dial");
+            }
+        }
+        table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+            .expect("the counts")
+            .insert(&machine, &share, 0)
+            .expect("its share used");
+        network.own_closing = Duration::from_secs(5);
+        network.own_swept = None;
+        network.sweep_own_openings().expect("swept");
+        assert_eq!(
+            table::<maps::FlowKey, u64>(&mut network.ebpf, names::OWN_OPENED)
+                .expect("the own openings")
+                .keys()
+                .count(),
+            0
+        );
+        assert!(
+            table::<Address, u64>(&mut network.ebpf, names::OWN_COUNT)
+                .expect("the counts")
+                .get(&machine, 0)
+                .is_err(),
+            "the share is the machine's again: its next opening is noted"
         );
     });
 }
