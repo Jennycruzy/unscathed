@@ -23,7 +23,6 @@ const _: () = assert!(
 /// How long a vmm whose machine is stopped is given to exit: it has nothing
 /// left to do, and exits at once.
 pub const STOPPED: Duration = Duration::from_secs(1);
-const DEVICE_NAME: usize = 15;
 
 pub type Orders = VmmClient<GrpcClientService<Channel>>;
 
@@ -546,29 +545,28 @@ fn ip(arguments: &[&str]) -> anyhow::Result<()> {
     }
 }
 
-pub fn tap_name(prefix: &str, machine: &str, net: &str) -> String {
-    let hash = format!("{machine}/{net}")
-        .bytes()
-        .fold(0x811c_9dc5_u32, |hash, byte| {
-            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-        });
-    let mut name = format!("{prefix}{hash:08x}");
-    name.truncate(DEVICE_NAME);
-    name
+/// The name of the device of net `net` of `machine` on this worker: the
+/// one it was allotted, kept with it ([`crate::taps`]).
+pub fn tap_name(taps: &crate::taps::Taps, machine: &str, net: &str) -> String {
+    taps.name(machine, net)
 }
 
-fn make_tap(name: &str) -> anyhow::Result<()> {
-    let _ = ip(&["link", "del", name]);
-    ip(&[
-        "tuntap",
-        "add",
-        "dev",
-        name,
-        "mode",
-        "tap",
-        "multi_queue",
-        "vnet_hdr",
-    ])?;
+/// Makes the tap `name`, allotted to a net of this worker: one there is
+/// that net's own, made for it before, and is only set up again; no device
+/// is ever taken away to make another.
+pub(crate) fn make_tap(name: &str) -> anyhow::Result<()> {
+    if !Path::new("/sys/class/net").join(name).exists() {
+        ip(&[
+            "tuntap",
+            "add",
+            "dev",
+            name,
+            "mode",
+            "tap",
+            "multi_queue",
+            "vnet_hdr",
+        ])?;
+    }
     ip(&["link", "set", name, "up"])
 }
 
@@ -900,10 +898,14 @@ mod tests {
 
     #[test]
     fn a_tap_is_named_the_same_for_the_same_net_of_the_same_machine() {
-        let one = tap_name("vx", "m1", "eth0");
-        assert_eq!(one, tap_name("vx", "m1", "eth0"));
-        assert_ne!(one, tap_name("vx", "m2", "eth0"));
+        let (vx, long) = (
+            crate::taps::Taps::from("vx"),
+            crate::taps::Taps::from("virtax-x"),
+        );
+        let one = tap_name(&vx, "m1", "eth0");
+        assert_eq!(one, tap_name(&vx, "m1", "eth0"));
+        assert_ne!(one, tap_name(&vx, "m2", "eth0"));
         assert_eq!(one.len(), 10);
-        assert_eq!(tap_name("virtax-x", "m1", "eth0").len(), 15);
+        assert_eq!(tap_name(&long, "m1", "eth0").len(), 15);
     }
 }
