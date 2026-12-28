@@ -1830,6 +1830,69 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     model.check(&disk);
 }
 
+/// A layer that writes over itself, at a pool with nothing above the
+/// reserve: its tail lacks three places, it holds one segment its map no
+/// longer reaches, and of the tail only the newest write is reached. It is
+/// lent the tail, as the checkpoint at its end gives back more than that;
+/// its writes reach the pool, the loan is repaid, and the reserve is whole.
+#[test]
+fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    // A write of 2 MiB fills a segment of its own. Pushed and checkpointed
+    // with both slots placed: the newest write's segment held, the rest
+    // given back.
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 100, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    both_slots_placed_and_all_pushed(&source);
+    source.hold_checkpoints(true);
+    // The tail: four segments more, the push held in the first of them.
+    held.hold();
+    for round in 0..4u64 {
+        model.write(&disk, 0, &pattern(round + 10, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    source.hold_checkpoints(false);
+    held.let_go();
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.borrowed > 0 {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "a tail the map mostly no longer reaches is lent: {now:?}"
+        );
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let now = repaid(&source, "v-0");
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
+    model.check(&disk);
+}
+
 /// How far the pool has layer v-0, as its writer last told.
 fn pushed_through(place: &Place) -> u64 {
     place
