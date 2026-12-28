@@ -474,20 +474,43 @@ const IN_FLIGHT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
-/// A storage server that answered a ring's stop and did not answer, in
-/// [`IN_FLIGHT`], the requests it had taken: the link to it is dropped, and
-/// no state of the machine is taken until the block is joined again on a
-/// new session (a state taken so would lose those writes, or have the old
-/// session answer them late after the disk passed on).
-#[derive(Debug, Clone, thiserror::Error)]
-#[error(
-    "the storage server answered the stop of ring {ring} of {volume} with {count} requests still in flight, and did not answer them in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
-)]
+/// A storage server that did not answer, in [`IN_FLIGHT`], a ring's stop
+/// (vhost-user's GET_VRING_BASE: ours answers it only once it has answered
+/// what it took, and a write waiting for room in the pool waits on), or that
+/// answered it and not the requests it had taken: the link to it is
+/// dropped, and no state of the machine is taken until the block is joined
+/// again on a new session (a state taken so would lose those writes, or have
+/// the old session answer them late after the disk passed on).
+#[derive(Debug, Clone)]
 pub struct InFlight {
     ring: usize,
     volume: VolumeName,
-    count: u16,
+    /// The requests still in flight once the stop was answered: `None`
+    /// when the stop itself was not answered.
+    count: Option<u16>,
 }
+
+impl std::fmt::Display for InFlight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            ring,
+            volume,
+            count,
+        } = self;
+        match count {
+            Some(count) => write!(
+                f,
+                "the storage server answered the stop of ring {ring} of {volume} with {count} requests still in flight, and did not answer them in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
+            ),
+            None => write!(
+                f,
+                "the storage server did not answer the stop of ring {ring} of {volume} in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InFlight {}
 
 #[cfg(test)]
 impl InFlight {
@@ -495,7 +518,7 @@ impl InFlight {
         Self {
             ring: 0,
             volume: VolumeName::from("root"),
-            count: 1,
+            count: Some(1),
         }
     }
 }
@@ -705,10 +728,10 @@ impl VhostUserBlock {
     /// nothing it took can be answered into the machine, and the stop fails
     /// with [`InFlight`].
     fn stop(&mut self) -> anyhow::Result<Positions> {
-        let Some(stopping) = self.stop_rings()? else {
+        let Some(asking) = self.asking()? else {
             return Ok(Vec::new());
         };
-        match stopping.wait() {
+        match asking.ask().and_then(Stopping::wait) {
             Ok(positions) => Ok(positions),
             Err(Waited::InFlight(in_flight)) => {
                 self.give_up(in_flight.clone());
@@ -716,13 +739,6 @@ impl VhostUserBlock {
             }
             Err(Waited::Failed(error)) => Err(error),
         }
-    }
-
-    /// Asks the storage server to stop every started ring: what is left is
-    /// to wait for the requests it still had ([`Stopping::wait`]), which
-    /// needs nothing of the block.
-    fn stop_rings(&mut self) -> anyhow::Result<Option<Stopping>> {
-        self.asking()?.map(Asking::ask).transpose()
     }
 
     /// What asking the storage server to stop every started ring needs,
@@ -783,12 +799,54 @@ impl Asking {
     /// Asks the storage server to stop each ring (vhost-user's
     /// GET_VRING_BASE), which ours answers once every request it took is
     /// answered: what is left is to wait for those a server answered after.
-    fn ask(self) -> anyhow::Result<Stopping> {
+    /// The answers are waited for at most [`IN_FLIGHT`]: past it the link
+    /// is closed (the vhost-user frontend reads on through a timeout, so its
+    /// socket is shut under it), so that nothing answers late on it, and the
+    /// stop fails as one whose requests were not answered in time.
+    fn ask(self) -> Result<Stopping, Waited> {
+        let failed = |error: anyhow::Error| Waited::Failed(error);
+        let closer = self
+            .watched
+            .try_clone()
+            .map_err(|error| failed(error.into()))?;
+        let (answered, waiting) = std::sync::mpsc::channel::<()>();
+        let bound = std::thread::Builder::new()
+            .name(format!("stop-{}", self.volume))
+            .spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    waiting.recv_timeout(IN_FLIGHT)
+                {
+                    let _ = closer.shutdown(Shutdown::Both);
+                }
+            })
+            .map_err(|error| failed(error.into()))?;
+        let asking = Instant::now();
+        let asked = self.ask_each(asking);
+        drop(answered);
+        let _ = bound.join();
+        asked
+    }
+
+    fn ask_each(self, asking: Instant) -> Result<Stopping, Waited> {
+        let failed = |error: anyhow::Error| Waited::Failed(error);
         let mut stopped = Vec::new();
         for started in self.started {
-            let next = u16::try_from(self.frontend.get_vring_base(started.index)?)?;
+            let next = match self.frontend.get_vring_base(started.index) {
+                Ok(next) => u16::try_from(next).map_err(|error| failed(error.into()))?,
+                Err(error) if asking.elapsed() >= IN_FLIGHT => {
+                    tracing::warn!(volume = %self.volume, ring = started.index, %error, "the storage server did not answer a ring's stop in time: its link is closed");
+                    let _ = self.watched.shutdown(Shutdown::Both);
+                    return Err(Waited::InFlight(InFlight {
+                        ring: started.index,
+                        volume: self.volume.clone(),
+                        count: None,
+                    }));
+                }
+                Err(error) => return Err(failed(error.into())),
+            };
             stopped.push((started, next));
         }
+
         Ok(Stopping {
             volume: self.volume,
             queues: self.queues,
@@ -869,7 +927,7 @@ impl Stopping {
                     return Err(Waited::InFlight(InFlight {
                         ring: started.index,
                         volume: volume.clone(),
-                        count: next.wrapping_sub(used),
+                        count: Some(next.wrapping_sub(used)),
                     }));
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -978,29 +1036,39 @@ impl Backend for VhostUserBlock {
     /// server kept in flight for it is let go: its next start asks for a
     /// new region. The storage server is asked to stop, and what it still
     /// had is waited for, once the PCI root's lock is let go.
+    /// The machine goes (a stop, forced or not) or the block is taken away:
+    /// its link is closed and nothing is asked. The storage server takes the
+    /// vmm as gone: it ends the session at once, and a write of the machine's
+    /// that waits (for room in the pool) is given up unwritten, as a power
+    /// cut leaves it. A stop asked of it would wait on that write.
+    fn end(&mut self) -> super::Ending {
+        self.started.clear();
+        drop(self.link.take());
+        drop(
+            self.ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        super::Ending::default()
+    }
+
     fn reset(&mut self) -> super::Ending {
         self.taken_up();
         let mut ending = super::Ending::default();
         match self.asking() {
             Ok(Some(asking)) => {
                 let given_up = self.given_up.clone();
-                ending.then(move || {
-                    match asking
-                        .ask()
-                        .map_err(Waited::Failed)
-                        .and_then(Stopping::wait)
-                    {
-                        Ok(_) => {}
-                        Err(Waited::InFlight(in_flight)) => {
-                            *given_up.lock().unwrap_or_else(PoisonError::into_inner) =
-                                Some(in_flight);
-                        }
-                        Err(Waited::Failed(error)) => {
-                            tracing::warn!(
-                                error = format!("{error:#}"),
-                                "cannot stop a block's queues"
-                            );
-                        }
+                ending.then(move || match asking.ask().and_then(Stopping::wait) {
+                    Ok(_) => {}
+                    Err(Waited::InFlight(in_flight)) => {
+                        *given_up.lock().unwrap_or_else(PoisonError::into_inner) = Some(in_flight);
+                    }
+                    Err(Waited::Failed(error)) => {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "cannot stop a block's queues"
+                        );
                     }
                 });
             }
@@ -1371,7 +1439,7 @@ mod tests {
         let in_flight = refused
             .downcast_ref::<InFlight>()
             .expect("a refusal of its own kind");
-        assert_eq!(in_flight.count, 2);
+        assert_eq!(in_flight.count, Some(2));
         assert_eq!(
             refused.to_string(),
             format!(
@@ -1500,6 +1568,287 @@ mod tests {
     /// A storage server's backend that keeps its requests in flight in a
     /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
     /// every SET_INFLIGHT_FD when `refusing`.
+    /// A storage server that takes a ring's stop and never answers it, as
+    /// ours does while a write it took waits for room in the pool: `asked`
+    /// counts the stops it was asked.
+    fn never_answering(asked: &Arc<AtomicU64>) -> impl Fn() + Send + 'static {
+        let asked = asked.clone();
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+
+    /// A machine that goes while its storage server holds a write it cannot
+    /// answer yet (a stop, forced or not, drops the machine): the block ends
+    /// at once with its link closed, and asks the server nothing, so that the
+    /// server takes the vmm as gone and gives the write up.
+    #[test]
+    fn a_block_whose_machine_goes_while_its_server_holds_a_write_closes_its_link_and_asks_nothing()
+    {
+        let memory = memory_answered(3);
+        let asked = Arc::new(AtomicU64::new(0));
+        let (mut block, serving) = stopping(&memory, 5, never_answering(&asked));
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            block.end().end();
+            let _ = ended.send(block);
+        });
+        let block = end
+            .recv_timeout(Duration::from_millis(500))
+            .expect("the block ends at once");
+        assert!(block.link.is_none(), "its link is closed");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no stop is asked");
+        let (joined, join) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = joined.send(serving.join());
+        });
+        join.recv_timeout(Duration::from_secs(5))
+            .expect("the server's session ends, its link closed")
+            .expect("cleanly");
+    }
+
+    /// A storage server that does not answer a ring's stop in IN_FLIGHT (a
+    /// save's or a hold's): the block's link is dropped and the save fails,
+    /// said, rather than the machine held for ever; refused again until a new
+    /// session.
+    #[test]
+    fn a_ring_stop_the_storage_server_does_not_answer_in_in_flight_drops_the_link_and_the_save_fails()
+     {
+        let memory = memory_answered(3);
+        let asked = Arc::new(AtomicU64::new(0));
+        let (mut block, _serving) = stopping(&memory, 5, never_answering(&asked));
+        let (stopped, stop) = mpsc::channel();
+        let began = Instant::now();
+        std::thread::spawn(move || {
+            let refused = block.quiesce().err();
+            let _ = stopped.send((block, refused));
+        });
+        let (mut block, refused) = stop
+            .recv_timeout(IN_FLIGHT + Duration::from_secs(2))
+            .expect("the stop is given up on in IN_FLIGHT");
+        assert!(began.elapsed() >= IN_FLIGHT, "waited IN_FLIGHT");
+        let refused = refused.expect("no state is taken");
+        let in_flight = refused
+            .downcast_ref::<InFlight>()
+            .expect("a refusal of its own kind");
+        assert_eq!(in_flight.count, None, "the stop itself was not answered");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the storage server did not answer the stop of ring 0 of stopped in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
+            )
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once");
+        assert!(block.link.is_none(), "the link is dropped");
+        assert!(
+            block
+                .quiesce()
+                .expect_err("refused again")
+                .downcast_ref::<InFlight>()
+                .is_some(),
+            "and again, until a new session"
+        );
+    }
+
+    /// Our storage server's disk, its writes waiting as the engine's wait for
+    /// room in the pool: on and on, until the session they were asked in has
+    /// ended (`given_up` then).
+    #[derive(Default)]
+    struct WaitsForRoom {
+        started: AtomicU64,
+        given_up: AtomicU64,
+    }
+
+    struct GaveUp;
+
+    impl std::fmt::Display for GaveUp {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("given up unwritten")
+        }
+    }
+
+    impl virtax_storage::vhost::Block for WaitsForRoom {
+        type Error = GaveUp;
+        fn size(&self) -> u64 {
+            1 << 30
+        }
+        fn read(&self, _: u64, into: &mut [u8]) -> Result<(), GaveUp> {
+            into.fill(0);
+            Ok(())
+        }
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), GaveUp> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            while !virtax_storage::engine::serving::ended() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.given_up.fetch_add(1, Ordering::SeqCst);
+            Err(GaveUp)
+        }
+        fn write_zeroes(&self, _: u64, _: u64) -> Result<(), GaveUp> {
+            Ok(())
+        }
+        fn discard(&self, _: u64, _: u64) -> Result<(), GaveUp> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), GaveUp> {
+            Ok(())
+        }
+        fn given_up(_: &GaveUp) -> bool {
+            true
+        }
+    }
+
+    struct Plenty;
+
+    impl virtax_storage::vhost::Room for Plenty {
+        fn free(&self) -> std::io::Result<virtax_storage::vhost::Free> {
+            Ok(virtax_storage::vhost::Free {
+                free: 1 << 40,
+                total: 1 << 40,
+            })
+        }
+    }
+
+    /// End to end with our storage server: a machine's write waits in its
+    /// disk for room in the pool, and the machine goes (a forced stop). The
+    /// block ends at once, the server's session ends, and the write is given
+    /// up unwritten, once, never answered into the machine.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_machine_that_goes_while_its_write_waits_for_room_ends_at_once_and_the_write_is_given_up_once()
+     {
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 2, 0).expect("MSI-X"));
+        let backing = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        backing.set_len(0x20000).unwrap();
+        let memory = GuestMemoryMmap::from_ranges_with_files([(
+            GuestAddress(0),
+            0x20000,
+            Some(vm_memory::FileOffset::new(backing, 0)),
+        )])
+        .unwrap();
+        let disk = Arc::new(WaitsForRoom::default());
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let serving = std::thread::spawn({
+            let disk = disk.clone();
+            move || {
+                let watcher = virtax_storage::vhost::Watcher::start(
+                    Arc::new(Plenty),
+                    virtax_storage::vhost::BUDGET,
+                )
+                .unwrap();
+                virtax_storage::vhost::serve(
+                    theirs,
+                    disk,
+                    [0; virtax_storage::vhost::ID_BYTES],
+                    1,
+                    virtax_storage::vhost::Around {
+                        channel: &virtax_storage::vhost::Channel::default(),
+                        watcher: &watcher,
+                        volume: "room",
+                        mapped: &Arc::default(),
+                    },
+                )
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut block = VhostUserBlock::pending(
+            crate::storage::Storage::new(
+                std::path::Path::new("/nowhere/blocks.sock"),
+                runtime.handle().clone(),
+            ),
+            VolumeName::from("room"),
+            virtax_machine::BlockName::from("root"),
+            1,
+            1,
+        );
+        block.link = Some(Link::open(ours, VolumeName::from("room"), 1).unwrap());
+        let kick = EventFd::new(0).unwrap();
+        let mut queue = Queue::new(256).unwrap();
+        queue.set_size(16);
+        queue.set_desc_table_address(Some(0x1000), Some(0));
+        queue.set_avail_ring_address(Some(0x2000), Some(0));
+        queue.set_used_ring_address(Some(0x3000), Some(0));
+        queue.set_ready(true);
+        block
+            .start(&Activation {
+                activated: Activated::ByDriver,
+                memory: memory.clone(),
+                features: VERSION_1,
+                queues: vec![Some(Active {
+                    queue,
+                    kick: kick.try_clone().unwrap(),
+                    interrupt: Interrupt {
+                        msix: msix.clone(),
+                        vector: 0,
+                    },
+                })],
+            })
+            .expect("the block starts on our server");
+        // One write (VIRTIO_BLK_T_OUT) of a page at sector 0: its header, its
+        // data, its status, as descriptors 0, 1 and 2.
+        let descriptor = |index: u64, at: u64, len: u32, flags: u16, next: u16| {
+            let place = 0x1000 + index * 16;
+            memory.write_obj(at, GuestAddress(place)).unwrap();
+            memory.write_obj(len, GuestAddress(place + 8)).unwrap();
+            memory.write_obj(flags, GuestAddress(place + 12)).unwrap();
+            memory.write_obj(next, GuestAddress(place + 14)).unwrap();
+        };
+        memory.write_obj(1u32, GuestAddress(0x8000)).unwrap();
+        memory.write_obj(0u64, GuestAddress(0x8008)).unwrap();
+        memory.write_obj(0xffu8, GuestAddress(0xa000)).unwrap();
+        descriptor(0, 0x8000, 16, 1, 1);
+        descriptor(1, 0x9000, 4096, 1, 2);
+        descriptor(2, 0xa000, 1, 2, 0);
+        memory.write_obj(0u16, GuestAddress(0x2004)).unwrap();
+        memory.write_obj(1u16, GuestAddress(0x2002)).unwrap();
+        kick.write(1).unwrap();
+        let waiting = Instant::now();
+        while disk.started.load(Ordering::SeqCst) == 0 {
+            assert!(waiting.elapsed() < PATIENT, "the write waits in the disk");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(disk.given_up.load(Ordering::SeqCst), 0, "it waits");
+
+        let (ended, end) = mpsc::channel();
+        let began = Instant::now();
+        std::thread::spawn(move || {
+            block.end().end();
+            let _ = ended.send(block);
+        });
+        let block = end
+            .recv_timeout(Duration::from_millis(500))
+            .expect("the block ends at once");
+        assert!(began.elapsed() < Duration::from_millis(500));
+        assert!(block.link.is_none(), "its link is closed");
+        let (joined, join) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = joined.send(serving.join());
+        });
+        let _served = join
+            .recv_timeout(PATIENT)
+            .expect("the server's session ends at once, its vmm gone");
+        assert_eq!(
+            disk.given_up.load(Ordering::SeqCst),
+            1,
+            "the write is given up, once"
+        );
+        assert_eq!(
+            memory.read_obj::<u16>(GuestAddress(0x3002)).unwrap(),
+            0,
+            "and never answered into the machine"
+        );
+        assert_eq!(memory.read_obj::<u8>(GuestAddress(0xa000)).unwrap(), 0xff);
+        drop(block);
+    }
+
     fn serve_inflight_refusing(stream: UnixStream, asked: Asked, refusing: bool) {
         serve_inflight_settling(stream, asked, refusing, Duration::ZERO);
     }
