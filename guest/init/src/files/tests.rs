@@ -2830,3 +2830,48 @@ async fn a_slow_write_is_not_idle_while_its_bytes_arrive() {
     writing.await.unwrap().expect("written");
     assert_eq!(fs::read(machine.at("/home/me/slow")).unwrap(), b"slow");
 }
+
+/// A write replaces a file whole and keeps its owner: a user who cannot give
+/// a new file that owner is refused before anything is sent, not after.
+#[tokio::test]
+async fn a_write_that_cannot_keep_the_file_s_owner_is_refused_before_its_bytes() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let machine = Machine::as_user(User {
+        name: "nobody".to_owned(),
+        uid: 65534,
+        gid: 65534,
+        groups: vec![65534],
+        home: HOME.to_vec(),
+    })
+    .await;
+    fs::create_dir(machine.at("shared")).unwrap();
+    fs::set_permissions(machine.at("shared"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::write(machine.at("shared/theirs"), b"theirs").unwrap();
+    std::os::unix::fs::chown(machine.at("shared/theirs"), Some(65533), Some(65534)).unwrap();
+    fs::set_permissions(
+        machine.at("shared/theirs"),
+        fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    let (send, receive) = mpsc::channel(4);
+    send.send(WriteRequest {
+        path: b"/shared/theirs".to_vec(),
+        ..WriteRequest::default()
+    })
+    .await
+    .unwrap();
+    let answered = tokio::time::timeout(
+        Duration::from_secs(10),
+        machine.client.clone().write(ReceiverStream::new(receive)),
+    )
+    .await
+    .expect("the write is answered while its bytes have not ended");
+    let refused = answered.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+    drop(send);
+    assert_eq!(fs::read(machine.at("shared/theirs")).unwrap(), b"theirs");
+    let left: Vec<_> = fs::read_dir(machine.at("shared")).unwrap().collect();
+    assert_eq!(left.len(), 1, "nothing staged is left beside it");
+}

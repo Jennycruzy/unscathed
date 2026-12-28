@@ -523,6 +523,20 @@ pub(crate) fn write(
     };
     let temporary = Temporary::make(&directory, path)?;
     let mut file = File::from(temporary.opened.try_clone().at(path)?);
+    // The new file is given the old one's owner while it is empty, before
+    // anything is sent: a user who may not give it that owner is refused at
+    // once, as the kernel says it, not once every byte has come.
+    let made = fstat(&file).at(path)?;
+    if let Some(existing) = &existing
+        && (existing.st_uid, existing.st_gid) != (made.st_uid, made.st_gid)
+    {
+        fchown(
+            &file,
+            Some(Uid::from_raw(existing.st_uid)),
+            Some(Gid::from_raw(existing.st_gid)),
+        )
+        .at(path)?;
+    }
     let mut arrived = 0u64;
     loop {
         match arrivals.blocking_recv() {
@@ -544,17 +558,6 @@ pub(crate) fn write(
         && arrived != said
     {
         return Err(Failure::SizeMismatch { said, arrived }.into());
-    }
-    let made = fstat(&file).at(path)?;
-    if let Some(existing) = existing
-        && (existing.st_uid, existing.st_gid) != (made.st_uid, made.st_gid)
-    {
-        fchown(
-            &file,
-            Some(Uid::from_raw(existing.st_uid)),
-            Some(Gid::from_raw(existing.st_gid)),
-        )
-        .at(path)?;
     }
     let mode = mode.unwrap_or_else(|| existing.as_ref().map_or(NEW_FILE, permissions));
     fchmod(&file, Mode::from_bits_truncate(mode)).at(path)?;
