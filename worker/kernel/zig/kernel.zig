@@ -248,6 +248,15 @@ pub const hooks = struct {
     /// before. A module built without the hooks has an empty inline function
     /// here (c/hooks.h).
     pub const holdFreezeFaults = virtax_hold_freeze_faults;
+    extern fn virtax_hold_merge_gathering() void;
+    /// For the module's tests only (hold_merge_gathering): holds a merge once
+    /// it has brought its layers' pages back, before it gathers them.
+    pub const holdMergeGathering = virtax_hold_merge_gathering;
+    extern fn virtax_hold_merge_gathered() void;
+    /// For the module's tests only (hold_merge_gathered): holds a merge once
+    /// it has gathered its layers' pages with the module's lock not held,
+    /// before it takes that lock to put the merged layer in place.
+    pub const holdMergeGathered = virtax_hold_merge_gathered;
     extern fn virtax_hold_looked() void;
     /// For the module's tests only (hold_looked): holds a look for a layer's
     /// page that did not find it in memory, before it goes on. A module built
