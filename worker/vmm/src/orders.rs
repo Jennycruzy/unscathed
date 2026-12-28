@@ -953,6 +953,13 @@ impl Shared {
         let Some(vm) = vm else {
             return;
         };
+        // A machine that powered itself off goes for good; one that restarts
+        // itself boots again over the same memory, so its disks' storage
+        // servers are waited for to let go of it first.
+        let leaving = vm.leaving();
+        if !matches!(ending, Ending::Reset) {
+            vm.going();
+        }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
@@ -965,6 +972,10 @@ impl Shared {
             return;
         }
         match ending {
+            Ending::Reset if held.phase == Phase::Running && !leaving.all_let_go() => {
+                tracing::error!(machine = %held.machine.id, "the machine does not start again: a storage server of its disks did not let go of its memory in time, and what it was asked before the restart could still be answered into the new boot");
+                held.phase = Phase::Stopped;
+            }
             Ending::Reset if held.phase == Phase::Running => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
                 if let Err(error) = self.boot(held, None, false) {
@@ -1442,7 +1453,11 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
-            if held.prepared.take().is_some() {
+            // A machine stopped goes for good: its disks end waiting on no
+            // storage server.
+            if let Some((prepared, _)) = held.prepared.take() {
+                prepared.going();
+                drop(prepared);
                 held.phase = Phase::Stopped;
                 let reply = busy(held);
                 shared.publish(&holding);
@@ -1450,6 +1465,9 @@ impl vmm_server::Vmm for Orders {
             }
             if !matches!(held.phase, Phase::Running | Phase::Paused) {
                 return Err(wrong_phase(held.phase));
+            }
+            if let Some(vm) = &held.vm {
+                vm.going();
             }
             held.vm = None;
             held.phase = Phase::Stopped;

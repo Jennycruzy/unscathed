@@ -237,6 +237,8 @@ pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1
 
 pub struct Maker {
     joins: Arc<Joins>,
+    /// How the machine's disks end with it (`vhost_user::Leaving`).
+    leaving: Arc<virtio::vhost_user::Leaving>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
@@ -502,13 +504,16 @@ impl Maker {
                     .with_context(|| format!("cannot open {path} for the block {}", block.name))?;
                 Box::new(virtio::block::Block::new(&block.name, file, self.queues())?)
             }
-            (None, Some(queues)) => Box::new(virtio::vhost_user::VhostUserBlock::pending(
-                storage.clone(),
-                block.volume.clone(),
-                block.name.clone(),
-                self.queues(),
-                queues,
-            )),
+            (None, Some(queues)) => Box::new(
+                virtio::vhost_user::VhostUserBlock::pending(
+                    storage.clone(),
+                    block.volume.clone(),
+                    block.name.clone(),
+                    self.queues(),
+                    queues,
+                )
+                .leaving_with(self.leaving.clone()),
+            ),
             (None, None) => {
                 let lease = storage.attach(&block.volume, &block.name)?;
                 Box::new(
@@ -522,7 +527,8 @@ impl Maker {
                             "cannot take the block {} from the storage server",
                             block.name
                         )
-                    })?,
+                    })?
+                    .leaving_with(self.leaving.clone()),
                 )
             }
         };
@@ -1140,6 +1146,7 @@ impl Built {
         }));
         let maker = Arc::new(Maker {
             joins: Arc::default(),
+            leaving: Arc::default(),
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
@@ -1554,6 +1561,11 @@ pub enum NotRestored {
 }
 
 impl Prepared {
+    /// As [`Vm::going`], for a machine built ahead that goes unrestored.
+    pub fn going(&self) {
+        self.0.maker.leaving.gone();
+    }
+
     pub fn shape(&self) -> &Shape {
         &self.0.shape
     }
@@ -1590,6 +1602,19 @@ impl Prepared {
 }
 
 impl Vm {
+    /// Says the machine goes for good (a stop, or it powered itself off):
+    /// its disks then end without waiting on their storage servers, since
+    /// nothing uses its memory again.
+    pub fn going(&self) {
+        self.maker.leaving.gone();
+    }
+
+    /// How its disks end: once the machine is dropped, whether each storage
+    /// server let go of its memory in time.
+    pub fn leaving(&self) -> Arc<virtio::vhost_user::Leaving> {
+        self.maker.leaving.clone()
+    }
+
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
         Self::start_as(setup, beginning, Wanted::Run)
     }

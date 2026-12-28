@@ -413,7 +413,10 @@ fn hung_up(watched: &UnixStream, closing: &AtomicBool, volume: &VolumeName, chan
 impl Drop for Link {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
-        let _ = self.watched.shutdown(Shutdown::Both);
+        // The writing side alone: the storage server reads the end and ends
+        // its session at once, and its own close, once it has let go of the
+        // machine's memory, can still be seen here ([`let_go`]).
+        let _ = self.watched.shutdown(Shutdown::Write);
         if let Channel::Heard(stop) = &self.channel {
             let _ = stop.shutdown(Shutdown::Both);
         }
@@ -545,6 +548,62 @@ struct Started {
     memory: GuestMemoryMmap,
 }
 
+/// How a machine's disks end with it, shared by its blocks. A machine that
+/// goes for good (a stop, or it powered itself off) is `gone`: its blocks
+/// close their links and wait for nothing, since nothing uses its memory
+/// again. Otherwise (it restarts itself over the same memory, a disk is taken
+/// from it while it runs, a build or a restore fails and its memory is given
+/// to the next) each block waits, at most [`IN_FLIGHT`], for its storage
+/// server to close its end: a server lets go of the machine's memory first,
+/// so nothing it was asked before is answered into what uses the memory
+/// next. `held` says one did not in time.
+#[derive(Default)]
+pub struct Leaving {
+    gone: AtomicBool,
+    held: AtomicBool,
+}
+
+impl Leaving {
+    pub fn gone(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether every storage server of the machine's disks let go of its
+    /// memory once their links were closed.
+    pub fn all_let_go(&self) -> bool {
+        !self.held.load(Ordering::SeqCst)
+    }
+}
+
+/// Waits, at most `bound`, until the storage server closes its end of
+/// `watched`, whose writing side this vmm has shut: whether it did.
+fn let_go(watched: &UnixStream, bound: Duration) -> bool {
+    let until = Instant::now() + bound;
+    let mut polled = [libc::pollfd {
+        fd: watched.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    }];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let wait = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one pollfd of a socket `watched` keeps open.
+        let ready = unsafe { libc::poll(polled.as_mut_ptr(), 1, wait) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if polled[0].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
+            return true;
+        }
+        if left.is_zero() {
+            return false;
+        }
+    }
+}
+
 pub struct VhostUserBlock {
     link: Option<Link>,
     /// Kept from the device's first start in this vmm until it resets.
@@ -560,9 +619,17 @@ pub struct VhostUserBlock {
     volume: VolumeName,
     changes: Option<Changes>,
     ready: Ready,
+    leaving: Arc<Leaving>,
 }
 
 impl VhostUserBlock {
+    /// Shares with the machine's other disks how they end with it.
+    #[must_use]
+    pub fn leaving_with(mut self, leaving: Arc<Leaving>) -> Self {
+        self.leaving = leaving;
+        self
+    }
+
     pub fn new(lease: Lease, block: virtax_machine::BlockName, cpus: u16) -> anyhow::Result<Self> {
         let stream = connect(lease.socket())?;
         let link = Link::open(stream, lease.volume().clone(), cpus)?;
@@ -583,6 +650,7 @@ impl VhostUserBlock {
             lease: Some(lease),
             changes: None,
             ready: Ready::default(),
+            leaving: Arc::default(),
         })
     }
 
@@ -612,6 +680,7 @@ impl VhostUserBlock {
             },
             changes: None,
             ready: Ready::default(),
+            leaving: Arc::default(),
         }
     }
 
@@ -810,30 +879,36 @@ impl Asking {
             .try_clone()
             .map_err(|error| failed(error.into()))?;
         let (answered, waiting) = std::sync::mpsc::channel::<()>();
+        // Set by the bound as it closes the link: a read that fails then is
+        // the bound's, whatever the clock says.
+        let fired = Arc::new(AtomicBool::new(false));
         let bound = std::thread::Builder::new()
             .name(format!("stop-{}", self.volume))
-            .spawn(move || {
-                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    waiting.recv_timeout(IN_FLIGHT)
-                {
-                    let _ = closer.shutdown(Shutdown::Both);
+            .spawn({
+                let fired = fired.clone();
+                move || {
+                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        waiting.recv_timeout(IN_FLIGHT)
+                    {
+                        fired.store(true, Ordering::SeqCst);
+                        let _ = closer.shutdown(Shutdown::Both);
+                    }
                 }
             })
             .map_err(|error| failed(error.into()))?;
-        let asking = Instant::now();
-        let asked = self.ask_each(asking);
+        let asked = self.ask_each(&fired);
         drop(answered);
         let _ = bound.join();
         asked
     }
 
-    fn ask_each(self, asking: Instant) -> Result<Stopping, Waited> {
+    fn ask_each(self, fired: &AtomicBool) -> Result<Stopping, Waited> {
         let failed = |error: anyhow::Error| Waited::Failed(error);
         let mut stopped = Vec::new();
         for started in self.started {
             let next = match self.frontend.get_vring_base(started.index) {
                 Ok(next) => u16::try_from(next).map_err(|error| failed(error.into()))?,
-                Err(error) if asking.elapsed() >= IN_FLIGHT => {
+                Err(error) if fired.load(Ordering::SeqCst) => {
                     tracing::warn!(volume = %self.volume, ring = started.index, %error, "the storage server did not answer a ring's stop in time: its link is closed");
                     let _ = self.watched.shutdown(Shutdown::Both);
                     return Err(Waited::InFlight(InFlight {
@@ -1032,27 +1107,46 @@ impl Backend for VhostUserBlock {
         }
     }
 
-    /// Stops the queues; the machine reset the device, so what the storage
-    /// server kept in flight for it is let go: its next start asks for a
-    /// new region. The storage server is asked to stop, and what it still
-    /// had is waited for, once the PCI root's lock is let go.
-    /// The machine goes (a stop, forced or not) or the block is taken away:
-    /// its link is closed and nothing is asked. The storage server takes the
-    /// vmm as gone: it ends the session at once, and a write of the machine's
-    /// that waits (for room in the pool) is given up unwritten, as a power
-    /// cut leaves it. A stop asked of it would wait on that write.
+    /// The machine ends (a stop, forced or not, its own power-off or its own
+    /// restart) or the block is taken from it: its link is closed and
+    /// nothing is asked. The storage server takes the vmm as gone: it ends the
+    /// session at once, and a write of the machine's that waits (for room in
+    /// the pool) is given up unwritten, as a power cut leaves it; a stop asked
+    /// of it would wait on that write. Unless the machine goes for good
+    /// ([`Leaving`]), what is left to end waits for the server to let go of
+    /// the machine's memory.
     fn end(&mut self) -> super::Ending {
         self.started.clear();
-        drop(self.link.take());
+        let mut ending = super::Ending::default();
+        if let Some(link) = self.link.take() {
+            let waited = match self.leaving.gone.load(Ordering::SeqCst) {
+                true => None,
+                false => link.watched.try_clone().ok(),
+            };
+            drop(link);
+            if let Some(watched) = waited {
+                let (leaving, volume) = (self.leaving.clone(), self.volume.clone());
+                ending.then(move || {
+                    if !let_go(&watched, IN_FLIGHT) {
+                        tracing::error!(%volume, "the storage server did not let go of the machine's memory in {IN_FLIGHT:?} once the block's link was closed: what it was asked could still be answered into it");
+                        leaving.held.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
         drop(
             self.ready
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
-        super::Ending::default()
+        ending
     }
 
+    /// Stops the queues; the machine reset the device, so what the storage
+    /// server kept in flight for it is let go: its next start asks for a
+    /// new region. The storage server is asked to stop, and what it still
+    /// had is waited for, once the PCI root's lock is let go.
     fn reset(&mut self) -> super::Ending {
         self.taken_up();
         let mut ending = super::Ending::default();
@@ -1565,9 +1659,6 @@ mod tests {
     /// request, and for SET_INFLIGHT_FD the inode of the region it was given.
     type Asked = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
 
-    /// A storage server's backend that keeps its requests in flight in a
-    /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
-    /// every SET_INFLIGHT_FD when `refusing`.
     /// A storage server that takes a ring's stop and never answers it, as
     /// ours does while a write it took waits for room in the pool: `asked`
     /// counts the stops it was asked.
@@ -1849,6 +1940,105 @@ mod tests {
         drop(block);
     }
 
+    /// A storage server whose session, once the block's link is closed, is
+    /// not let go of for 3 s (its end of the link held open, as a server that
+    /// has not yet let go of the machine's memory holds it).
+    fn letting_go_late(memory: &GuestMemoryMmap) -> (VhostUserBlock, std::thread::JoinHandle<()>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let held = theirs.try_clone().unwrap();
+        let serving = std::thread::spawn(move || {
+            let (giving, _given) = mpsc::channel();
+            serve_stopping(theirs, Arc::new(AtomicU64::new(2048)), giving, |_| {
+                (5, false)
+            });
+            std::thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        let (mut block, _) = stopping(memory, 5, || {});
+        block.link = Some(Link::open(ours, VolumeName::from("stopped"), 1).unwrap());
+        (block, serving)
+    }
+
+    /// A machine that ends otherwise than for good (it restarts itself over
+    /// the same memory) has each block wait, at most IN_FLIGHT, for its
+    /// storage server to let go of the memory; one that has not in time is
+    /// said (`all_let_go` false), and the restart then boots no more. A
+    /// machine that goes for good waits for nothing.
+    #[test]
+    fn a_storage_server_that_does_not_let_go_in_in_flight_is_said_and_one_that_goes_waits_for_nothing()
+     {
+        let memory = memory_answered(5);
+        let (mut block, _serving) = letting_go_late(&memory);
+        let leaving = Arc::new(Leaving::default());
+        block.leaving = leaving.clone();
+        let began = Instant::now();
+        block.end().end();
+        assert!(
+            began.elapsed() >= IN_FLIGHT,
+            "waited IN_FLIGHT: {:?}",
+            began.elapsed()
+        );
+        assert!(!leaving.all_let_go(), "and says the server did not let go");
+
+        let (mut block, _serving) = letting_go_late(&memory);
+        let leaving = Arc::new(Leaving::default());
+        leaving.gone();
+        block.leaving = leaving.clone();
+        let began = Instant::now();
+        block.end().end();
+        assert!(
+            began.elapsed() < Duration::from_millis(200),
+            "a machine gone for good waits for nothing: {:?}",
+            began.elapsed()
+        );
+        assert!(leaving.all_let_go());
+    }
+
+    /// A machine that restarts itself abruptly (no reset of the device
+    /// first) while its storage server still answers a read it took: the
+    /// server answers it into the machine's memory (the read's page and the
+    /// used index) 200 ms after it reads the link's end, and only then lets go
+    /// of the memory and closes its end. The block's end returns only once it
+    /// has, so the read lands before the restart or never: nothing of it
+    /// changes in the memory the new boot takes.
+    #[test]
+    fn a_read_the_server_answers_as_its_machine_restarts_lands_before_the_restart_or_never() {
+        let memory = memory_answered(0);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let held = theirs.try_clone().unwrap();
+        let late = memory.clone();
+        let _serving = std::thread::spawn(move || {
+            let (giving, _given) = mpsc::channel();
+            serve_stopping(theirs, Arc::new(AtomicU64::new(2048)), giving, |_| {
+                (0, false)
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            late.write_slice(&[0xab; 64], GuestAddress(0x9000)).unwrap();
+            late.write_obj(1u16, GuestAddress(USED + 2)).unwrap();
+            drop(held);
+        });
+        let (mut block, _) = stopping(&memory, 0, || {});
+        block.link = Some(Link::open(ours, VolumeName::from("stopped"), 1).unwrap());
+        block.end().end();
+        let at_restart = (
+            memory.read_obj::<u8>(GuestAddress(0x9000)).unwrap(),
+            memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            (
+                memory.read_obj::<u8>(GuestAddress(0x9000)).unwrap(),
+                memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(),
+            ),
+            at_restart,
+            "nothing of the read lands in the memory after the restart"
+        );
+        assert!(block.leaving.all_let_go(), "the server let go in time");
+    }
+
+    /// A storage server's backend that keeps its requests in flight in a
+    /// region it gives (a new memfd for each GET_INFLIGHT_FD), and refuses
+    /// every SET_INFLIGHT_FD when `refusing`.
     fn serve_inflight_refusing(stream: UnixStream, asked: Asked, refusing: bool) {
         serve_inflight_settling(stream, asked, refusing, Duration::ZERO);
     }
