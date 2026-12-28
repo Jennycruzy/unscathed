@@ -198,15 +198,23 @@ impl Psci {
         // `on` is set before the presence is read, as a removal marks the
         // processor asked before it reads `on` (Presence::remove): either the
         // removal sees it on and waits for the machine, or this sees the
-        // removal and gives `on` back, giving the processor up with it.
-        if self.on[target].swap(true, Ordering::SeqCst) {
-            return ALREADY_ON;
-        }
-        #[cfg(test)]
-        tests::between();
-        if !self.presence.given(target) {
-            self.presence.turned_off(target, &self.on[target]);
-            return DENIED;
+        // removal and gives `on` back, giving the processor up with it. An
+        // add that cleared `on` between the two (a start of a processor not
+        // yet given) is taken from the top: no add clears it again while the
+        // processor is present, so the second pass settles.
+        loop {
+            if self.on[target].swap(true, Ordering::SeqCst) {
+                return ALREADY_ON;
+            }
+            #[cfg(test)]
+            tests::between();
+            if !self.presence.given(target) {
+                self.presence.turned_off(target, &self.on[target]);
+                return DENIED;
+            }
+            if self.on[target].load(Ordering::SeqCst) {
+                break;
+            }
         }
         *crate::vm::bus::lock(&self.starts[target]) = Some(Start { entry, context });
         #[cfg(feature = "testing")]
@@ -277,7 +285,12 @@ mod tests {
 
     /// Two processors given, the second off, with no machine under them.
     fn psci() -> (Psci, Arc<Presence>) {
-        let gate = Arc::new(Gate::new(Wanted::Run, vec![true, true]));
+        psci_given(true)
+    }
+
+    /// As [`psci`], processor 1 given or not.
+    fn psci_given(second: bool) -> (Psci, Arc<Presence>) {
+        let gate = Arc::new(Gate::new(Wanted::Run, vec![true, second]));
         let (told, _) = tokio::sync::watch::channel(0);
         let hotplug = Arc::new(Hotplug::without_a_machine(Arc::new(std::sync::Mutex::new(
             Root::new(),
@@ -354,6 +367,37 @@ mod tests {
             psci.start(1, 0x8000, 0, &|_: libc::pthread_t| {}),
             SUCCESS,
             "given again, it starts, never ALREADY_ON"
+        );
+    }
+
+    /// The machine starts processor 1, not yet given, just as the host gives
+    /// it: the add, which clears `on`, lands between the start's two steps.
+    /// The start is taken from the top and settles with the processor on, so
+    /// a second start of it is ALREADY_ON and a removal waits for the machine.
+    #[test]
+    fn a_start_raced_by_an_add_leaves_the_processor_on_and_a_second_start_already_on() {
+        let (psci, presence) = psci_given(false);
+        let added = std::rc::Rc::new(std::cell::Cell::new(false));
+        BETWEEN.with(|between| {
+            let (presence, added) = (presence.clone(), added.clone());
+            *between.borrow_mut() = Some(Box::new(move || {
+                if !added.replace(true) {
+                    presence.add(1).expect("given");
+                }
+            }));
+        });
+        assert_eq!(
+            psci.start(1, 0x8000, 0, &|_: libc::pthread_t| {}),
+            SUCCESS,
+            "the start goes on once the processor is given"
+        );
+        BETWEEN.with(|between| *between.borrow_mut() = None);
+        assert!(added.get(), "the add ran between the steps");
+        assert!(psci.on[1].load(Ordering::SeqCst), "it is on");
+        assert_eq!(
+            psci.start(1, 0x8000, 0, &|_: libc::pthread_t| {}),
+            ALREADY_ON,
+            "a second start of the running processor"
         );
     }
 
