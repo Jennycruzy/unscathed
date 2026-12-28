@@ -10,6 +10,7 @@ if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     status=$(mktemp)
     # The installer's root tests that this kernel cannot run (it makes no link of a kind they make) say so here, one
     # line each, and are counted in the last line: a pass here is not one that ran them.
+    # So do the vmm's KVM tests whose host lacks what they need (LACKING lines).
     VIRTAX_CHECK_SKIPPED=$(mktemp)
     export VIRTAX_CHECK_SKIPPED
     trap 'rm -f "$log" "$status" "$VIRTAX_CHECK_SKIPPED"' EXIT
@@ -27,7 +28,9 @@ if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     unbuilt=$(sed -n 's/^NOT FOR ARM64 //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd' ' -)
     emulated=$(grep -c '^UNDER EMULATION ' "$VIRTAX_CHECK_SKIPPED" || true)
     native_only=$(sed -n 's/^NATIVE ARM64 ONLY //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd';' - | sed 's/;/; /g')
-    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", among them $native_only")"
+    lacking=$(grep -c '^LACKING ' "$VIRTAX_CHECK_SKIPPED" || true)
+    tests=$((tests - lacking))
+    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ "$lacking" = 0 ] || echo "; $lacking tests did NOT run, for want of what this host cannot give (each named above: LACKING)")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", among them $native_only")"
     exit 0
 fi
 
@@ -204,6 +207,15 @@ done
 built=$(cargo test --package virtax-fabric --lib --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
     sudo -n "$tests" --ignored as_root
+done
+# The vmm's own tests on a real KVM (its processors, clocks, interrupts, devices). A test whose host cannot give what it
+# needs (no /dev/vhost-net, no VIRTAX_TRY_TAP) says so in one LACKING line (worker/vmm/src/lacking.rs) and is counted
+# apart in the last line, not failed: the check machine is itself a machine under nested KVM, with no vhost_net.
+built=$(cargo test --package virtax-vmm --lib --no-run --message-format=json)
+found=$(printf '%s\n' "$built" | grep '"profile":{[^}]*"test":true}' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+test -n "$found"
+for tests in $found; do
+    sudo -n env VIRTAX_CHECK_SKIPPED="${VIRTAX_CHECK_SKIPPED:-}" "$tests" --ignored
 done
 built=$(cargo test --package virtax-init --test tunnel --no-run --message-format=json)
 found=$(printf '%s\n' "$built" | grep '"kind":\["test"\]' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
