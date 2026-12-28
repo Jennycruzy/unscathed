@@ -98,19 +98,13 @@ impl Api {
     /// yet, so that it never answers a time other than the one it keeps; a
     /// control node that does not lead asks the leader, and has nothing to
     /// say when the leader cannot be asked or watches another raise.
-    async fn raise_due(
-        &self,
-        to: u32,
-        after: std::time::Duration,
-    ) -> Option<std::time::SystemTime> {
+    async fn raise_due(&self, to: u32) -> Option<std::time::SystemTime> {
         if self.cluster.is_leader() {
-            return Some(self.raise.due_or_begin(
-                to,
-                after,
-                std::time::Instant::now(),
-                std::time::SystemTime::now(),
-                |to, due| self.cluster.say_raise_due(Some((to, due))),
-            ));
+            // As the leader's loop judges it: no due time while a raise is
+            // held back, and the wait a raise into the fourteenth rules asks.
+            return crate::build::due_here(&self.cluster, &self.raise)
+                .filter(|(watched, _)| *watched == to)
+                .map(|(_, due)| due);
         }
         match self.cluster.leader_raise_due().await {
             Ok(Some((watched, due))) if watched == to => Some(due),
@@ -309,7 +303,6 @@ impl Service for Api {
             .iter()
             .map(|control| control.name.to_string())
             .collect();
-        let after = std::time::Duration::from_secs(self.cluster.common().raise_after.0);
         let raise = match virtax_cluster::rules::raise(&state, &names) {
             Some(raise) => Some(Raise {
                 to: raise.to,
@@ -319,21 +312,57 @@ impl Service for Api {
                     .map(|waiting| RaiseWaitsFor {
                         node: waiting.node,
                         applies: waiting.applies,
+                        holds: Vec::new(),
                     })
                     .collect(),
                 due: None,
             }),
-            None => match virtax_cluster::rules::raisable(&state, &names) {
+            // A raise into the fourteenth rules that a live node that is no
+            // member holds back has no due time; one it does not waits at
+            // least as long as the leader takes to hear every node.
+            None => match virtax_cluster::rules::raisable(&state, &names).filter(|to| {
+                crate::build::raise_to(
+                    &state,
+                    Some(*to),
+                    &crate::build::holders_of(&self.cluster, &state),
+                )
+                .is_some()
+            }) {
                 Some(to) => Some(Raise {
                     to,
                     waits_for: Vec::new(),
-                    due: self
-                        .raise_due(to, after)
-                        .await
-                        .map(prost_types::Timestamp::from),
+                    due: self.raise_due(to).await.map(prost_types::Timestamp::from),
                 }),
                 None => None,
             },
+        };
+        // A raise into the fourteenth rules waits too for each live node that
+        // holds addresses and is no member: it is named with them.
+        let holders = crate::build::holders_of(&self.cluster, &state);
+        let named = |holders: std::collections::BTreeMap<String, Vec<String>>| {
+            holders
+                .into_iter()
+                .map(|(node, holds)| RaiseWaitsFor {
+                    node,
+                    applies: None,
+                    holds,
+                })
+                .collect::<Vec<_>>()
+        };
+        let raise = match raise {
+            Some(mut raise) => {
+                if crate::build::raise_to(&state, Some(raise.to), &holders).is_none() {
+                    raise.waits_for.extend(named(holders));
+                }
+                Some(raise)
+            }
+            None => virtax_cluster::rules::raisable(&state, &names)
+                .filter(|to| crate::build::raise_to(&state, Some(*to), &holders).is_none())
+                .map(|to| Raise {
+                    to,
+                    waits_for: named(holders),
+                    due: None,
+                }),
         };
         Ok(Response::new(VersionAnswer {
             build: String::from(build),

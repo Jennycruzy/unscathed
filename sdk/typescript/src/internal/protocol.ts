@@ -67,7 +67,7 @@ export const messages: Record<string, MessageTable> = {
   "virtax.control.cluster.VersionRequest": {"fields":[],"oneofs":[]},
   "virtax.control.cluster.VersionAnswer": {"fields":[["build",1,"string",null,0],["differing",2,"string",null,1],["rules",3,"uint32",null,0],["raise",4,"message","virtax.control.cluster.Raise",4]],"oneofs":[["_raise",["raise"],true]]},
   "virtax.control.cluster.Raise": {"fields":[["to",1,"uint32",null,0],["waits_for",2,"message","virtax.control.cluster.RaiseWaitsFor",1],["due",3,"message","google.protobuf.Timestamp",0]],"oneofs":[]},
-  "virtax.control.cluster.RaiseWaitsFor": {"fields":[["node",1,"string",null,0],["applies",2,"message","virtax.cluster.Applies",4]],"oneofs":[["_applies",["applies"],true]]},
+  "virtax.control.cluster.RaiseWaitsFor": {"fields":[["node",1,"string",null,0],["applies",2,"message","virtax.cluster.Applies",4],["holds",3,"string",null,1]],"oneofs":[["_applies",["applies"],true]]},
   "virtax.control.cluster.LeadershipRequest": {"fields":[],"oneofs":[]},
   "virtax.control.cluster.LeadershipAnswer": {"fields":[["leader",1,"message","virtax.cluster.Control",0]],"oneofs":[]},
   "virtax.control.cluster.EventsRequest": {"fields":[["after",1,"uint64",null,4],["follow",2,"bool",null,4],["machine",3,"string",null,4],["node",4,"string",null,4]],"oneofs":[["_after",["after"],true],["_follow",["follow"],true],["_machine",["machine"],true],["_node",["node"],true]]},

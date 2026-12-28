@@ -675,6 +675,15 @@ impl Proposer {
     }
 }
 
+/// What the leader says of a node that says it holds addresses and is no
+/// member by the name it reports as: from the fourteenth rules it holds
+/// none, and at the raise into them what it held is held by none.
+pub const NOT_A_MEMBER: &str = "this node says it holds addresses and is not a member by the name it reports as: join it under that name, or its addresses are held by none from rules 14";
+
+/// How often the leader says again, while it lasts, what [`NOT_A_MEMBER`]
+/// says of a node.
+pub const SAID_AGAIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
 pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
 /// What holds each node up, as it last said, by name.
@@ -694,6 +703,8 @@ pub struct Nodes {
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
+    /// When the leader last said that each node holds nothing as no member.
+    unheld: Mutex<BTreeMap<String, std::time::Instant>>,
     raise_due: crate::RaiseDue,
     raise_answer: crate::RaiseAnswer,
     reports_answer: crate::ReportsAnswer,
@@ -1271,6 +1282,25 @@ impl Nodes {
         }
     }
 
+    /// Says, at warn, that `node` holds none of the addresses it says it
+    /// holds, being no member by the name it reports as: once, and once an
+    /// hour while it goes on saying so.
+    fn say_unheld(&self, node: &str, held: &[crate::proto::RangeHeld]) {
+        let now = std::time::Instant::now();
+        let Ok(mut said) = self.unheld.lock() else {
+            return;
+        };
+        if said
+            .get(node)
+            .is_some_and(|at| now.saturating_duration_since(*at) < SAID_AGAIN)
+        {
+            return;
+        }
+        said.insert(node.to_owned(), now);
+        let addresses: Vec<&str> = held.iter().map(|one| one.address.as_str()).collect();
+        tracing::warn!(node, addresses = addresses.join(", "), "{}", NOT_A_MEMBER);
+    }
+
     fn told_applies(&self, from: &str, applies: Option<crate::proto::Applies>) {
         if let (Some(applies), Ok(mut said)) = (applies, self.said.lock()) {
             said.insert(from.to_owned(), applies);
@@ -1700,6 +1730,9 @@ impl nodes_server::Nodes for Nodes {
             .get(&request.from)
             .and_then(|listener| listener.dns.clone());
         let may_hold = crate::apply::may_hold(&self.repository.agreed().1, &request.from);
+        if leading && !may_hold && !held.is_empty() {
+            self.say_unheld(&request.from, &held);
+        }
         if leading && may_hold && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {
                 change: Some(crate::proto::change::Change::HoldAddresses(
@@ -1734,6 +1767,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         ranges: cluster.common.ranges.clone(),
         repository: Arc::clone(&cluster.repository),
         builds: Mutex::default(),
+        unheld: Mutex::default(),
         raise_due: Arc::clone(&cluster.raise_due),
         raise_answer: Arc::clone(&cluster.raise_answer),
         reports_answer: Arc::clone(&cluster.reports_answer),

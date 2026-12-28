@@ -783,9 +783,16 @@ fn version(answer: &api::VersionAnswer) -> View {
         let waiting: Vec<String> = raise
             .waits_for
             .iter()
-            .map(|one| match one.applies {
-                Some(applies) => format!("{}, which applies up to {}", one.node, applies.to),
-                None => format!("{}, which has not said what it applies", one.node),
+            .map(|one| match (one.applies, one.holds.is_empty()) {
+                (_, false) => format!(
+                    "{}, which holds {} and is not a member: join it",
+                    one.node,
+                    one.holds.join(", ")
+                ),
+                (Some(applies), true) => {
+                    format!("{}, which applies up to {}", one.node, applies.to)
+                }
+                (None, true) => format!("{}, which has not said what it applies", one.node),
             })
             .collect();
         lines.push(View::Text(format!(
