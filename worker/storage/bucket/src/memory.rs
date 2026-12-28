@@ -65,9 +65,9 @@ pub struct MemoryObjects {
     /// How many reads and HEADs to come find no object, though it is there,
     /// as a store does while an object is moved onto its key.
     missing: AtomicU64,
-    /// One key's HEADs to come that find no object, though it is there, and
-    /// how many: as `missing`, for that key's HEADs alone.
-    missing_at: Mutex<Option<(String, u64)>>,
+    /// Keys whose HEADs to come find no object, though it is there, and how
+    /// many each: as `missing`, for those keys' HEADs alone.
+    missing_at: Mutex<HashMap<String, u64>>,
     /// How far apart it would have two writings of one name, as a store
     /// that holds a name to a count of writings in a window says it.
     rewrites_apart: Mutex<Option<Duration>>,
@@ -265,10 +265,10 @@ impl MemoryObjects {
     /// Answers the next `count` HEADs of `key` alone as of no object,
     /// though it is there; its reads find it.
     pub fn missing_heads_next_at(&self, key: &str, count: u64) {
-        *self
-            .missing_at
+        self.missing_at
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.to_owned(), count));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_owned(), count);
     }
 
     /// Whether this HEAD of `key` finds no object, as
@@ -278,8 +278,8 @@ impl MemoryObjects {
             .missing_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match at.as_mut() {
-            Some((missing, left)) if missing == key && *left > 0 => {
+        match at.get_mut(key) {
+            Some(left) if *left > 0 => {
                 *left -= 1;
                 true
             }

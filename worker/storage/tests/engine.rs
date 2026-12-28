@@ -817,6 +817,21 @@ impl Place {
         Self::new_of_blocks(512 * MIB, 4 * MIB, 2 * MIB, block)
     }
 
+    /// As [`Place::small`], its pool on a bucket held in memory whatever
+    /// `VIRTAX_TEST_POOL` says, appending or not, and the bucket itself: for
+    /// the tests of what a bucket pool alone does.
+    fn small_on_memory(appending: bool) -> (Self, Arc<virtax_storage::bucket::MemoryObjects>) {
+        let mut place = Self::small();
+        let objects = Arc::new(match appending {
+            true => virtax_storage::bucket::MemoryObjects::appending(),
+            false => virtax_storage::bucket::MemoryObjects::default(),
+        });
+        let settings = suite_settings(512 * MIB, place.segment);
+        place.bucket = Some((TestBucket::Memory(Arc::clone(&objects)), settings));
+        place.tally = None;
+        (place, objects)
+    }
+
     /// As [`Place::small`], its pool on the zonal client over the zonal
     /// stand-in whatever `VIRTAX_TEST_POOL` says: for the tests of what the
     /// zonal store itself does.
@@ -11381,59 +11396,119 @@ fn small_writes_that_meet_at_the_log_and_never_wait_for_room() {
 /// A piece of a live layer's log pushed before a restart holds its bytes
 /// when what the restart left unpushed is pushed into it after, though the
 /// bucket reads it missing once then: read from the pool on another worker,
-/// the volume is whole.
+/// the volume is whole. On a bucket held in memory, appending and not.
 #[test]
 fn a_piece_pushed_before_a_restart_keeps_its_bytes_when_the_push_goes_on_in_it() {
-    let place = Place::small();
-    let Some(objects) = place.bucket.as_ref().and_then(|(bucket, _)| match bucket {
-        TestBucket::Memory(objects) => Some(Arc::clone(objects)),
-        _ => None,
-    }) else {
-        return;
-    };
-    let mut model = Model::new(8 * MIB);
-    open_on(&place, "worker-0");
-    let first = pattern(1, 64 * 1024);
-    let engine = place.worker("worker-0");
-    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-    model.write(&disk, 0, &first);
-    disk.flush().expect("a flush");
-    settle(&engine);
-    // Kept on this worker's disk alone: the pool is out of reach until the
-    // worker stops.
-    place.set_broken(true);
-    model.write(&disk, 64 * 1024, &pattern(2, 64 * 1024));
-    disk.flush().expect("a flush, kept on this worker's disk");
-    let _ = engine.stop();
-    place.set_broken(false);
-    drop(disk);
-    drop(engine);
-    // The piece of the log the first write went into, by what it holds:
-    // its HEAD finds it missing once after the restart.
-    let tail = objects
-        .keys()
-        .into_iter()
-        .find(|key| {
-            objects
-                .piece(key)
-                .is_some_and(|piece| piece.windows(4096).any(|window| window == &first[..4096]))
-        })
-        .expect("the log's piece with the first write");
-    objects.missing_heads_next_at(&tail, 1);
-    let engine = place.worker("worker-0");
-    let disk = engine
-        .warm(&VolumeName::from("v"))
-        .expect("warm after a restart");
-    model.check(&disk);
-    settle(&engine);
-    let _ = engine.stop();
-    drop(disk);
-    drop(engine);
-    open_on(&place, "worker-1");
-    let other = place.worker("worker-1");
-    model.check(
-        &other
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let mut model = Model::new(8 * MIB);
+        open_on(&place, "worker-0");
+        let first = pattern(1, 64 * 1024);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        model.write(&disk, 0, &first);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        // Kept on this worker's disk alone: the pool is out of reach until
+        // the worker stops.
+        place.set_broken(true);
+        model.write(&disk, 64 * 1024, &pattern(2, 64 * 1024));
+        disk.flush().expect("a flush, kept on this worker's disk");
+        let _ = engine.stop();
+        place.set_broken(false);
+        drop(disk);
+        drop(engine);
+        // The piece of the log the first write went into, by what it holds:
+        // its HEAD finds it missing once after the restart.
+        let tail = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects
+                    .piece(key)
+                    .is_some_and(|piece| piece.windows(4096).any(|window| window == &first[..4096]))
+            })
+            .expect("the log's piece with the first write");
+        objects.missing_heads_next_at(&tail, 1);
+        let engine = place.worker("worker-0");
+        let disk = engine
             .warm(&VolumeName::from("v"))
-            .expect("warm on worker-1, read from the pool"),
-    );
+            .expect("warm after a restart");
+        model.check(&disk);
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        open_on(&place, "worker-1");
+        let other = place.worker("worker-1");
+        model.check(
+            &other
+                .warm(&VolumeName::from("v"))
+                .expect("warm on worker-1, read from the pool"),
+        );
+    }
+}
+
+/// A checkpoint written after a restart into a slot written before it, the
+/// slot's first piece found missing once by its HEAD: the slot keeps its
+/// header, and an open from the pool on another worker reads the layer from
+/// that newest checkpoint, whole. On a bucket held in memory, appending and
+/// not.
+#[test]
+fn a_checkpoint_written_after_a_restart_keeps_its_slot_s_header() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let size = 32 * MIB;
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(size);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        // Two checkpoints: both slots hold one.
+        for seed in [41, 42, 43] {
+            scribble(&mut model, &disk, seed, 600);
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        let _ = engine.stop();
+        // As the stop left it: a stop may write one more.
+        let before = stats(&engine, "v-0").checkpoint;
+        drop(disk);
+        drop(engine);
+        // After the restart, every object there finds its next HEAD missing.
+        for key in objects.keys() {
+            objects.missing_heads_next_at(&key, 1);
+        }
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm after a restart");
+        for seed in [44, 45] {
+            scribble(&mut model, &disk, seed, 600);
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        let _ = engine.stop();
+        let newest = stats(&engine, "v-0").checkpoint;
+        assert!(
+            newest > before,
+            "a checkpoint after the restart: {newest} {before}"
+        );
+        drop(disk);
+        drop(engine);
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-1"));
+        let other = place.worker("worker-1");
+        let disk = other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1, read from the pool");
+        assert_eq!(
+            stats(&other, "v-0").replayed_from,
+            newest,
+            "read from the newest checkpoint (appending: {appending})"
+        );
+        model.check(&disk);
+    }
 }

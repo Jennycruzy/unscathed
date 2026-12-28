@@ -2567,3 +2567,38 @@ fn a_look_whose_tag_moved_meanwhile_is_not_held() {
         );
     }
 }
+
+/// A piece its writer said is written, read after a start while the bucket
+/// answers it missing once, reads what the bucket has once it is there,
+/// never zeros, on every store.
+#[test]
+fn a_piece_said_written_reads_its_bytes_never_zeros_while_missing() {
+    for (store, objects) in [
+        ("appending", MemoryObjects::appending()),
+        ("plain", MemoryObjects::default()),
+        ("appending, held", MemoryObjects::appending_held()),
+    ] {
+        let objects = Arc::new(objects);
+        let started = |objects: &Arc<MemoryObjects>| {
+            BucketPool::new(
+                Arc::new(Arc::clone(objects)),
+                Settings {
+                    request: Duration::from_millis(300),
+                    patience: Duration::from_secs(2),
+                    tails_kept: 0,
+                    ..Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT)
+                },
+            )
+        };
+        let before = started(&objects);
+        before.write(0, &pattern(1, 8192)).expect("written");
+        before.flush().expect("put");
+        drop(before);
+        let after = started(&objects);
+        after.written(0, 8192);
+        objects.missing_next(1);
+        let mut read = vec![0; 8192];
+        after.read(0, &mut read).expect("read once it is there");
+        assert_eq!(differs(&read, &pattern(1, 8192)), None, "{store}");
+    }
+}

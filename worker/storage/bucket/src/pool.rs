@@ -791,6 +791,7 @@ impl BucketPool {
             state.pieces.remove(id);
             state.fresh.insert(*id);
             state.tags.remove(id);
+            state.said_written.remove(id);
         }
         state.kept.retain(|kept| !ids.contains(kept));
     }
@@ -1017,7 +1018,8 @@ impl BucketPool {
                     }
                     piece => {
                         let known = piece.is_some_and(|piece| piece.etag.is_some())
-                            || state.tags.contains_key(&id);
+                            || state.tags.contains_key(&id)
+                            || state.said_written.contains(&id);
                         Some((id, within, from, len, known))
                     }
                 })
