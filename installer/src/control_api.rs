@@ -7,7 +7,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 use virtax_cluster::apply::Named;
 use virtax_cluster::proto::{
-    Health, Ingress, Learner, Member, Membership, Placed, Placement, Worker, learner,
+    Health, Holding, Ingress, Learner, Member, Membership, Placed, Placement, Worker, learner,
 };
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
@@ -484,7 +484,7 @@ impl ControlSession {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut last_reported: Option<usize> = Some(machines.len());
+        let mut last_seen: Option<(usize, Option<Holding>)> = Some((machines.len(), None));
         let mut last_log = Instant::now();
 
         loop {
@@ -513,10 +513,18 @@ impl ControlSession {
                 );
             }
 
-            if last_reported != Some(remaining.len())
-                || last_log.elapsed() >= Duration::from_secs(30)
-            {
-                if remaining.is_empty() {
+            let holding = member
+                .holding
+                .clone()
+                .filter(|holding| !(holding.disks.is_empty() && holding.arriving.is_empty()));
+            let seen = (remaining.len(), holding.clone());
+            if last_seen.as_ref() != Some(&seen) || last_log.elapsed() >= Duration::from_secs(30) {
+                if let (true, Some(holding)) = (remaining.is_empty(), &holding) {
+                    println!(
+                        "  waiting for worker '{name}' to let go of {}...",
+                        held_said(holding)
+                    );
+                } else if remaining.is_empty() {
                     println!("  waiting for worker '{name}' drain state to settle...");
                 } else {
                     println!(
@@ -525,10 +533,19 @@ impl ControlSession {
                         format_machine_list(&remaining)
                     );
                 }
-                last_reported = Some(remaining.len());
+                last_seen = Some(seen);
                 last_log = Instant::now();
             }
 
+            if Instant::now() >= deadline
+                && let (true, Some(holding)) = (remaining.is_empty(), &holding)
+            {
+                bail!(
+                    "timed out after {}s waiting for worker '{name}' to drain: it still holds, and has not let go of, {}; worker remains in draining state (run 'vx node undrain {name}' to restore placement)",
+                    timeout.as_secs(),
+                    held_said(holding)
+                );
+            }
             if Instant::now() >= deadline {
                 bail!(
                     "timed out after {}s waiting for worker '{name}' to drain ({} machine(s) remaining: {}); worker remains in draining state (run 'vx node undrain {name}' to restore placement)",
@@ -919,4 +936,26 @@ where
         }
         tokio::time::sleep(pause.min(left())).await;
     }
+}
+
+/// What a draining worker still holds, as its holding names it, in the
+/// words of its drain's wait: "2 disk(s) (dsk-a, dsk-b) and 1 machine(s)
+/// arriving from it (mch-1)", each half only when it has any.
+pub(crate) fn held_said(holding: &Holding) -> String {
+    let mut halves = Vec::new();
+    if !holding.disks.is_empty() {
+        halves.push(format!(
+            "{} disk(s) ({})",
+            holding.disks.len(),
+            holding.disks.join(", ")
+        ));
+    }
+    if !holding.arriving.is_empty() {
+        halves.push(format!(
+            "{} machine(s) arriving from it ({})",
+            holding.arriving.len(),
+            holding.arriving.join(", ")
+        ));
+    }
+    halves.join(" and ")
 }

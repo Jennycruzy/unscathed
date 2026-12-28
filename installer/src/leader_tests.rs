@@ -305,3 +305,29 @@ fn a_refused_key_is_told_apart_from_a_node_that_cannot_be_asked() {
     assert_eq!(classified(Ok(answer(Some("")))), Asked::NoLeaderYet);
     assert_eq!(classified(Ok(answer(None))), Asked::NoLeaderYet);
 }
+
+#[test]
+fn a_draining_worker_s_holding_is_said_in_the_spec_s_words_each_half_only_when_it_has_any() {
+    use virtax_cluster::proto::Holding;
+
+    use crate::control_api::held_said;
+    let holding = |disks: &[&str], arriving: &[&str]| Holding {
+        disks: disks.iter().map(|disk| (*disk).to_owned()).collect(),
+        arriving: arriving
+            .iter()
+            .map(|machine| (*machine).to_owned())
+            .collect(),
+    };
+    assert_eq!(
+        format!(
+            "waiting for worker 'w1' to let go of {}...",
+            held_said(&holding(&["dsk-a", "dsk-b"], &["mch-1"]))
+        ),
+        "waiting for worker 'w1' to let go of 2 disk(s) (dsk-a, dsk-b) and 1 machine(s) arriving from it (mch-1)..."
+    );
+    assert_eq!(held_said(&holding(&["dsk-a"], &[])), "1 disk(s) (dsk-a)");
+    assert_eq!(
+        held_said(&holding(&[], &["mch-1", "mch-2"])),
+        "2 machine(s) arriving from it (mch-1, mch-2)"
+    );
+}
