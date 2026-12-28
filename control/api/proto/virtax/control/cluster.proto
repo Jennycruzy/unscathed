@@ -29,6 +29,8 @@ message NoSuchNode {
 
 message NotDrained {
   string node = 1;
+  // From rules 14: the disks the worker still holds and has not let go.
+  repeated string disks = 2;
 }
 
 message NotWorker {

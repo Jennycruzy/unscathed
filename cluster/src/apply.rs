@@ -1315,7 +1315,11 @@ fn placement(state: &mut State, node: &str, to: proto::Placement) -> Applied {
 fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     let member = member_at(state, &change.node)?;
     if is_worker(member) && member.membership() != proto::Membership::Drained {
-        return Err(proto::NotDrained { node: change.node }.into());
+        return Err(proto::NotDrained {
+            node: change.node,
+            disks: Vec::new(),
+        }
+        .into());
     }
     let dead = member.health() == proto::Health::Dead;
     let held: Vec<String> = state
@@ -1329,7 +1333,11 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     // that worker had.
     let fourteenth = crate::rules::fourteenth(state);
     if fourteenth && !held.is_empty() && !dead {
-        return Err(proto::NotDrained { node: change.node }.into());
+        return Err(proto::NotDrained {
+            node: change.node,
+            disks: held,
+        }
+        .into());
     }
     state.delete::<Members>(&change.node);
     state.delete::<Pools>(&change.node);

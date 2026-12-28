@@ -654,9 +654,10 @@ fn table() -> Vec<Sent> {
             name: "virtax.cluster.NotDrained",
             detail: cluster::NotDrained {
                 node: "worker-1".into(),
+                disks: vec!["disk-1".into()],
             }
             .encode_to_vec(),
-            shown: &["node worker-1"],
+            shown: &["node worker-1", "disks disk-1"],
             class: Class::Conflict,
             is: |e| matches!(e, Error::Conflict(Conflict::NotDrained { .. })),
         },
@@ -666,9 +667,10 @@ fn table() -> Vec<Sent> {
             name: "virtax.control.cluster.NotDrained",
             detail: api::cluster::NotDrained {
                 node: "worker-1".into(),
+                disks: vec!["disk-1".into()],
             }
             .encode_to_vec(),
-            shown: &["node worker-1"],
+            shown: &["node worker-1", "disks disk-1"],
             class: Class::Conflict,
             is: |e| matches!(e, Error::Conflict(Conflict::NotDrained { .. })),
         },

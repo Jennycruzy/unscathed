@@ -1105,10 +1105,13 @@ pub enum Conflict {
         /// The block.
         block: String,
     },
-    /// The worker still has machines on it.
+    /// The worker still has machines on it, or, from the cluster's
+    /// fourteenth rules, still holds disks it has not let go.
     NotDrained {
         /// The worker.
         node: NodeName,
+        /// The disks it still holds, when that is why it does not leave.
+        disks: Vec<String>,
     },
     /// The machine is not between two workers: it runs, or is paused, where the cluster has it, or it was never
     /// moved, so there is nothing to bring back.
@@ -1415,7 +1418,9 @@ impl fmt::Display for Conflict {
             Self::NoEndpointThere { node } => Said::new(self.reason()).field("node", node),
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
-            Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
+            Self::NotDrained { node, disks } => Said::new(self.reason())
+                .field("node", node)
+                .maybe("disks", (!disks.is_empty()).then(|| disks.join(", "))),
             Self::NotArriving { machine } => Said::new(self.reason()).field("machine", machine),
             Self::RunsThere { machine, on } | Self::NotHeard { machine, on } => {
                 Said::new(self.reason())
@@ -2292,12 +2297,14 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: cluster::NotDrained = decoded(bytes)?;
             Error::Conflict(Conflict::NotDrained {
                 node: it.node.into(),
+                disks: it.disks,
             })
         }
         "virtax.control.cluster.NotDrained" => {
             let it: api::cluster::NotDrained = decoded(bytes)?;
             Error::Conflict(Conflict::NotDrained {
                 node: it.node.into(),
+                disks: it.disks,
             })
         }
         "virtax.machine.NoRoom" => {

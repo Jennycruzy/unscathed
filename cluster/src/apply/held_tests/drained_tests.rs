@@ -1,6 +1,6 @@
 //! From the fourteenth rules a draining worker is drained only once it holds
 //! no disk it has not let go and no machine that moved from it is on its
-//! way; a worker that holds a disk does not leave, and a
+//! way; a worker that holds a disk does not leave and is told which, and a
 //! dead one leaves with its disks said lost by it. Below them a worker is
 //! drained once no machine is on it, and its leave lets its disks go.
 
@@ -116,7 +116,7 @@ fn from_the_fourteenth_rules_a_worker_is_drained_only_once_it_has_let_its_disks_
 }
 
 #[test]
-fn from_the_fourteenth_rules_a_worker_that_holds_a_disk_does_not_leave() {
+fn from_the_fourteenth_rules_a_worker_that_holds_a_disk_does_not_leave_and_is_told_which() {
     let mut state = stopped_on_w1(14);
     // Drained as the thirteenth rules had it, before the raise: it stays
     // drained, and does not leave while it holds d1.
@@ -124,7 +124,7 @@ fn from_the_fourteenth_rules_a_worker_that_holds_a_disk_does_not_leave() {
         member.set_membership(proto::Membership::Drained);
     });
     let refused = not_drained(leave(&mut state, "w1"));
-    assert_eq!(refused.node, "w1");
+    assert_eq!(refused.disks, ["d1"]);
     assert_eq!(held(&state, "d1").as_deref(), Some("w1"));
     dropped(&mut state, "w1", "d1");
     done::<proto::Left>(leave(&mut state, "w1"));

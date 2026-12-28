@@ -204,9 +204,9 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// once no machine is on it, it holds no disk it has not let go, and no
 /// machine that moved from it is still on its way; a worker that is dead is
 /// drained once no machine is on it, as before. A worker that still holds a
-/// disk does not leave; a dead one leaves, and the disks it held are said
-/// lost by it and stay held by it, never nobody's. The raise repairs
-/// nothing: a worker drained before it stays drained.
+/// disk does not leave, and is told which disks; a dead one leaves, and the
+/// disks it held are said lost by it and stay held by it, never nobody's. The
+/// raise repairs nothing: a worker drained before it stays drained.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.
