@@ -431,6 +431,12 @@ pub fn follow(helper: &VcpuFd, first: &VcpuFd) -> anyhow::Result<()> {
                 .set_cpuid2(&cpuid)
                 .context("the helper does not take processor 0's CPUID")
         });
+    cpuid.and(follow_clock(helper, first))
+}
+
+/// Gives `helper` processor 0's TSC rate and offset: what [`follow`] sets
+/// whatever KVM does with the CPUID.
+fn follow_clock(helper: &VcpuFd, first: &VcpuFd) -> anyhow::Result<()> {
     let rate = match first.get_tsc_khz() {
         Ok(khz) if helper.get_tsc_khz().ok() != Some(khz) => helper
             .set_tsc_khz(khz)
@@ -444,7 +450,7 @@ pub fn follow(helper: &VcpuFd, first: &VcpuFd) -> anyhow::Result<()> {
             tsc_offset(helper, SET_DEVICE_ATTR, &mut offset)
                 .context("the helper does not take processor 0's TSC offset")
         });
-    cpuid.and(rate).and(offset)
+    rate.and(offset)
 }
 
 pub fn still(vm: &VmFd, vcpus: &[&VcpuFd]) -> anyhow::Result<Still> {
@@ -936,7 +942,8 @@ mod tests {
     /// On KVM: the helper of a machine's refill (`vm::refill`), set as
     /// processor 0 after each write of the processors' TSCs (a start, a
     /// restore, a resume), leaves the clock KVM gives the machine (kvm-clock's
-    /// masterclock, KVM_CLOCK_TSC_STABLE) as a machine without it has it; a
+    /// masterclock, KVM_CLOCK_TSC_STABLE) as a machine without it has it, also
+    /// when it is given processor 0's rate and offset and not its CPUID; a
     /// helper left out of a write turns it off.
     #[test]
     #[ignore = "needs /dev/kvm"]
@@ -1011,6 +1018,27 @@ mod tests {
                 "at a restore, the helper set as processor 0: {follows}"
             );
         }
+
+        // A helper whose CPUID KVM refused: `follow` sets its rate and offset
+        // all the same, and the clock stays as it was, at a start and at a
+        // restore.
+        let (vm, vcpus, helper) = machine(true);
+        let helper = helper.expect("a helper");
+        follow_clock(&helper, &vcpus[0]).expect("its rate and offset");
+        assert!(
+            stable(&vm),
+            "at a start, the helper given processor 0's rate and offset and no CPUID"
+        );
+        let (vm, restored, helper) = machine(true);
+        let helper = helper.expect("a helper");
+        for (vcpu, saved) in restored.iter().zip(&saved) {
+            restore_processor(vcpu, saved, &host).expect("restored");
+        }
+        follow_clock(&helper, &restored[0]).expect("its rate and offset");
+        assert!(
+            stable(&vm),
+            "at a restore, the helper given processor 0's rate and offset and no CPUID"
+        );
 
         // A resume: the clocks read at the hold and set back, the helper among
         // the processors or not.
