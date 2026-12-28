@@ -104,6 +104,10 @@ pub trait Through: Send + Sync {
         self.inner().let_go_unwritten(at, len);
     }
 
+    fn written(&self, at: u64, len: u64) {
+        self.inner().written(at, len);
+    }
+
     fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, PoolFailure> {
         self.inner().delete(at, len, freed)
     }
@@ -223,6 +227,10 @@ macro_rules! through {
 
             fn let_go_unwritten(&self, at: u64, len: u64) {
                 crate::through::Through::let_go_unwritten(self, at, len);
+            }
+
+            fn written(&self, at: u64, len: u64) {
+                crate::through::Through::written(self, at, len);
             }
 
             fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, virtax_storage::engine::PoolFailure> {

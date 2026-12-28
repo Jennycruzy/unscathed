@@ -141,6 +141,13 @@ pub trait PoolIo: Send + Sync {
     /// a later flush. Nothing, for a pool that writes in place.
     fn let_go_unwritten(&self, _at: u64, _len: u64) {}
 
+    /// Notes `[at, at + len)` as written in the pool by this worker's
+    /// pushes that were answered: a pool that keeps what it knows of its
+    /// objects apart from their bytes (a bucket) takes the pieces holding
+    /// it as written, though it keeps nothing of them now. Nothing, for the
+    /// others.
+    fn written(&self, _at: u64, _len: u64) {}
+
     /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
     /// back that no worker reads any more: not at all (false) when it has
     /// been written to here since. Nothing, for a pool that keeps its bytes
@@ -572,6 +579,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn let_go_unwritten(&self, at: u64, len: u64) {
         virtax_bucket::BucketPool::let_go_unwritten(self, at, len);
+    }
+
+    fn written(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::written(self, at, len);
     }
 
     fn forget(&self, at: u64, len: u64) {
