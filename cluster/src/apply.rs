@@ -2509,8 +2509,22 @@ pub(crate) fn addresses_held_once(state: &mut State) {
     }
 }
 
+/// Whether `node` may hold addresses: from the fourteenth rules only a
+/// member or a control node the cluster knows; a node that left holds none,
+/// whatever it says.
+pub(crate) fn may_hold(state: &State, node: &str) -> bool {
+    let node = String::from(node);
+    !crate::rules::fourteenth(state)
+        || state.table::<Members>().get(&node).is_some()
+        || state.table::<ControlBuilds>().get(&node).is_some()
+}
+
 fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
+    if !may_hold(state, &hold.node) {
+        tracing::info!(node = hold.node, "a hold of a node that is no member changes nothing");
+        return noted();
+    }
     let before = listeners(state);
     state.delete::<Listeners>(&hold.node);
     if let Some(dns) = hold.dns {

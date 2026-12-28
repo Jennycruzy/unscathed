@@ -910,6 +910,11 @@ fn from_the_fourteenth_rules_a_node_that_leaves_holds_no_address() {
             still,
             "at rules {rules}: the host's addresses after the leave"
         );
+        // The node that left goes on running and says its hold again, as
+        // every node does at each report: from the fourteenth it holds
+        // nothing by it.
+        hold(&mut state, "i1");
+        assert_eq!(holder(&state), left, "at rules {rules}: after i1's hold again");
         hold(&mut state, "i2");
         assert_eq!(holder(&state), after, "at rules {rules}: after i2's hold");
     }
