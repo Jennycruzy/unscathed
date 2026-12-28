@@ -2632,6 +2632,11 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
         });
     }
     state.hand_over(&to, &from, &live);
+    // From the fourteenth rules a worker a move is undone off has the
+    // machine no more: a drain that waited for it ends.
+    if crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     Ok(answer)
 }
 

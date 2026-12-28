@@ -419,3 +419,67 @@ fn from_the_fourteenth_rules_a_worker_is_drained_once_a_machine_on_it_is_stopped
         );
     }
 }
+
+/// From the fourteenth rules a worker a move is undone off is drained once
+/// the machine is back where it came from: w2 drains while m1 arrives on it
+/// from w1, and the move is undone.
+#[test]
+fn from_the_fourteenth_rules_a_worker_a_move_is_undone_off_is_drained() {
+    for (rules, drained) in [(13, false), (14, true)] {
+        let mut state = at(rules);
+        disk(&mut state, "d1");
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        state.update::<Machines, _>(&String::from("m1"), |machine| {
+            machine.on = Some(String::from("w2"));
+            machine.arriving = Some(proto::Arriving {
+                from: String::from("w1"),
+            });
+        });
+        drain(&mut state, "w2");
+        assert_eq!(
+            membership(&state, "w2"),
+            proto::Membership::Draining,
+            "m1 is on it"
+        );
+        done::<proto::Placed>(apply(
+            &mut state,
+            change(Change::BringBack(proto::BringBack {
+                machine: String::from("m1"),
+                from: String::from("w1"),
+                to: String::from("w2"),
+            })),
+        ));
+        assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
+        assert_eq!(
+            membership(&state, "w2") == proto::Membership::Drained,
+            drained,
+            "at rules {rules}"
+        );
+    }
+}
+
+/// The new paths do not skip what the fourteenth rules wait for: a machine
+/// stopped on a draining worker whose disk the worker still holds leaves it
+/// Draining, saying the disk, until the worker lets it go.
+#[test]
+fn from_the_fourteenth_rules_a_stop_on_a_draining_worker_still_waits_for_its_disk() {
+    let mut state = at(14);
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    drain(&mut state, "w1");
+    state.update::<Volumes, _>(&String::from("d1"), |volume| {
+        volume.held = Some(String::from("w1"));
+    });
+    stop(&mut state, "m1");
+    transition(&mut state, "m1", Phase::Stopped);
+    assert_eq!(held::machine(&state, 0).on, None);
+    assert_eq!(membership(&state, "w1"), proto::Membership::Draining);
+    assert_eq!(
+        crate::apply::holding(&state, "w1").map(|holding| holding.disks),
+        Some(vec![String::from("d1")]),
+        "it says the disk it still holds"
+    );
+    dropped(&mut state, "w1", "d1");
+    assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+}
