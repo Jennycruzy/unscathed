@@ -867,6 +867,14 @@ mod tests {
         let stable = |vm: &VmFd| {
             vm.get_clock().expect("the clock reads").flags & kvm_bindings::KVM_CLOCK_TSC_STABLE
         };
+        // KVM works out its masterclock when the clock is set, as the hold's
+        // end sets it: before that a new machine's says nothing.
+        let clock = vm.get_clock().expect("the clock reads");
+        vm.set_clock(&kvm_clock_data {
+            clock: clock.clock,
+            ..Default::default()
+        })
+        .expect("the clock is set");
         let was_stable = stable(&vm);
         let still = still(&vm, &held).expect("read");
         let khz = u64::from(vcpus[0].get_tsc_khz().expect("its rate"));
