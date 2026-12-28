@@ -523,7 +523,6 @@ impl Engine {
             })
     }
 
-    /// What the room keeper has done so far.
     /// For a test: runs `then` on a thread of its own during the room
     /// keeper's next turn, before it lets anything go.
     #[cfg(feature = "testing")]
@@ -550,6 +549,7 @@ impl Engine {
         self.shared.droppable_count()
     }
 
+    /// What the room keeper has done so far.
     pub fn room_kept(&self) -> RoomKept {
         RoomKept {
             turns: self.kept_room.turns.load(Ordering::Relaxed),
