@@ -16,7 +16,6 @@ from virtax._proto.virtax.control import fs_pb2
 
 from .fake import serving
 
-
 # How long a write that ended cleanly waits to hear that it was cancelled instead.
 CUT_HEARD = 1.0
 
