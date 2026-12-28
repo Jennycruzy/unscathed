@@ -2107,7 +2107,7 @@ mod tests {
     #[test]
     fn a_status_outside_the_classes_is_read_as_the_note_says() {
         for (code, class) in [
-            (tonic::Code::OutOfRange, Class::Invalid),
+            (tonic::Code::OutOfRange, Class::Exhausted),
             (tonic::Code::Unauthenticated, Class::Forbidden),
             (tonic::Code::AlreadyExists, Class::Conflict),
             (tonic::Code::Aborted, Class::Conflict),
