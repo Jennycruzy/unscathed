@@ -776,20 +776,89 @@ impl Hosts {
         // not started there.
         let into =
             std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(files.as_os_str()))?;
-        // SAFETY: crate::oom::set_own, setgroups, setgid, setuid and chdir are
-        // async-signal-safe and touch nothing of the parent's memory; `into`
-        // is NUL-terminated and moved into the closure.
+        // What it may keep of the worker's capabilities across its change of
+        // user: the one its program's file gives it, when it is given, and
+        // nothing else. With no new privileges, a file can give a program no
+        // capability its process does not hold already, so the low ports
+        // are held from here and the program's own file makes them its
+        // effective ones; nothing it starts holds them after its own exec.
+        let keeps = if matches!(low_ports, LowPorts::Given) {
+            1_u32 << CAP_NET_BIND_SERVICE
+        } else {
+            0
+        };
+        // SAFETY: crate::oom::set_own, prctl, setrlimit, setgroups, setgid,
+        // setuid, capset, chdir and close_range are async-signal-safe and touch nothing of the
+        // parent's memory; `into` is NUL-terminated and moved into the
+        // closure, and the capability header and data live on the child's
+        // own stack across the call.
         unsafe {
             command.pre_exec(move || {
                 crate::oom::set_own(crate::oom::HOST_SERVICE);
-                if let Some((uid, gid)) = user
-                    && (libc::setgroups(0, std::ptr::null()) != 0
+                if let Some((uid, gid)) = user {
+                    if keeps != 0 && libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setgroups(0, std::ptr::null()) != 0
                         || libc::setgid(gid) != 0
-                        || libc::setuid(uid) != 0)
+                        || libc::setuid(uid) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if keeps != 0 {
+                        let header = CapabilityHeader {
+                            version: LINUX_CAPABILITY_VERSION_3,
+                            pid: 0,
+                        };
+                        let data = [
+                            CapabilityData {
+                                effective: 0,
+                                permitted: keeps,
+                                inheritable: 0,
+                            },
+                            CapabilityData {
+                                effective: 0,
+                                permitted: 0,
+                                inheritable: 0,
+                            },
+                        ];
+                        if libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                }
+                if libc::chdir(into.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // A host service locks at most HOST_SERVICE_MEMLOCK of memory,
+                // whatever the worker may lock itself; set before its user,
+                // as a hard limit, so that it cannot raise it.
+                let memlock = libc::rlimit {
+                    rlim_cur: HOST_SERVICE_MEMLOCK,
+                    rlim_max: HOST_SERVICE_MEMLOCK,
+                };
+                if libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const memlock) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // No descriptor of the worker's beyond the service's standard
+                // input, output and error outlives the exec, whatever is
+                // opened without O_CLOEXEC, now or later. Marked, not closed:
+                // the standard library's pipe that carries an exec's failure
+                // back is among them and must stay open until the exec.
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::chdir(into.as_ptr()) != 0 {
+                // Neither the program nor anything it starts gains privileges
+                // from a file: a program that runs as its owner runs as the
+                // service's user, and a file's capabilities give no more
+                // than the process holds.
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -822,6 +891,28 @@ impl Hosts {
 }
 
 const CAP_NET_BIND_SERVICE: u32 = 10;
+/// How much memory a host service may lock: what a host without a word of
+/// its own gives a process, whatever the worker's own unit lets it lock.
+const HOST_SERVICE_MEMLOCK: libc::rlim_t = 8 * 1024 * 1024;
+
+/// linux/capability.h's `_LINUX_CAPABILITY_VERSION_3`.
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// linux/capability.h's `__user_cap_header_struct`.
+#[repr(C)]
+struct CapabilityHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+/// linux/capability.h's `__user_cap_data_struct`: one of two, the first for
+/// capabilities 0 to 31.
+#[repr(C)]
+struct CapabilityData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
 const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
 const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
 
