@@ -52,6 +52,28 @@ impl Api {
         self.cluster.repository().merged()
     }
 
+    /// Waits until this node's copy holds every change agreed before this was
+    /// asked, as far as the leader's read index says. A leader whose build
+    /// does not answer it is not waited for: until the roll is through, what
+    /// is read is this node's copy as it is.
+    pub async fn caught_up(&self) -> Result<(), Status> {
+        let at = match self.cluster.read_index().await {
+            Ok(at) => at,
+            Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(()),
+            Err(status) => {
+                return Err(Status::unavailable(format!(
+                    "this control node cannot tell what the cluster has agreed: {}",
+                    status.message()
+                )));
+            }
+        };
+        self.cluster
+            .repository()
+            .reached(at)
+            .await
+            .map_err(|held| Status::unavailable(held.to_string()))
+    }
+
     pub async fn propose<A: Message + Default>(&self, change: change::Change) -> Result<A, Status> {
         self.propose_at(change).await.map(|(_, answer)| answer)
     }
@@ -91,6 +113,10 @@ impl Api {
 pub trait Agrees: Sync {
     fn state(&self) -> Arc<virtax_cluster::state::State>;
 
+    /// Waits until [`Agrees::state`] holds every change agreed before this
+    /// was asked.
+    fn caught_up(&self) -> impl Future<Output = Result<(), Status>> + Send;
+
     /// Proposes `change`; once answered, [`Agrees::state`] has reached it.
     fn propose<A: Message + Default + Send>(
         &self,
@@ -101,6 +127,10 @@ pub trait Agrees: Sync {
 impl Agrees for Api {
     fn state(&self) -> Arc<virtax_cluster::state::State> {
         Api::state(self)
+    }
+
+    fn caught_up(&self) -> impl Future<Output = Result<(), Status>> + Send {
+        Api::caught_up(self)
     }
 
     fn propose<A: Message + Default + Send>(

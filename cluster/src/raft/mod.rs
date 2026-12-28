@@ -356,6 +356,16 @@ pub fn lag(raft: &Raft) -> Vec<(u64, u64)> {
     lags(&raft.metrics().borrow_watched())
 }
 
+/// Where every node's copy must reach to hold each change agreed before this
+/// was asked, while `raft` leads: its read index, once a quorum has confirmed
+/// that it still leads. Unavailable when it does not lead or cannot confirm.
+pub async fn read_index(raft: &Raft) -> Result<crate::Position, tonic::Status> {
+    raft.get_read_log_id(openraft::ReadPolicy::ReadIndex)
+        .await
+        .map(|(read, _)| crate::Position(read.index()))
+        .map_err(|error| tonic::Status::unavailable(error.to_string()))
+}
+
 pub(crate) fn io(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
     std::io::Error::other(error)
 }

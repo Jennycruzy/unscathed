@@ -4,7 +4,13 @@ use virtax_machine::proto::{
     BlockDevice, Device, FromEfi, FromPoint, Point, Shape, Start, device, start,
 };
 
-use super::at_the_point_s_places;
+use std::sync::atomic::Ordering;
+
+use virtax_cluster::proto::{CreateMachine, Placed, change};
+
+use super::{at_the_point_s_places, holding_the_point};
+use crate::api::Agrees;
+use crate::api::lagging::Lagging;
 
 fn block(name: &str, at: Option<&str>) -> BlockDevice {
     BlockDevice {
@@ -133,5 +139,60 @@ fn a_machine_not_from_a_point_or_from_a_point_not_held_is_left_as_given() {
     assert_eq!(
         at_the_point_s_places(&state, Some(&efi), as_given.clone()),
         as_given
+    );
+}
+
+#[tokio::test]
+async fn a_machine_made_through_a_follower_that_has_not_seen_its_point_has_the_point_s_places() {
+    let follower = Lagging::new(State::default(), a_point());
+    let state = holding_the_point(&follower, Some(&from("p1")))
+        .await
+        .expect("the follower catches up");
+    let filled = at_the_point_s_places(
+        &state,
+        Some(&from("p1")),
+        given(&[("data", None), ("logs", None)]),
+    );
+    assert_eq!(
+        places(&filled),
+        [placed("data", Some("/data")), placed("logs", None)]
+    );
+    assert_eq!(follower.caught_up.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_machine_from_a_point_this_node_holds_does_not_wait_for_the_leader() {
+    let level = Lagging::level(a_point());
+    let state = holding_the_point(&level, Some(&from("p1")))
+        .await
+        .expect("held");
+    assert!(state.table::<Points>().get(&"p1".to_owned()).is_some());
+    let not_from_a_point = Lagging::new(State::default(), a_point());
+    holding_the_point(&not_from_a_point, None)
+        .await
+        .expect("nothing to wait for");
+    assert_eq!(level.caught_up.load(Ordering::Relaxed), 0);
+    assert_eq!(not_from_a_point.caught_up.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_machine_from_a_point_the_cluster_does_not_have_is_no_such_point_once_caught_up() {
+    let nowhere = Lagging::level(State::default());
+    let state = holding_the_point(&nowhere, Some(&from("p9")))
+        .await
+        .expect("caught up");
+    assert_eq!(nowhere.caught_up.load(Ordering::Relaxed), 1);
+    let refused = nowhere
+        .propose::<Placed>(change::Change::CreateMachine(CreateMachine {
+            id: "mch_x".to_owned(),
+            start: Some(from("p9")),
+            devices: at_the_point_s_places(&state, Some(&from("p9")), given(&[("data", None)])),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("no such point");
+    assert_eq!(
+        crate::failure::detail_name(&refused).as_deref(),
+        Some("virtax.machine.NoSuchPoint")
     );
 }

@@ -401,6 +401,32 @@ impl Cluster {
         .ok_or_else(|| tonic::Status::unavailable("the control node asked does not lead"))
     }
 
+    /// Where this node's copy must reach to hold every change agreed before
+    /// this was asked: the leader's read index, asked of the leader, answered
+    /// here when this node leads. Unimplemented from a leader whose build
+    /// does not answer it; unavailable when no leader can be asked or it
+    /// cannot confirm that it leads.
+    pub async fn read_index(&self) -> Result<Position, tonic::Status> {
+        if let Some(raft) = self.raft.as_ref().filter(|raft| raft.is_leader()) {
+            return raft::read_index(raft).await;
+        }
+        let leader = self
+            .leader()
+            .ok_or_else(|| tonic::Status::unavailable("no control node leads"))?;
+        let channel = virtax_program::tcp_channel(leader.at.as_str(), ports::NODES)
+            .map_err(|error| tonic::Status::unavailable(format!("{error:#}")))?;
+        let mut nodes =
+            proto::nodes_client::NodesClient::with_interceptor(channel, self.proof.carry());
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            nodes.read_index(proto::ReadIndexRequest {}),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("the leader does not answer"))??
+        .into_inner();
+        Ok(Position(answer.at))
+    }
+
     /// When the leader raises the rules, asked of the leader: (to, due) as it
     /// watches, None when it watches nothing; an error when no leader can be
     /// asked. This node answers itself when it leads.
