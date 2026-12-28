@@ -258,3 +258,25 @@ fn from_the_fourteenth_rules_a_worker_machines_are_on_is_told_no_disks() {
     assert_eq!(refused.node, "w1");
     assert!(refused.disks.is_empty(), "{refused:?}");
 }
+
+/// From the fourteenth rules a disk its worker said lost does not hold the
+/// worker's drain, which can never let it go: the worker is drained with the
+/// disk held, and its leave is refused naming the disk while it is alive.
+#[test]
+fn from_the_fourteenth_rules_a_disk_its_worker_said_lost_does_not_hold_its_drain() {
+    for rules in [13, 14] {
+        let mut state = stopped_on_w1(rules);
+        lost::mark(&mut state, "d1", Some(String::from("w1")));
+        drain(&mut state, "w1");
+        assert_eq!(
+            membership(&state, "w1"),
+            proto::Membership::Drained,
+            "at rules {rules}"
+        );
+        if rules == 14 {
+            let refused = not_drained(leave(&mut state, "w1"));
+            assert_eq!(refused.disks, ["d1"]);
+            assert_eq!(held(&state, "d1").as_deref(), Some("w1"));
+        }
+    }
+}
