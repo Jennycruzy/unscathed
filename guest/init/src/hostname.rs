@@ -27,22 +27,35 @@ fn whole(name: &str) -> String {
     format!("127.0.0.1 localhost\n::1 localhost\n127.0.0.1 {name}\n")
 }
 
-fn renamed(hosts: &str, name: &str) -> String {
+/// `hosts` with the machine's name `before` made `name`: on each 127.0.0.1
+/// line that names `before`, that name alone is changed and the line's other
+/// names and its comment are kept. Every other line is left as it was
+/// written; a hosts that names `before` nowhere gets a line of `name`.
+fn renamed(hosts: &str, before: &str, name: &str) -> String {
     let mut out = String::with_capacity(hosts.len() + name.len() + 16);
     let mut bound = false;
     for line in hosts.lines() {
-        let mut fields = line.split_whitespace();
-        let loopback = fields.next() == Some("127.0.0.1");
-        let local = fields
-            .next()
-            .is_some_and(|first| first == "localhost" || first.starts_with("localhost."));
-        if loopback && !local {
-            out.push_str(&format!("127.0.0.1 {name}\n"));
+        let (entry, comment) = line
+            .split_once('#')
+            .map_or((line, None), |(entry, comment)| (entry, Some(comment)));
+        let mut fields = entry.split_whitespace();
+        let named =
+            fields.next() == Some("127.0.0.1") && fields.clone().any(|field| field == before);
+        if named {
+            let names: Vec<&str> = fields
+                .map(|field| if field == before { name } else { field })
+                .collect();
+            out.push_str("127.0.0.1 ");
+            out.push_str(&names.join(" "));
+            if let Some(comment) = comment {
+                out.push_str(" #");
+                out.push_str(comment);
+            }
             bound = true;
         } else {
             out.push_str(line);
-            out.push('\n');
         }
+        out.push('\n');
     }
     if !bound {
         out.push_str(&format!("127.0.0.1 {name}\n"));
@@ -63,7 +76,11 @@ pub fn write(root: &Path, name: &str, before: Option<&str>) -> io::Result<()> {
     let text = match before {
         None => whole(name),
         Some(before) if before == name => return Ok(()),
-        Some(_) => renamed(&std::fs::read_to_string(&hosts).unwrap_or_default(), name),
+        Some(before) => renamed(
+            &std::fs::read_to_string(&hosts).unwrap_or_default(),
+            before,
+            name,
+        ),
     };
     std::fs::create_dir_all(&etc)?;
     replace(&etc.join("hostname"), &format!("{name}\n"))?;
@@ -123,10 +140,28 @@ mod tests {
         assert!(!root.path().join("etc/hostname").exists());
     }
 
+    /// Lines a machine's user wrote are theirs: a rename changes the old
+    /// name on its own line, and nothing else.
+    #[test]
+    fn a_machine_renamed_keeps_the_lines_its_user_wrote() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc")).unwrap();
+        std::fs::write(
+            root.path().join("etc/hosts"),
+            "127.0.0.1 localhost\n127.0.0.1 web-1 web-1.local\n127.0.0.1 app.test api.app.test\n127.0.0.1 db.internal  # mine\n",
+        )
+        .unwrap();
+        write(root.path(), "copy-1", Some("web-1")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("etc/hosts")).unwrap(),
+            "127.0.0.1 localhost\n127.0.0.1 copy-1 web-1.local\n127.0.0.1 app.test api.app.test\n127.0.0.1 db.internal  # mine\n"
+        );
+    }
+
     #[test]
     fn a_hosts_without_a_name_gets_one() {
         assert_eq!(
-            renamed("127.0.0.1 localhost\n", "web-1"),
+            renamed("127.0.0.1 localhost\n", "web-0", "web-1"),
             "127.0.0.1 localhost\n127.0.0.1 web-1\n"
         );
     }
