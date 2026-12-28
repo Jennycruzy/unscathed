@@ -197,6 +197,25 @@ fn layout(place: &Place, user: Option<(u32, u32)>) -> anyhow::Result<Held> {
     {
         directory.remove(MAKING)?;
     }
+    // A stop between the two renames of an image change leaves the files
+    // before set aside and none in place, and DIGEST and SAYS still theirs:
+    // they are put back before anything is fetched.
+    if directory.found_at(FILES.as_ref())?.is_none()
+        && directory
+            .found_at(REPLACED.as_ref())?
+            .is_some_and(|found| found.is_dir())
+    {
+        durable::rename_kept(
+            &durable::Disk,
+            &place.directory.join(REPLACED),
+            &place.files(),
+        )
+        .context("the files set aside cannot be put back")?;
+        tracing::info!(
+            directory = %place.directory.display(),
+            "a host service's files set aside by an image change cut short are put back"
+        );
+    }
     directory.own_directory(HOSTED, 0o750, group)?;
     let (uid, gid) = user.unwrap_or((uid, gid));
     directory.users_directory(DATA, uid, gid)?;
@@ -1003,7 +1022,7 @@ fn keep_files(
     let aside = place.directory.join(MAKING);
     let directory = Held::open(&place.directory)?;
     directory.remove_tree(MAKING.as_ref())?;
-    directory.remove_tree(REPLACED.as_ref())?;
+    set_aside_what_was_replaced(&directory, service)?;
     // 0700 from the moment it is made: the umask can only take from it.
     fs::DirBuilder::new().mode(0o700).create(&aside)?;
     let making = aside.join(FILES);
@@ -1039,7 +1058,7 @@ fn keep_files(
     }
     durable::rename_kept(steps, &making, &files)?;
     if let Err(error) = directory.remove_tree(REPLACED.as_ref()) {
-        tracing::warn!(service = %service.name, "the files replaced are removed at the next image: {error:#}");
+        tracing::warn!(service = %service.name, "the files replaced are removed at the next image change: {error:#}");
     }
     // Empty now; one left by a stop here is removed at the next unpack.
     let _ = fs::remove_dir(&aside);
@@ -1074,6 +1093,27 @@ fn config_text(service: &HostService) -> String {
 }
 
 /// The whole command line of `service`: its own, then the worker's.
+/// Removes what earlier image changes set aside and could not remove, as
+/// much as can be: each `.files.replaced` and `.files.replaced.N`. What is
+/// still in the way of this change's own setting aside is moved under a
+/// fresh `.files.replaced.N`, so that no tree that cannot be removed ever
+/// stops an image change.
+fn set_aside_what_was_replaced(directory: &Held, service: &HostService) -> anyhow::Result<()> {
+    for name in directory.names()? {
+        let Some(text) = name.to_str() else { continue };
+        if text != REPLACED && !text.starts_with(&format!("{REPLACED}.")) {
+            continue;
+        }
+        if let Err(error) = directory.remove_tree(&name) {
+            tracing::warn!(service = %service.name, "the files an image change replaced are not removed yet: {error:#}");
+        }
+    }
+    if directory.found_at(REPLACED.as_ref())?.is_some() {
+        directory.move_aside(REPLACED.as_ref(), REPLACED)?;
+    }
+    Ok(())
+}
+
 fn command_line(service: &HostService, says: &Says, place: &Place) -> Vec<String> {
     let mut line = argv(service, says);
     line.extend([

@@ -1778,6 +1778,18 @@ async fn as_root_a_mount_in_a_services_directory_is_never_gone_into() {
         .unwrap();
     assert!(mount.success());
     fs::write(mounted.join("on-it"), "another filesystem's").unwrap();
+    // A bind of a directory of the same file system: same device, a mount
+    // of its own.
+    let outside = Outside::new();
+    let bound = directory.join("data/a/bound");
+    fs::create_dir_all(&bound).unwrap();
+    let bind = Command::new("mount")
+        .arg("--bind")
+        .arg(&outside.directory)
+        .arg(&bound)
+        .status()
+        .unwrap();
+    assert!(bind.success());
     let without = CancellationToken::new();
     trial.hosts_as(Arc::new(Nobody)).keep(&[], &without);
     for _ in 0..500 {
@@ -1790,7 +1802,9 @@ async fn as_root_a_mount_in_a_services_directory_is_never_gone_into() {
     let beside = directory.join("data/beside").exists();
     let config = directory.join("config.json").exists();
     let _ = Command::new("umount").arg(&mounted).status();
+    let _ = Command::new("umount").arg(&bound).status();
     without.cancel();
+    outside.untouched();
     assert_eq!(on_it.unwrap(), "another filesystem's");
     assert!(!beside, "what is beside the mount is removed");
     assert!(!config, "and the rest of the directory");
@@ -1828,15 +1842,151 @@ async fn as_root_files_are_replaced_whole_though_those_before_cannot_be_removed(
     if let Ok(again) = &again {
         kill(again.process.pid());
     }
-    let _ = Command::new("umount")
-        .arg(replaced.join("mounted"))
-        .status();
-    let _ = Command::new("umount").arg(&mounted).status();
-    again.unwrap();
+    let again = again.unwrap();
+    kill(again.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    // What cannot be removed stops no later image change: it is moved aside.
+    *trial.fake.digest.lock().unwrap() = "sha256:abc3".to_owned();
+    let third = hosts.prepare(&service);
+    if let Ok(third) = &third {
+        kill(third.process.pid());
+    }
+    let digest_after = fs::read_to_string(directory.join(DIGEST));
+    let moved = directory.join(".files.replaced.1/mounted").is_dir();
+    unmount_below(&directory);
+    third.unwrap();
     assert!(aside, "what could not be removed is left aside");
     assert_eq!(new_files.unwrap(), SERVE);
     assert_eq!(digest.unwrap(), "sha256:abc2");
     assert!(!stray, "the files in place are the new image's alone");
+    assert_eq!(digest_after.unwrap(), "sha256:abc3");
+    assert!(
+        moved,
+        "the aside that cannot be removed is moved out of the way"
+    );
+}
+
+/// Unmounts, lazily, every mount below `directory`, deepest first.
+fn unmount_below(directory: &Path) {
+    let mut below: Vec<String> = fs::read_to_string("/proc/self/mounts")
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1).map(str::to_owned))
+        .filter(|at| Path::new(at).starts_with(directory))
+        .collect();
+    below.sort_by_key(|at| std::cmp::Reverse(at.len()));
+    for at in below {
+        let _ = Command::new("umount").args(["-l", &at]).status();
+    }
+}
+
+/// A bind in the service's files, of a directory or of a file of the same
+/// file system, is never given to the service's user.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_bind_in_a_services_files_is_never_given_to_its_user() {
+    let trial = as_root_trial();
+    let outside = Outside::new();
+    let service = trial.service("");
+    let directory = trial.place.path().join("host/echo");
+    let hosts = trial.hosts_as(Arc::new(Nobody));
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let files = directory.join("files");
+    let (bound, one) = (files.join("bound"), files.join("one"));
+    fs::create_dir(&bound).unwrap();
+    fs::write(&one, "").unwrap();
+    for (from, to) in [
+        (outside.directory.clone(), &bound),
+        (outside.file("file"), &one),
+    ] {
+        let bind = Command::new("mount")
+            .arg("--bind")
+            .arg(&from)
+            .arg(to)
+            .status()
+            .unwrap();
+        assert!(bind.success());
+    }
+    // Files the worker gives again: their top is not the user's.
+    std::os::unix::fs::chown(&files, Some(0), Some(0)).unwrap();
+    let again = hosts.prepare(&service);
+    if let Ok(again) = &again {
+        kill(again.process.pid());
+    }
+    let given =
+        std::os::unix::fs::MetadataExt::uid(&fs::metadata(files.join("bin/serve")).unwrap());
+    unmount_below(&directory);
+    again.unwrap();
+    outside.untouched();
+    assert_eq!(given, NOBODY, "the rest of the files are given");
+}
+
+/// A removal raced by a process making directories as fast as they go ends
+/// in its time, leaving the rest for the next removal.
+#[test]
+fn a_removal_raced_by_one_making_directories_ends_in_its_time() {
+    let place = tempfile::tempdir().unwrap();
+    let top = place.path().join("t");
+    fs::create_dir(&top).unwrap();
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let making = {
+        let (top, stopping) = (top.clone(), Arc::clone(&stopping));
+        std::thread::spawn(move || {
+            let mut at = 0_u64;
+            while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                at += 1;
+                let mut below = top.join(format!("c{at}"));
+                for _ in 0..70 {
+                    if fs::create_dir(&below).is_err() {
+                        break;
+                    }
+                    below = below.join("d");
+                }
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let since = Instant::now();
+    let removed = Held::open(place.path())
+        .unwrap()
+        .remove_tree_within("t".as_ref(), Duration::from_secs(2));
+    let took = since.elapsed();
+    stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    making.join().unwrap();
+    assert!(removed.is_err(), "the rest is left");
+    assert!(
+        took < Duration::from_secs(4),
+        "it ends in its time: {took:?}"
+    );
+}
+
+/// A stop between an image change's two renames leaves the files before set
+/// aside and none in place: they are put back before anything is fetched,
+/// and the service runs on them while its registry does not answer.
+#[tokio::test]
+async fn files_set_aside_by_an_image_change_cut_short_are_put_back() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let service = trial.service("");
+    let hosts = trial.hosts();
+    let first = hosts.prepare(&service).unwrap();
+    kill(first.process.pid());
+    let _ = fs::remove_file(trial.place.path().join("pids/echo"));
+    let directory = trial.directory();
+    fs::rename(directory.join("files"), directory.join(".files.replaced")).unwrap();
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let again = hosts.prepare(&service).unwrap();
+    kill(again.process.pid());
+    assert_eq!(
+        fs::read_to_string(directory.join("files/bin/serve")).unwrap(),
+        SERVE
+    );
+    assert!(!directory.join(".files.replaced").exists());
 }
 
 /// A tree both wide and deep, read in many reads and moved up at many

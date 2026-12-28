@@ -26,6 +26,9 @@ pub(super) struct Found {
     pub links: libc::nlink_t,
     pub device: libc::dev_t,
     pub inode: libc::ino_t,
+    /// The mount it is seen through (`STATX_MNT_ID`): a bind of the same
+    /// file system has the same device but a mount of its own.
+    pub mount: u64,
 }
 
 /// Which files with more than one link a tree's giving gives.
@@ -108,13 +111,7 @@ impl Held {
 
     /// This directory as it is.
     pub fn found(&self) -> anyhow::Result<Found> {
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `stat` is a live buffer of the size the call writes.
-        checked(unsafe { libc::fstat(self.fd(), stat.as_mut_ptr()) }, || {
-            String::from("a directory cannot be looked at")
-        })?;
-        // SAFETY: fstat filled it.
-        Ok(found(&unsafe { stat.assume_init() }))
+        found_of(self.fd()).context("a directory cannot be looked at")
     }
 
     /// What `entry` is, itself and not what a link names; none when there is
@@ -162,18 +159,31 @@ impl Held {
     /// once: a directory found deeper is moved up into the tree's top under
     /// a name of the worker's, by descriptors, and emptied from there.
     /// Each name is looked at by `statx`, following no link; a directory is
-    /// gone into only when it is on the tree's device and what was opened
+    /// gone into only when it is seen through the tree's own mount and what was opened
     /// is what was looked at. A mount is never gone into: it is left with a
     /// warning, and so is each directory that holds it.
     pub fn remove_tree(&self, entry: &std::ffi::OsStr) -> anyhow::Result<()> {
+        self.remove_tree_within(entry, REMOVAL_LASTS)
+    }
+
+    /// [`Held::remove_tree`] for at most `lasts`: past it, what is left is
+    /// left, with an error that says so, for the next removal to take. A
+    /// process of the service's user that goes on making directories as
+    /// fast as they are removed holds no removal longer.
+    pub fn remove_tree_within(
+        &self,
+        entry: &std::ffi::OsStr,
+        lasts: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        let until = std::time::Instant::now() + lasts;
         let Some(found) = self.found_at(entry)? else {
             return Ok(());
         };
         if !found.is_dir() {
             return self.unlink(entry, 0);
         }
-        let device = self.found()?.device;
-        if found.device != device {
+        let mount = self.found()?.mount;
+        if found.mount != mount {
             tracing::warn!(
                 entry = %self.path.join(entry).display(),
                 "a mount where the worker removes a host service's tree is left as it is"
@@ -190,7 +200,12 @@ impl Held {
         let mut buffer = vec![0_u8; BATCH];
         let mut left = 0_usize;
         let mut aside = 0_u64;
+        let mut out_of_time = false;
         while let Some(level) = stack.last_mut() {
+            if std::time::Instant::now() >= until {
+                out_of_time = true;
+                break;
+            }
             if level.names.is_empty() && !level.read_all {
                 match read_names(&level.fd, &mut buffer)? {
                     Some(names) => level.names = names,
@@ -227,7 +242,7 @@ impl Held {
                 }
                 continue;
             }
-            if found.device != device {
+            if found.mount != mount {
                 tracing::warn!(
                     entry = %self.walked(&stack, &name).display(),
                     "a mount where the worker removes a host service's tree is left as it is"
@@ -248,6 +263,13 @@ impl Held {
                 None => left += 1,
             }
         }
+        if out_of_time {
+            bail!(
+                "{} is not removed whole within {} s: what is left is taken at its next removal",
+                self.path.join(entry).display(),
+                lasts.as_secs()
+            );
+        }
         if left > 0 {
             bail!(
                 "{} cannot be removed whole: {left} names are left",
@@ -264,6 +286,14 @@ impl Held {
             path.push(&level.name);
         }
         path.join(name)
+    }
+
+    /// Moves `entry` here aside, as `<prefix>.N` under the first N no name
+    /// here has.
+    pub fn move_aside(&self, entry: &std::ffi::OsStr, prefix: &str) -> anyhow::Result<()> {
+        let mut counter = 0;
+        move_as(self.fd(), entry, self.fd(), prefix, &mut counter)
+            .with_context(|| format!("{} cannot be moved aside", self.path.join(entry).display()))
     }
 
     /// Removes the name `entry` here, a directory with `AT_REMOVEDIR`; one
@@ -322,7 +352,7 @@ impl Held {
                 return self.give_made(entry, uid, gid);
             }
         };
-        if found.device != self.found()?.device {
+        if found.mount != self.found()?.mount {
             tracing::warn!(
                 entry = %self.path.join(entry).display(),
                 "a mount on a host service's directory to keep things in is left as it is"
@@ -394,17 +424,17 @@ impl Held {
     /// `Links::Inside`, and only when every one of its links lies in this
     /// tree: one also linked from elsewhere is never given.
     pub fn give_below(&self, uid: u32, gid: u32, links: Links) -> anyhow::Result<()> {
-        let device = self.found()?.device;
+        let mount = self.found()?.mount;
         let mut inside = std::collections::BTreeMap::new();
         if links == Links::Inside {
-            self.count_links(device, &mut inside)?;
+            self.count_links(mount, &mut inside)?;
         }
-        self.give_tree(uid, gid, links, device, &inside)
+        self.give_tree(uid, gid, links, mount, &inside)
     }
 
     fn count_links(
         &self,
-        device: libc::dev_t,
+        mount: u64,
         seen: &mut std::collections::BTreeMap<(libc::dev_t, libc::ino_t), libc::nlink_t>,
     ) -> anyhow::Result<()> {
         for entry in self.names()? {
@@ -412,10 +442,10 @@ impl Held {
                 continue;
             };
             if found.is_dir() {
-                if found.device == device
+                if found.mount == mount
                     && let Ok(below) = self.sub(&entry)
                 {
-                    below.count_links(device, seen)?;
+                    below.count_links(mount, seen)?;
                 }
             } else if found.links > 1 {
                 *seen.entry((found.device, found.inode)).or_default() += 1;
@@ -429,7 +459,7 @@ impl Held {
         uid: u32,
         gid: u32,
         links: Links,
-        device: libc::dev_t,
+        mount: u64,
         inside: &std::collections::BTreeMap<(libc::dev_t, libc::ino_t), libc::nlink_t>,
     ) -> anyhow::Result<()> {
         for entry in self.names()? {
@@ -437,7 +467,7 @@ impl Held {
                 continue;
             };
             if found.is_dir() {
-                if found.device != device {
+                if found.mount != mount {
                     tracing::warn!(
                         entry = %self.path.join(&entry).display(),
                         "a mount in a host service's files is not gone into"
@@ -447,7 +477,7 @@ impl Held {
                 let Ok(below) = self.sub(&entry) else {
                     continue;
                 };
-                below.give_tree(uid, gid, links, device, inside)?;
+                below.give_tree(uid, gid, links, mount, inside)?;
                 below.give(uid, gid)?;
                 continue;
             }
@@ -456,6 +486,13 @@ impl Held {
             };
             let found = opened.found()?;
             if found.is_dir() || found.uid == uid {
+                continue;
+            }
+            if found.mount != mount {
+                tracing::warn!(
+                    entry = %self.path.join(&entry).display(),
+                    "a file mounted in a host service's files is not given to its user"
+                );
                 continue;
             }
             let all_inside = links == Links::Inside
@@ -604,16 +641,6 @@ impl Held {
     }
 }
 
-fn found(stat: &libc::stat) -> Found {
-    Found {
-        kind: stat.st_mode & libc::S_IFMT,
-        uid: stat.st_uid,
-        links: stat.st_nlink,
-        device: stat.st_dev,
-        inode: stat.st_ino,
-    }
-}
-
 /// The deepest a removal holds directories open at once.
 ///
 /// 64 keeps a removal to 64 descriptors and 64 reads' names (256 KiB) at
@@ -621,6 +648,11 @@ fn found(stat: &libc::stat) -> Found {
 /// directory up for each 63 levels gone through, which is work of the
 /// order of the removal's own; a deeper cap holds more for nothing.
 const DEEPEST: usize = 64;
+
+/// How long one removal goes on at most. A million levels take 13 s here;
+/// a tree that takes longer is left part removed, with the error, and the
+/// next removal of it goes on from there.
+const REMOVAL_LASTS: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How many bytes of names a removal reads of a directory at a time.
 const BATCH: usize = 4096;
@@ -663,7 +695,7 @@ fn found_in(at: RawFd, entry: &std::ffi::OsStr) -> anyhow::Result<Option<Found>>
             at,
             name_of.as_ptr(),
             libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_DONT_SYNC,
-            libc::STATX_TYPE | libc::STATX_UID | libc::STATX_NLINK | libc::STATX_INO,
+            WANTED,
             stat.as_mut_ptr(),
         )
     };
@@ -675,14 +707,49 @@ fn found_in(at: RawFd, entry: &std::ffi::OsStr) -> anyhow::Result<Option<Found>>
         return Err(error).with_context(|| format!("{} cannot be looked at", entry.display()));
     }
     // SAFETY: statx filled it.
-    let stat = unsafe { stat.assume_init() };
-    Ok(Some(Found {
+    Ok(Some(from_statx(&unsafe { stat.assume_init() })?))
+}
+
+/// What `statx` is asked for: the kind, the owner, the links, the inode
+/// and the mount.
+const WANTED: libc::c_uint =
+    libc::STATX_TYPE | libc::STATX_UID | libc::STATX_NLINK | libc::STATX_INO | libc::STATX_MNT_ID;
+
+/// What the descriptor `fd` holds, by `statx` of the descriptor itself.
+fn found_of(fd: RawFd) -> anyhow::Result<Found> {
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: the empty name is NUL-terminated, `stat` a live buffer of its
+    // size; AT_EMPTY_PATH looks at the descriptor itself.
+    let said = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            WANTED,
+            stat.as_mut_ptr(),
+        )
+    };
+    if said != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: statx filled it.
+    from_statx(&unsafe { stat.assume_init() })
+}
+
+/// What `statx` said, which must say the mount: the kernel says it from
+/// 5.8 on, and without it a bind of the same file system cannot be told.
+fn from_statx(stat: &libc::statx) -> anyhow::Result<Found> {
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        bail!("the kernel does not say which mount a name is seen through: 5.8 or later is needed");
+    }
+    Ok(Found {
         kind: libc::mode_t::from(stat.stx_mode) & libc::S_IFMT,
         uid: stat.stx_uid,
         links: libc::nlink_t::from(stat.stx_nlink),
         device: libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
         inode: stat.stx_ino,
-    }))
+        mount: stat.stx_mnt_id,
+    })
 }
 
 /// The directory `entry` in `at`, opened following no link, when what was
@@ -701,14 +768,14 @@ fn opened_as(
     }
     // SAFETY: the descriptor was just opened and is owned by nothing else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `stat` is a live buffer of the size the call writes.
-    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+    let Ok(now) = found_of(fd.as_raw_fd()) else {
         return Ok(None);
-    }
-    // SAFETY: fstat filled it.
-    let now = found(&unsafe { stat.assume_init() });
-    Ok((now.is_dir() && now.device == looked.device && now.inode == looked.inode).then_some(fd))
+    };
+    Ok((now.is_dir()
+        && now.device == looked.device
+        && now.inode == looked.inode
+        && now.mount == looked.mount)
+        .then_some(fd))
 }
 
 /// The names of one read of the directory `fd` from where its last read
@@ -777,12 +844,24 @@ fn move_up(
     top: RawFd,
     aside: &mut u64,
 ) -> std::io::Result<()> {
+    move_as(from, entry, top, ".virtax-removing", aside)
+}
+
+/// Moves `entry` of `from` into `to` as `<prefix>.N`, the first N from
+/// `counter` on that no name there has, never replacing a name.
+fn move_as(
+    from: RawFd,
+    entry: &std::ffi::OsStr,
+    to: RawFd,
+    prefix: &str,
+    counter: &mut u64,
+) -> std::io::Result<()> {
     let Ok(name_of) = name(entry) else {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     };
     loop {
-        *aside += 1;
-        let Ok(to) = CString::new(format!(".virtax-removing-{aside}")) else {
+        *counter += 1;
+        let Ok(new) = CString::new(format!("{prefix}.{counter}")) else {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         };
         // SAFETY: both names are NUL-terminated and live across the call.
@@ -790,8 +869,8 @@ fn move_up(
             libc::renameat2(
                 from,
                 name_of.as_ptr(),
-                top,
-                to.as_ptr(),
+                to,
+                new.as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
         };
