@@ -71,6 +71,7 @@ fn a_live_layer_whose_log_has_a_hole_in_the_pool_is_refused_and_told() {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
     let other = place.worker("worker-1");
+    other.asking_again_at_most(Duration::from_secs(1));
     let refused = other.warm(&v()).err().expect("not opened");
     assert!(
         refused.to_string().contains("does not read back whole"),
@@ -99,6 +100,7 @@ fn a_live_layer_pushed_past_what_the_pool_holds_is_refused() {
     assert!(dir.join("pushed").exists(), "a push marker");
     std::fs::remove_file(dir.join("layer")).expect("the record gone");
     let again = place.worker("worker-0");
+    again.asking_again_at_most(Duration::from_secs(1));
     let refused = again.warm(&v()).err().expect("not opened");
     assert!(
         refused.to_string().contains("pushed it through"),
@@ -199,6 +201,109 @@ fn a_whole_log_opens_on_another_worker() {
     let disk = other.warm(&v()).expect("opened");
     model.check(&disk);
     assert_eq!(told_behind_why(&place), None);
+    drop(disk);
+    let _ = other.stop();
+}
+
+/// A copy on this worker torn at its end (a power loss took the last part's
+/// batches) while the pool lost them too, and the push marker past both:
+/// refused, and the copy's parts are as they were. Nothing past where it
+/// reads back is set aside or cut before the refusal.
+#[test]
+fn a_local_copy_refused_keeps_its_parts_as_they_were() {
+    let place = Place::small();
+    let (_, places) = written_on(&place, "worker-0", 14);
+    let last = *places.keys().next_back().expect("a last segment");
+    first_batch_lost(&place, places[&last]);
+    let dir = place.dir.path().join("worker-0/layers/v-0");
+    let part = dir.join(last.to_string());
+    // The part's batches lost to a power loss: its header block alone.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .expect("the last part")
+        .set_len(4096)
+        .expect("cut to its header");
+    let before = std::fs::read(&part).expect("the part");
+    let again = place.worker("worker-0");
+    again.asking_again_at_most(Duration::from_secs(1));
+    let refused = again.warm(&v()).err().expect("not opened");
+    assert!(
+        refused.to_string().contains("pushed it through"),
+        "{refused}"
+    );
+    assert!(
+        std::fs::read(&part).ok() == Some(before),
+        "the last part is as it was: not set aside, not cut"
+    );
+    assert!(told_behind_why(&place).is_some(), "told Behind, with why");
+    let _ = again.stop();
+}
+
+/// A pool that answers the reads of one range as zeros, the first time it
+/// is read, as a bucket answering an object absent once does.
+struct AbsentOnce {
+    pool: Arc<dyn PoolIo>,
+    at: u64,
+    len: u64,
+    answered: AtomicBool,
+}
+
+impl AbsentOnce {
+    fn zeroed(&self, at: u64, len: usize) -> bool {
+        at < self.at + self.len
+            && self.at < at + len as u64
+            && !self.answered.swap(true, Ordering::SeqCst)
+    }
+}
+
+impl Through for AbsentOnce {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        if self.zeroed(at, into.len()) {
+            into.fill(0);
+            return Ok(());
+        }
+        self.pool.read(at, into)
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        if self.zeroed(at, len) {
+            done(Ok(vec![0; len]));
+            return;
+        }
+        self.pool.read_then(at, len, done);
+    }
+}
+
+through!(AbsentOnce);
+
+/// A batch the pool answers as zeros once (a bucket's object read absent
+/// once), whole the next time: the open reads the log again before it
+/// refuses, and the layer opens with every write.
+#[test]
+fn a_batch_read_absent_once_is_read_again_and_the_layer_opens() {
+    let place = Place::small();
+    let (model, places) = written_on(&place, "worker-0", 14);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let absent = Arc::new(AbsentOnce {
+        pool: place.base(),
+        at: places[&1] + 4096,
+        len: 4096,
+        answered: AtomicBool::new(false),
+    });
+    let other = place.worker_on("worker-1", Arc::clone(&absent) as Arc<dyn PoolIo>);
+    other.asking_again_at_most(Duration::from_secs(5));
+    let disk = other.warm(&v()).expect("opened, read again");
+    assert!(
+        absent.answered.load(Ordering::SeqCst),
+        "the batch was read absent once"
+    );
+    model.check(&disk);
+    assert_eq!(told_behind_why(&place), None, "nothing is told");
     drop(disk);
     let _ = other.stop();
 }

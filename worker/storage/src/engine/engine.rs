@@ -808,6 +808,26 @@ impl Engine {
                     tracing::error!(%volume, %layer, ?segments, waited = ?started.elapsed(), "a live layer's map reaches segments of its log that no place the cluster names for it holds, asked again: it is refused, not opened");
                     return Err(EngineError::Unplaced { layer, segments });
                 }
+                // A log read back short of what its push marker or the pool
+                // says: the volume is asked again and the log read again (a
+                // view of the record behind, a read the pool answered absent
+                // once), and only one that still reads back short at the
+                // last try is refused, told the worker once.
+                Err(EngineError::LogNotWhole { .. }) if !last => {
+                    if self.shared.pause(ASKED_AGAIN_EVERY) {
+                        return Err(EngineError::Stopped);
+                    }
+                }
+                Err(EngineError::LogNotWhole { layer, end, why }) => {
+                    self.shared.tell(Told::Behind {
+                        volume: volume.clone(),
+                        live: layer.clone(),
+                        why: Some(format!(
+                            "the log of its live layer does not read back whole: it reads back to {end}, but {why}"
+                        )),
+                    });
+                    return Err(EngineError::LogNotWhole { layer, end, why });
+                }
                 Ok(opened) => {
                     if let Some((layer, segments)) = lacked {
                         tracing::info!(%volume, %layer, ?segments, waited = ?started.elapsed(), "a layer's segments the worker's answer had no place for are named in a later one: the volume is opened");
@@ -2581,6 +2601,31 @@ impl Engine {
         }
         let ended_short = reading.ended_short;
         let replayed = reading.replayed();
+        // Before any part of the copy is set aside or cut: a refusal writes
+        // over nothing of it.
+        // The pool does not go on past this copy (above), so a push marker
+        // past where it read back to is a log the pool had and lacks now.
+        if let Some(through) = pushed_through(store.dir(), name)
+            && through > replayed.end
+        {
+            let why = format!(
+                "this worker pushed it through {through}, and the pool does not go on past it"
+            );
+            match phase {
+                Phase::Live => {
+                    tracing::error!(layer = %name, end = replayed.end, %why, "the log of a live layer does not read back whole: it is not opened, and nothing of it is written over");
+                    store.fetches_ended();
+                    return Err(EngineError::LogNotWhole {
+                        layer: name.clone(),
+                        end: replayed.end,
+                        why,
+                    });
+                }
+                Phase::Sealing | Phase::Sealed | Phase::Whole => {
+                    tracing::error!(layer = %name, end = replayed.end, %why, "the log of a frozen layer does not read back whole: it is read as far as it reads back");
+                }
+            }
+        }
         let pooled = match store.local_from() {
             0 => BLOCK_U64,
             from => from + BLOCK_U64,
@@ -2619,29 +2664,6 @@ impl Engine {
             let last = store.ordinal(end - 1);
             ends.insert(last, end);
             end = (u64::from(last) + 1) * segment + BLOCK_U64;
-        }
-        // The pool does not go on past this copy (above), so a push marker
-        // past where it read back to is a log the pool had and lacks now.
-        if let Some(through) = pushed_through(store.dir(), name)
-            && through > replayed.end
-        {
-            let why = format!(
-                "this worker pushed it through {through}, and the pool does not go on past it"
-            );
-            match phase {
-                Phase::Live => {
-                    tracing::error!(layer = %name, end = replayed.end, %why, "the log of a live layer does not read back whole: it is not opened, and nothing of it is written over");
-                    store.fetches_ended();
-                    return Err(EngineError::LogNotWhole {
-                        layer: name.clone(),
-                        end: replayed.end,
-                        why,
-                    });
-                }
-                Phase::Sealing | Phase::Sealed | Phase::Whole => {
-                    tracing::error!(layer = %name, end = replayed.end, %why, "the log of a frozen layer does not read back whole: it is read as far as it reads back");
-                }
-            }
         }
         let pushed = fs::read(store.dir().join("pushed"))
             .ok()
@@ -2738,6 +2760,13 @@ impl Engine {
                 Phase::Live => {
                     tracing::error!(layer = %name, end = replayed.end, %why, "the log of a live layer does not read back whole from the pool: it is not opened, and nothing of it is written over");
                     store.fetches_ended();
+                    // The dir this open made holds nothing of the layer's own,
+                    // only what it fetched from the pool: it goes, so that a
+                    // later open reads the pool again and never takes it for
+                    // this worker's copy.
+                    let made = store.dir().to_path_buf();
+                    drop(store);
+                    remove_dir(&made, name)?;
                     return Err(EngineError::LogNotWhole {
                         layer: name.clone(),
                         end: replayed.end,
@@ -2909,15 +2938,6 @@ impl Engine {
                 self.fresh(name)
             }
         };
-        if let Err(EngineError::LogNotWhole { why, end, .. }) = &opened {
-            self.shared.tell(Told::Behind {
-                volume: volume.clone(),
-                live: name.clone(),
-                why: Some(format!(
-                    "the log of its live layer does not read back whole: it reads back to {end}, but {why}"
-                )),
-            });
-        }
         let refused = match &opened {
             Ok(layer) => short_of_left(volume, layer, left).err(),
             Err(_) => None,
