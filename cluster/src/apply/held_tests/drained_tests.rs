@@ -280,3 +280,62 @@ fn from_the_fourteenth_rules_a_disk_its_worker_said_lost_does_not_hold_its_drain
         }
     }
 }
+
+/// From the fourteenth rules a draining worker says what its drain still
+/// waits for: the disks it holds, but one it said lost, and the machines
+/// moved from it still on their way; nothing once it is drained, nor below
+/// the fourteenth rules.
+#[test]
+fn from_the_fourteenth_rules_a_draining_worker_says_what_it_still_holds() {
+    let mut state = stopped_on_w1(13);
+    drain(&mut state, "w1");
+    assert_eq!(
+        crate::apply::holding(&state, "w1"),
+        None,
+        "below them nothing"
+    );
+
+    let mut state = stopped_on_w1(14);
+    drain(&mut state, "w1");
+    assert_eq!(
+        crate::apply::holding(&state, "w1"),
+        Some(proto::Holding {
+            disks: vec![String::from("d1")],
+            arriving: Vec::new(),
+        })
+    );
+    dropped(&mut state, "w1", "d1");
+    assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+    assert_eq!(crate::apply::holding(&state, "w1"), None, "drained");
+
+    let mut state = at(14);
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    state.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.on = Some(String::from("w2"));
+        machine.arriving = Some(proto::Arriving {
+            from: String::from("w1"),
+        });
+    });
+    state.update::<Volumes, _>(&String::from("d1"), |volume| {
+        volume.open = Some(String::from("w2"));
+        volume.held = Some(String::from("w2"));
+    });
+    drain(&mut state, "w1");
+    assert_eq!(
+        crate::apply::holding(&state, "w1"),
+        Some(proto::Holding {
+            disks: Vec::new(),
+            arriving: vec![String::from("m1")],
+        })
+    );
+    state.update::<Volumes, _>(&String::from("d1"), |volume| {
+        volume.held = Some(String::from("w1"));
+        volume.lost = Some(String::from("w1"));
+    });
+    assert_eq!(
+        crate::apply::holding(&state, "w1").map(|holding| holding.disks),
+        Some(Vec::new()),
+        "a disk it said lost holds nothing"
+    );
+}

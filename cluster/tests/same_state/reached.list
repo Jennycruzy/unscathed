@@ -68,6 +68,7 @@ virtax.cluster.HasSaid
 virtax.cluster.HeldCapture
 virtax.cluster.HibernateMachine
 virtax.cluster.HoldAddresses
+virtax.cluster.Holding
 virtax.cluster.Host
 virtax.cluster.Host.ByCluster
 virtax.cluster.Host.ByOwner
