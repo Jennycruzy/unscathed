@@ -682,3 +682,120 @@ fn an_ingress_address_outside_the_ranges_is_refused_before_any_host_is_changed()
     let cluster = ClusterSpec::parse(&cluster).expect("a cluster's file");
     assert_eq!(crate::up::ingress_outside_ranges(&cluster), [words]);
 }
+
+/// What FIREWALL_LOOK says of the host of #2690: FORWARD's policy DROP, as Docker sets it, and DOCKER-USER with the
+/// two rules the warning gives.
+const DOCKER_LET_THROUGH: &str = "ufw Status: inactive\nforward -P FORWARD DROP\nforward -A FORWARD -j DOCKER-USER\nforward -A FORWARD -j DOCKER-FORWARD\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\ndocker-user -A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT\nfirewalld \n";
+
+#[test]
+fn a_forward_path_a_rule_lets_the_machines_through_is_said_nothing_of() {
+    use crate::one_host::{firewall_warnings, forward_dropping};
+    let spans = [(30000, 32767)];
+    assert_eq!(forward_dropping(DOCKER_LET_THROUGH, "10.64.0.0/10"), None);
+    assert!(firewall_warnings(DOCKER_LET_THROUGH, &spans, "10.64.0.0/10").is_empty());
+    for (said, why) in [
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j ACCEPT\n",
+            "a rule of FORWARD itself",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -d 10.0.0.0/8 -j ACCEPT\n",
+            "a rule whose block holds the machines'",
+        ),
+        (
+            "forward -P FORWARD DROP\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -s 0.0.0.0/0 -j ACCEPT\n",
+            "a rule that accepts every address",
+        ),
+    ] {
+        assert_eq!(forward_dropping(said, "10.64.0.0/10"), None, "{why}");
+    }
+}
+
+#[test]
+fn a_forward_path_no_rule_lets_the_machines_through_is_still_warned_of() {
+    use crate::one_host::forward_dropping;
+    for (said, chain, why) in [
+        (
+            "forward -P FORWARD DROP\ndocker-user -N DOCKER-USER\ndocker-user -A DOCKER-USER -j RETURN\n",
+            "DOCKER-USER",
+            "Docker's chain with no rule of the host's",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/16 -j ACCEPT\n",
+            "FORWARD",
+            "a rule that accepts only part of the machines' block",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 10.64.0.0/10 -j DROP\n",
+            "FORWARD",
+            "a rule that names the block and does not accept",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -s 192.168.0.0/16 -j ACCEPT\n",
+            "FORWARD",
+            "a rule that accepts another block",
+        ),
+        (
+            "forward -P FORWARD DROP\nforward -A FORWARD -i docker0 -j ACCEPT\n",
+            "FORWARD",
+            "a rule that accepts with no address",
+        ),
+    ] {
+        assert_eq!(
+            forward_dropping(said, "10.64.0.0/10").map(|(chain, _)| chain),
+            Some(chain),
+            "{why}"
+        );
+    }
+    assert_eq!(
+        forward_dropping(
+            "forward -P FORWARD ACCEPT\nforward -A FORWARD -j DOCKER-USER\n",
+            "10.64.0.0/10"
+        ),
+        None,
+        "a policy that accepts drops nothing"
+    );
+    assert_eq!(
+        forward_dropping("ufw \nfirewalld \n", "10.64.0.0/10"),
+        None,
+        "nor does a host without iptables"
+    );
+}
+
+#[test]
+fn the_firewall_look_says_both_chains_whole() {
+    let dir = TempDir::new().expect("a directory");
+    let stub = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("written");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("executable");
+    };
+    stub("sudo", "[ \"$1\" = -n ] && shift; exec \"$@\"");
+    stub(
+        "iptables",
+        "case \"$2\" in\nFORWARD) printf '%s\\n' '-P FORWARD DROP' '-A FORWARD -j DOCKER-USER' '-A FORWARD -j DOCKER-FORWARD' ;;\nDOCKER-USER) printf '%s\\n' '-N DOCKER-USER' '-A DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' '-A DOCKER-USER -s 10.64.0.0/10 -j ACCEPT' ;;\n*) exit 1 ;;\nesac",
+    );
+    stub("ufw", "echo 'Status: inactive'");
+    stub("firewall-cmd", "exit 252");
+    let said = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(crate::one_host::FIREWALL_LOOK)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .output()
+        .expect("the look runs");
+    let said = String::from_utf8(said.stdout).expect("text");
+    assert_eq!(said, DOCKER_LET_THROUGH);
+    stub("iptables", "exit 1");
+    let without = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(crate::one_host::FIREWALL_LOOK)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .output()
+        .expect("the look runs");
+    assert_eq!(
+        String::from_utf8(without.stdout).expect("text"),
+        "ufw Status: inactive\nfirewalld \n",
+        "a host whose iptables says nothing gives no line of either chain"
+    );
+}

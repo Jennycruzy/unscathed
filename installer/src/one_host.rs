@@ -578,9 +578,45 @@ pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>
     Ok(blocks)
 }
 
-/// What the host is asked of the firewalls already on it: ufw's state, the policy of iptables' FORWARD chain, and
-/// whether Docker's own chain for rules of the host's is there.
-pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"; echo \"docker-user $(sudo -n iptables -S DOCKER-USER 2>/dev/null | head -n 1)\"; echo \"firewalld $(sudo -n firewall-cmd --state 2>/dev/null)\"";
+/// What the host is asked of the firewalls already on it: ufw's state, iptables' FORWARD chain whole (its policy
+/// first, then its rules), Docker's own chain for rules of the host's whole when it is there, and firewalld's state.
+pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; sudo -n iptables -S FORWARD 2>/dev/null | sed 's/^/forward /'; sudo -n iptables -S DOCKER-USER 2>/dev/null | sed 's/^/docker-user /'; echo \"firewalld $(sudo -n firewall-cmd --state 2>/dev/null)\"";
+
+/// Whether iptables' FORWARD chain, as [`FIREWALL_LOOK`] said it, drops what machines of `machines` send out: its
+/// policy is DROP, and no rule of it or of Docker's DOCKER-USER accepts with an address or block that holds the
+/// machines' block, as the worker judges its host's forward path. The chain to give the lines in when it does:
+/// Docker's, when the host has it, since Docker keeps what is put there.
+pub(crate) fn forward_dropping(said: &str, machines: &str) -> Option<(&'static str, &'static str)> {
+    let lines = |key: &'static str| {
+        said.lines()
+            .filter_map(move |line| line.strip_prefix(key)?.strip_prefix(' '))
+            .map(str::trim)
+    };
+    if lines("forward").next() != Some("-P FORWARD DROP") {
+        return None;
+    }
+    let block = Prefix::parse(machines);
+    let let_through = lines("forward")
+        .chain(lines("docker-user"))
+        .filter(|rule| rule.contains("-j ACCEPT"))
+        .any(|rule| block.is_some_and(|block| names_the_block(rule, block)));
+    if let_through {
+        return None;
+    }
+    Some(match lines("docker-user").any(|line| !line.is_empty()) {
+        true => ("DOCKER-USER", "Docker's chain for the host's own rules"),
+        false => ("FORWARD", "the FORWARD chain"),
+    })
+}
+
+/// Whether any address or block written in `rule` holds every address of `block`.
+fn names_the_block(rule: &str, block: Prefix) -> bool {
+    rule.split(|character: char| {
+        !(character.is_ascii_digit() || character == '.' || character == '/')
+    })
+    .filter_map(Prefix::parse)
+    .any(|named| block.within(named))
+}
 
 /// What a single node's host's firewalls would do to it, in words, from what [`FIREWALL_LOOK`] said: each a warning
 /// with what to add. Nothing of the firewalls is changed.
@@ -642,13 +678,9 @@ pub(crate) fn firewall_warnings(said: &str, spans: &[(u16, u16)], machines: &str
             ports.join(" ")
         ));
     }
-    if line("forward") == "-P FORWARD DROP" {
-        let (chain, whose) = match line("docker-user").is_empty() {
-            false => ("DOCKER-USER", "Docker's chain for the host's own rules"),
-            true => ("FORWARD", "the FORWARD chain"),
-        };
+    if let Some((chain, whose)) = forward_dropping(said, machines) {
         warnings.push(format!(
-            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
+            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it, and no rule of FORWARD or DOCKER-USER accepts {machines}), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
         ));
     }
     warnings
