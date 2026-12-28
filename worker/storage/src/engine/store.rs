@@ -1945,13 +1945,17 @@ impl LayerStore {
     }
 
     pub fn read(self: &Arc<Self>, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
-        self.read_counted(address, into, &mut |_, _| {})
+        self.read_counted(address, into, 0, &mut |_, _| {})
     }
 
+    /// Reads `into` from `address`, what lies below `local_from` from what is
+    /// kept here or fetched; a part of the copy's own log whose sync failed
+    /// is read from the pool where the push has put it, below `pushed`.
     pub fn read_counted(
         self: &Arc<Self>,
         address: u64,
         into: &mut [u8],
+        pushed: u64,
         came: &mut dyn FnMut(u64, Came),
     ) -> Result<(), StoreError> {
         let mut done = 0;
@@ -1960,7 +1964,9 @@ impl LayerStore {
             let chunk = at / self.chunk;
             let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
             let part = &mut into[done..done + step];
-            if at >= self.local_from() {
+            if at >= self.local_from() && self.failed_and_pushed(at, step as u64, pushed) {
+                self.read_pooled(at, part)?;
+            } else if at >= self.local_from() {
                 self.read_local(at, part)?;
             } else if self.has(chunk) {
                 self.read_local(at, part)?;
@@ -1976,23 +1982,51 @@ impl LayerStore {
     /// Reads `into` from `address` as a read does, except that what is not
     /// here is read from the pool and not kept on this worker's disk: for the
     /// cleaner, which reads segments that are about to be given back.
-    pub fn read_through(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
+    /// A part whose sync failed is read from the pool below `pushed`, as a
+    /// read's is.
+    pub fn read_through(
+        &self,
+        address: u64,
+        into: &mut [u8],
+        pushed: u64,
+    ) -> Result<(), StoreError> {
         let mut done = 0;
         while done < into.len() {
             let at = address + done as u64;
             let chunk = at / self.chunk;
             let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
             let part = &mut into[done..done + step];
-            if at >= self.local_from() || self.has(chunk) {
+            if (at >= self.local_from() && !self.failed_and_pushed(at, step as u64, pushed))
+                || (at < self.local_from() && self.has(chunk))
+            {
                 self.read_local(at, part)?;
             } else {
-                let place = self
-                    .place(self.ordinal(at))
-                    .ok_or(StoreError::NoSegment(at))?;
-                read_whole_blocks(&place, at % self.segment, part)?;
+                self.read_pooled(at, part)?;
             }
             done += step;
         }
+        Ok(())
+    }
+
+    /// Whether `len` bytes from `at`, of the copy's own log, lie in a part
+    /// whose sync failed and below `pushed`: the pool has them as the machine
+    /// wrote them, and the copy's may be what the disk kept from before.
+    fn failed_and_pushed(&self, at: u64, len: u64, pushed: u64) -> bool {
+        at + len <= pushed
+            && self.sync_failed()
+            && self
+                .failed_parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&self.ordinal(at))
+    }
+
+    /// Reads `into` from the pool's place of the log at `at`, kept nowhere.
+    fn read_pooled(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        let place = self
+            .place(self.ordinal(at))
+            .ok_or(StoreError::NoSegment(at))?;
+        read_whole_blocks(&place, at % self.segment, into)?;
         Ok(())
     }
 
@@ -3053,7 +3087,7 @@ mod tests {
         ] {
             let mut read = vec![0; len];
             store
-                .read_through(at as u64, &mut read)
+                .read_through(at as u64, &mut read, 0)
                 .unwrap_or_else(|error| panic!("{len} bytes at {at} are read: {error}"));
             assert!(
                 read == bytes[at..at + len],

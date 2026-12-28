@@ -907,6 +907,16 @@ impl Layer {
         }
     }
 
+    /// What the push has put of the log where a part of the copy failed a
+    /// sync, else 0: below it such a part is read from the pool, which has it
+    /// as the machine wrote it.
+    pub fn pushed_where_failed(&self) -> u64 {
+        match self.store.sync_failed() {
+            true => self.log().pushed,
+            false => 0,
+        }
+    }
+
     /// Held while a read goes from the map to the log, so that no segment it
     /// was sent to is given back under it.
     pub fn reading(&self) -> RwLockReadGuard<'_, ()> {
@@ -4615,9 +4625,11 @@ fn clean_segment(
             data.resize(offset + (sectors * 512) as usize, 0);
             {
                 let _reading = layer.reading();
-                layer
-                    .store
-                    .read_through(place + done * 512, &mut data[offset..])?;
+                layer.store.read_through(
+                    place + done * 512,
+                    &mut data[offset..],
+                    layer.pushed_where_failed(),
+                )?;
             }
             moving.push(Moving {
                 sector: run.sector + done,

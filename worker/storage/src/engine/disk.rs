@@ -305,17 +305,26 @@ impl Disk {
                     offset,
                     len,
                     place,
-                } => match counts {
-                    Some(counts) => {
-                        let size = layer.store.chunk_size();
-                        layer.store.read_counted(
+                } => {
+                    let pushed = layer.pushed_where_failed();
+                    match counts {
+                        Some(counts) => {
+                            let size = layer.store.chunk_size();
+                            layer.store.read_counted(
+                                place,
+                                &mut into[offset..offset + len],
+                                pushed,
+                                &mut |chunk, came| counts.came(chunk, came, size),
+                            )?
+                        }
+                        None => layer.store.read_counted(
                             place,
                             &mut into[offset..offset + len],
-                            &mut |chunk, came| counts.came(chunk, came, size),
-                        )?
+                            pushed,
+                            &mut |_, _| {},
+                        )?,
                     }
-                    None => layer.store.read(place, &mut into[offset..offset + len])?,
-                },
+                }
                 Step::Zero { offset, len } => into[offset..offset + len].fill(0),
             }
         }

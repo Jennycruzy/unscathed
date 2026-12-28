@@ -2102,3 +2102,113 @@ fn a_failed_part_whose_note_cannot_be_made_safe_is_served_no_longer() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A part whose sync failed, put in the pool as its machine wrote it, whose
+/// pages the disk then hands back as they were before (a reclaim, here every
+/// byte of the part's file made zero): while the copy still holds it, a
+/// guest's read of it is read from the pool, and so is the cleaner's copy of
+/// what it still holds, so the disk reads as written before and after the
+/// cleaner has emptied it.
+#[test]
+fn a_failed_part_the_push_has_passed_is_read_from_the_pool() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        mut model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    settle(&engine);
+    let part = place.dir.path().join("worker-0/layers/v-0/0");
+    {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .expect("the failed part");
+        let len = file.metadata().expect("its size").len();
+        file.write_all_at(&vec![0; len as usize], 0)
+            .expect("its pages handed back as zeros");
+    }
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "a guest's read of the failed part is the pool's"
+    );
+    let first = 0u32;
+    // Two of the three MiB the part holds written again elsewhere: the
+    // cleaner takes it, and copies the one it still holds.
+    for index in 0..2u64 {
+        model.write(&disk, index * MIB, &pattern(index + 100, MIB as usize));
+    }
+    let since = Instant::now();
+    let mut more = 0u64;
+    loop {
+        settle(&engine);
+        if !stats(&engine, "v-0").live.contains_key(&first) {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the cleaner empties the failed part"
+        );
+        let at = 8 * MIB + (more % 64) * 4096;
+        model.write(&disk, at, &pattern(more + 30_000, 4096));
+        more += 1;
+    }
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "what the cleaner copied of the failed part is the pool's"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// As a_failed_part_the_push_has_passed_is_read_from_the_pool, with the
+/// storage server stopped and started again between the failed sync and the
+/// read: the started one finds the part's failure noted, and a guest's read
+/// of the part is still the pool's.
+#[test]
+fn a_failed_part_the_push_has_passed_is_read_from_the_pool_after_a_start() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    settle(&engine);
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    let engine = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after the start");
+    let part = place.dir.path().join("worker-0/layers/v-0/0");
+    if part.exists() {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .expect("the failed part");
+        let len = file.metadata().expect("its size").len();
+        file.write_all_at(&vec![0; len as usize], 0)
+            .expect("its pages handed back as zeros");
+    }
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "a guest's read of the failed part is the pool's after a start"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
