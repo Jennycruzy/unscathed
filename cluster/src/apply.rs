@@ -1471,23 +1471,28 @@ fn settle_drains(state: &mut State) {
     }
 }
 
-/// From the fourteenth rules, whether `worker` has nothing left to let go:
-/// it holds no disk but those it said lost, and no machine that moved from
-/// it is still on its way (until the machine runs where it went, its move may
-/// be undone back to it).
 /// From the fourteenth rules, what the drain of `worker`, a member that is
-/// draining, still waits for: the disks it holds and has not let go, but
-/// one it said lost, and the machines moved from it still on their way, each
-/// in id order. None for any other member, and below the fourteenth rules.
+/// draining, still waits for: [`held_back`]. None for any other member, and
+/// below the fourteenth rules.
 pub fn holding(state: &State, worker: &str) -> Option<proto::Holding> {
-    let worker = String::from(worker);
-    let member = state.table::<Members>().get(&worker)?;
+    let member = state.table::<Members>().get(&String::from(worker))?;
     if !crate::rules::fourteenth(state)
         || !crate::state::is_worker(member)
         || member.membership() != proto::Membership::Draining
     {
         return None;
     }
+    Some(held_back(state, worker))
+}
+
+/// What `worker` has still to let go: the disks it holds, but one it said
+/// lost, which it can never let go and which does not hold its drain; and
+/// the machines that moved from it and are still on their way (until such
+/// a machine runs where it went, its move may be undone back to it). Each in
+/// id order. What a draining worker says it holds, and what its drain waits
+/// for: the one reckoning of both.
+fn held_back(state: &State, worker: &str) -> proto::Holding {
+    let worker = String::from(worker);
     let mut disks: Vec<String> = state
         .table::<Volumes>()
         .on::<VolumeByHolder>(&worker)
@@ -1507,22 +1512,14 @@ pub fn holding(state: &State, worker: &str) -> Option<proto::Holding> {
         .map(|machine| machine.id.clone())
         .collect();
     arriving.sort();
-    Some(proto::Holding { disks, arriving })
+    proto::Holding { disks, arriving }
 }
 
-fn lets_nothing_go(state: &State, worker: &String) -> bool {
-    // A disk the worker said lost it can never let go: it does not hold the
-    // drain, and the worker does not leave while it holds it.
-    !state
-        .table::<Volumes>()
-        .on::<VolumeByHolder>(worker)
-        .any(|volume| volume.lost.as_ref() != Some(worker))
-        && !state.table::<Machines>().in_order().any(|machine| {
-            machine
-                .arriving
-                .as_ref()
-                .is_some_and(|arriving| &arriving.from == worker)
-        })
+/// From the fourteenth rules, whether `worker` has nothing left to let go:
+/// what it holds back ([`held_back`]) is empty.
+fn lets_nothing_go(state: &State, worker: &str) -> bool {
+    let held = held_back(state, worker);
+    held.disks.is_empty() && held.arriving.is_empty()
 }
 
 /// Every node that answers DNS, in blob order: what refreshing the name
