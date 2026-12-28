@@ -79,6 +79,36 @@ pub fn once_a_minute_for(peer: IpAddr) -> bool {
     }
 }
 
+/// How many headers were not believed from peers that are no nodes since
+/// it was last said, and when it was.
+static NOT_BELIEVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOT_BELIEVED_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a header not believed from a peer that is no node of the
+/// cluster, and says how many at info once a minute at most, with the last
+/// reason: anyone who reaches the port can send one, from as many addresses
+/// as they hold, so none is said by its address.
+pub fn not_believed_counted(why: &str) {
+    use std::sync::atomic::Ordering;
+    NOT_BELIEVED.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let before = NOT_BELIEVED_SAID.load(Ordering::Relaxed);
+    if now.saturating_sub(before) >= 60
+        && NOT_BELIEVED_SAID
+            .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let not_believed = NOT_BELIEVED.swap(0, Ordering::Relaxed);
+        tracing::info!(
+            not_believed,
+            last = why,
+            "callers named by peers that are no nodes were not believed since this was last said: each was counted under its peer"
+        );
+    }
+}
+
 /// What a header read whole says: the caller and the address it called,
 /// and what its [`VOUCHED`] field says; or why it names nobody.
 enum Header {
@@ -186,9 +216,7 @@ pub async fn carried(stream: TcpStream, believe: &Believe) -> io::Result<Carried
             }
         }
         Header::Unread(why) => {
-            if once_a_minute_for(peer.ip()) {
-                tracing::warn!(%peer, why, "a header that names no caller is dropped: the connection is counted under its peer");
-            }
+            not_believed_counted(why);
             peer
         }
     };

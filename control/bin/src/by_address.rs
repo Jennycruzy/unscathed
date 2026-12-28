@@ -47,16 +47,26 @@ pub const BROWSER_VOUCH: &str = "virtax-browser-vouch";
 /// browser's request to it, which must be an ingress node.
 pub const BROWSER_VIA: &str = "virtax-browser-via";
 
-/// The browser a console asks for: None when it names none; else the
-/// browser when the node that carried its request to the console is an
-/// ingress node (`ingress`) and what it says of the browser holds, and the
-/// console's peer (the node that carried it) when it is not believed, for
-/// whatever reason, which it is counted under.
+/// What a console says of the browser it asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Browser {
+    /// The browser, as an ingress node vouched for it.
+    Named(IpAddr),
+    /// Not believed, from the ingress node that carried it to the console,
+    /// which it is counted under.
+    Via(IpAddr),
+    /// Not believed, and no ingress node carried it: it is counted under the
+    /// call's own peer, whatever it says, so that nobody beside a control
+    /// node spends another's count.
+    Unknown,
+}
+
+/// The browser a console asks for: None when it names none.
 pub fn browser(
     metadata: &tonic::metadata::MetadataMap,
     vouch: &virtax_cluster::proof::Vouch,
     ingress: impl Fn(IpAddr) -> bool,
-) -> Option<Result<IpAddr, IpAddr>> {
+) -> Option<Browser> {
     use base64::Engine as _;
     let via: IpAddr = metadata
         .get(BROWSER_VIA)?
@@ -88,12 +98,20 @@ pub fn browser(
         )
         .map(|()| browser)
     };
-    Some(named().map_err(|why| {
-        if virtax_program::carried::once_a_minute_for(via) {
-            tracing::warn!(%via, why, "a browser a console names is not believed: it is counted under the node that carried it to the console");
+    Some(match named() {
+        Ok(browser) => Browser::Named(browser),
+        // An ingress node's own vouch that fails: what an operator must see.
+        Err(why) if ingress(via) => {
+            if virtax_program::carried::once_a_minute_for(via) {
+                tracing::warn!(%via, why, "a browser an ingress node names to the console is not believed: it is counted under that ingress node");
+            }
+            Browser::Via(via)
         }
-        via
-    }))
+        Err(why) => {
+            virtax_program::carried::not_believed_counted(&why);
+            Browser::Unknown
+        }
+    })
 }
 
 /// The nodes of the cluster a caller is told apart from: the control nodes
@@ -165,6 +183,7 @@ pub async fn follow_names(
     state: impl Fn() -> std::sync::Arc<virtax_cluster::state::State>,
     stop: tokio_util::sync::CancellationToken,
 ) {
+    let mut failed = HashMap::new();
     loop {
         let state = state();
         let names: std::collections::BTreeSet<String> = controls
@@ -184,21 +203,54 @@ pub async fn follow_names(
             .filter(|at| at.parse::<IpAddr>().is_err())
             .collect();
         drop(state);
-        let mut found = HashMap::new();
+        let mut found = Vec::new();
         for name in names {
-            if let Some(address) = virtax_cluster::known_by(&name).await {
-                found.insert(name, address);
-            }
+            let address = virtax_cluster::known_by(&name).await;
+            found.push((name, address));
         }
-        {
-            let mut known = KNOWN
+        resolved(
+            &mut KNOWN
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            known.extend(found);
-        }
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut failed,
+            found,
+        );
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(RESOLVED_EVERY) => {}
+        }
+    }
+}
+
+/// How many rounds running a name may fail to resolve before what it was
+/// known by is let go: one who answered for it once is not taken for that
+/// node for good.
+const FAILED_AT_MOST: u32 = 2;
+
+/// Takes one round of names resolved into `known`: a name that resolved is
+/// known by its address; one that failed `FAILED_AT_MOST` rounds running,
+/// or is no longer asked for, is let go.
+fn resolved(
+    known: &mut HashMap<String, IpAddr>,
+    failed: &mut HashMap<String, u32>,
+    round: Vec<(String, Option<IpAddr>)>,
+) {
+    let asked: std::collections::HashSet<&String> = round.iter().map(|(name, _)| name).collect();
+    known.retain(|name, _| asked.contains(name));
+    failed.retain(|name, _| asked.contains(name));
+    for (name, address) in round {
+        match address {
+            Some(address) => {
+                failed.remove(&name);
+                known.insert(name, address);
+            }
+            None => {
+                let times = failed.entry(name.clone()).or_default();
+                *times += 1;
+                if *times >= FAILED_AT_MOST {
+                    known.remove(&name);
+                }
+            }
         }
     }
 }
@@ -242,8 +294,14 @@ pub fn judge_carried(
     match judged() {
         Ok(()) => true,
         Err(why) => {
-            if virtax_program::carried::once_a_minute_for(named.from.ip()) {
-                tracing::warn!(from = %named.from, caller = %named.caller, why, "a caller a header names is not believed: the header is dropped, and the connection is counted under its peer");
+            match nodes.asks_for_others(named.from.ip()) {
+                // A node that may vouch, whose vouch fails: what an operator
+                // must see, once a minute for each such node.
+                true if virtax_program::carried::once_a_minute_for(named.from.ip()) => {
+                    tracing::warn!(from = %named.from, caller = %named.caller, why, "a caller a control or ingress node names is not believed: the header is dropped, and the connection is counted under that node");
+                }
+                true => {}
+                false => virtax_program::carried::not_believed_counted(&why),
             }
             false
         }
@@ -270,7 +328,11 @@ pub fn caller<T>(
         || request.local_addr().map(|local| local.ip().to_canonical()) == Some(peer)
         || nodes.control(peer);
     if beside && let Some(named) = browser(request.metadata(), vouch, |via| nodes.ingress(via)) {
-        return Some(Caller::of(named.unwrap_or_else(|via| via)));
+        return Some(Caller::of(match named {
+            Browser::Named(browser) => browser,
+            Browser::Via(via) => via,
+            Browser::Unknown => peer,
+        }));
     }
     (carried && !nodes.control(peer)).then(|| Caller::of(peer))
 }
@@ -560,9 +622,10 @@ mod tests {
             }
         }
         // A worker holds the key too: its own vouch names nobody. Calling
-        // directly it is counted as its own; a browser it carried to the
-        // console is counted under it, the console's peer. A browser not
-        // believed for any reason is counted under the console's peer.
+        // directly it is counted as its own. A browser not believed is
+        // counted under the ingress node that carried it to the console, or,
+        // when no ingress node did, under the call's own peer, whatever via
+        // it names: nobody beside this node spends another's count.
         assert_eq!(
             caller("198.51.100.3:1", named("198.51.100.2"), true),
             Some(Caller::of(at("198.51.100.3"))),
@@ -570,7 +633,7 @@ mod tests {
         );
         assert_eq!(
             caller("127.0.0.1:1", named("198.51.100.3"), true),
-            Some(Caller::of(at("198.51.100.3"))),
+            Some(Caller::of(at("127.0.0.1"))),
             "a browser a worker carried to the console"
         );
         assert_eq!(
@@ -689,5 +752,46 @@ mod tests {
         assert!(nodes.ingress(at("198.51.100.20")));
         assert!(nodes.control(at("198.51.100.21")));
         assert!(!nodes.ingress(at("198.51.100.21")));
+    }
+
+    #[test]
+    fn a_name_that_fails_two_rounds_running_is_let_go() {
+        let at = |text: &str| -> IpAddr { text.parse().expect("an address") };
+        let (mut known, mut failed) = (HashMap::new(), HashMap::new());
+        let name = || "control-1.cluster.test".to_owned();
+        resolved(
+            &mut known,
+            &mut failed,
+            vec![(name(), Some(at("198.51.100.21")))],
+        );
+        resolved(&mut known, &mut failed, vec![(name(), None)]);
+        assert_eq!(
+            known.get(&name()),
+            Some(&at("198.51.100.21")),
+            "one round failed"
+        );
+        resolved(
+            &mut known,
+            &mut failed,
+            vec![(name(), Some(at("198.51.100.22")))],
+        );
+        resolved(&mut known, &mut failed, vec![(name(), None)]);
+        assert_eq!(
+            known.get(&name()),
+            Some(&at("198.51.100.22")),
+            "a failure after one that resolved"
+        );
+        resolved(&mut known, &mut failed, vec![(name(), None)]);
+        assert_eq!(known.get(&name()), None, "two rounds running");
+        resolved(
+            &mut known,
+            &mut failed,
+            vec![(name(), Some(at("198.51.100.23")))],
+        );
+        resolved(&mut known, &mut failed, Vec::new());
+        assert!(
+            known.is_empty() && failed.is_empty(),
+            "a name no longer asked for"
+        );
     }
 }

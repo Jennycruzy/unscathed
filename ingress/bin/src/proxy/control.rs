@@ -36,15 +36,15 @@ impl Source {
         if from.at.parse::<std::net::IpAddr>().is_err() {
             let following = from.clone();
             tokio::spawn(async move {
+                let mut failed = 0;
                 loop {
                     tokio::time::sleep(RESOLVED_EVERY).await;
                     let now = virtax_cluster::known_by(&following.at).await;
-                    if now.is_some() {
-                        *following
-                            .known
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
-                    }
+                    let mut known = following
+                        .known
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *known = next(*known, &mut failed, now);
                 }
             });
         }
@@ -64,6 +64,30 @@ impl Source {
             .known
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// How many rounds running this node's name may fail to resolve before it
+/// dials unbound: one who answered for the name once is not its address
+/// for good.
+const FAILED_AT_MOST: u32 = 2;
+
+/// What this node's name is known by after a round that resolved it to
+/// `now`, `failed` rounds having failed before it.
+fn next(
+    known: Option<std::net::IpAddr>,
+    failed: &mut u32,
+    now: Option<std::net::IpAddr>,
+) -> Option<std::net::IpAddr> {
+    match now {
+        Some(now) => {
+            *failed = 0;
+            Some(now)
+        }
+        None => {
+            *failed += 1;
+            known.filter(|_| *failed < FAILED_AT_MOST)
+        }
     }
 }
 
@@ -360,5 +384,19 @@ mod tests {
         let _dialled = controls.dial(CONSOLE).await.expect("carried, unbound");
         let (_, peer) = listener.accept().await.unwrap();
         assert!(peer.ip().is_loopback(), "{peer}");
+    }
+
+    #[test]
+    fn this_node_s_name_failing_two_rounds_running_is_dialled_unbound() {
+        let address = Some("10.0.0.2".parse().unwrap());
+        let mut failed = 0;
+        assert_eq!(
+            next(address, &mut failed, None),
+            address,
+            "one round failed"
+        );
+        assert_eq!(next(address, &mut failed, None), None, "two rounds running");
+        assert_eq!(next(None, &mut failed, address), address);
+        assert_eq!(failed, 0);
     }
 }

@@ -1351,25 +1351,22 @@ async fn a_caller_is_counted_by_the_address_a_node_of_the_cluster_vouches_for() 
             refused_as_too_many(&refused),
             "the browser's 33rd: {refused:?}"
         );
-        // A browser not believed is counted under the console's peer: the worker that
-        // carried it, and the ingress node whose vouch fails, are both full already.
+        // A browser not believed is counted under the ingress node that carried it to the
+        // console, which is full already; one no ingress node carried, under the call's own
+        // peer, whatever it names: the worker's count is not spent by naming it.
         let forged = base64::engine::general_purpose::STANDARD_NO_PAD.encode([0; 40]);
-        for (begin, whose) in [
-            (
-                begin_via(&vouched, worker),
-                "a browser a worker carried to the console",
-            ),
-            (begin(&forged), "a browser whose vouch fails"),
-        ] {
-            let refused = AccessClient::new(console.clone())
-                .begin(begin)
-                .await
-                .unwrap_err();
-            assert!(
-                refused_as_too_many(&refused),
-                "{whose}, counted under the console's peer: {refused:?}"
-            );
-        }
+        let refused = AccessClient::new(console.clone())
+            .begin(begin(&forged))
+            .await
+            .unwrap_err();
+        assert!(
+            refused_as_too_many(&refused),
+            "a browser whose vouch fails, counted under its ingress node: {refused:?}"
+        );
+        AccessClient::new(console.clone())
+            .begin(begin_via(&vouched, worker))
+            .await
+            .expect("a browser a worker carried, counted under the console's own peer");
     })
     .await
     .expect("the test ends within two minutes");
