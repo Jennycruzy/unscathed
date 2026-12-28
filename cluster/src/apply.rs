@@ -1368,6 +1368,12 @@ fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
         proto::Found::Dead => proto::Health::Dead,
     };
     in_place(state, &change.node, |member| member.set_health(health));
+    // From the fourteenth rules a draining worker found dead is drained once
+    // no machine is on it, whatever disks it holds: the death may be what it
+    // waited for.
+    if crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     Ok(Answer::of(member_at(state, &change.node)?))
 }
 

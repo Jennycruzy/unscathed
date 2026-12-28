@@ -219,3 +219,26 @@ fn from_the_fourteenth_rules_a_worker_is_drained_only_once_no_machine_that_moved
         );
     }
 }
+
+/// From the fourteenth rules a draining worker that holds a disk, found dead
+/// while it drains, is drained at once: nothing else need change for it.
+#[test]
+fn from_the_fourteenth_rules_a_draining_worker_found_dead_is_drained_at_once() {
+    let mut state = stopped_on_w1(14);
+    drain(&mut state, "w1");
+    assert_eq!(membership(&state, "w1"), proto::Membership::Draining);
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from("w1"),
+            found: proto::Found::Dead as i32,
+        })),
+    ));
+    assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+    done::<proto::Left>(leave(&mut state, "w1"));
+    assert_eq!(held(&state, "d1").as_deref(), Some("w1"));
+    assert_eq!(
+        lost::lost(&state, "d1").map(|lost| lost.worker).as_deref(),
+        Some("w1")
+    );
+}
