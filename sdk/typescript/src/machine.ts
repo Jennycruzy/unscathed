@@ -214,7 +214,7 @@ export interface Process extends Duplex {
   readonly errors: AsyncIterable<Uint8Array>;
   resize(size: { columns: number; rows: number }): Promise<void>;
   signal(signal: "INT" | "TERM" | "KILL" | "HUP"): Promise<void>;
-  /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. */
+  /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. Given up by its `signal`, it fails with the signal's reason, as `output` and `errors` do. */
   readonly exit: Promise<{ code: number } | { signal: string } | { taken: true }>;
   /** How many bytes of what the command wrote, output and errors together, this caller has had so far, those of the calls before a `joinAgain` too, and those a join was told are gone ({@link Process.missed}). */
   had(): number;
@@ -380,6 +380,7 @@ export interface Machines {
   setEgress(machine: Ref<Machine>, net: string, egress: Egress): Promise<Machine>;
   setNames(machine: Ref<Machine>, net: string, names: readonly string[]): Promise<Machine>;
 
+  /** The machine's serial console. Closed, or given up by its `signal`, its `output` ends where it is, without a failure. */
   console(machine: Ref<Machine>, options?: Cancel): Promise<Duplex>;
 
   setEnvironment(machine: Inside, environment: Environment): Promise<OciMachine>;
@@ -390,7 +391,7 @@ export interface Machines {
   removeService(machine: Inside, service: ServiceName): Promise<OciMachine>;
   service(machine: Inside, service: ServiceName): GuestChannel;
 
-  /** Runs a command inside an oci machine and answers when it has ended. It runs as root unless `user` is given, with the machine's environment, secrets' values included. */
+  /** Runs a command inside an oci machine and answers when it has ended; given up by its `signal`, it fails with the signal's reason, never with what had come. It runs as root unless `user` is given, with the machine's environment, secrets' values included. */
   exec(
     machine: Inside,
     command: readonly string[],
@@ -400,7 +401,7 @@ export interface Machines {
   /** Joins again a kept command by the name it was given (`as`): what is written to it from now on is its input, and what it writes comes here. The caller that had it is told `{ taken: true }`. */
   join(machine: Inside, as: string, options?: { had?: number } & Cancel): Promise<Process>;
   connect(machine: Inside, options?: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel): Promise<Process>;
-  /** A connection to a port inside an oci machine. Each direction ends by itself: `end` ends what is written, and `output` ends where the machine's end ends what it sends, while what is written after still reaches it. */
+  /** A connection to a port inside an oci machine. Each direction ends by itself: `end` ends what is written, and `output` ends where the machine's end ends what it sends, while what is written after still reaches it. Closed, or given up by its `signal`, its `output` ends where it is, without a failure. */
   tunnel(machine: Inside, port: number, options?: Cancel): Promise<Duplex>;
 
   readonly fs: MachineFs;
