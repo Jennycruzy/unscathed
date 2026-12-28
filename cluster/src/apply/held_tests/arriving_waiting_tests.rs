@@ -104,3 +104,62 @@ fn from_the_fourteenth_rules_the_worker_a_machine_arrives_from_says_why_it_waits
     };
     assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker");
 }
+
+/// From the fourteenth rules, while the machine arrives, a worker that says
+/// nothing more takes out its own words alone: the other's stand.
+#[test]
+fn from_the_fourteenth_rules_a_worker_that_says_nothing_more_takes_out_only_its_own_words() {
+    let mut state = at(14);
+    done::<proto::Placed>(waits(&mut state, "w2", 1, "taking it over"));
+    done::<proto::Placed>(waits(&mut state, "w1", 1, ""));
+    assert_eq!(
+        waiting(&state).as_deref(),
+        Some("taking it over"),
+        "the worker it arrives from said nothing of the other's words"
+    );
+    done::<proto::Placed>(waits(&mut state, "w1", 2, "held still"));
+    assert_eq!(waiting(&state).as_deref(), Some("held still"));
+    done::<proto::Placed>(waits(&mut state, "w1", 3, ""));
+    assert_eq!(waiting(&state).as_deref(), Some("taking it over"));
+    done::<proto::Placed>(waits(&mut state, "w2", 2, ""));
+    assert_eq!(waiting(&state), None);
+    done::<proto::Placed>(waits(&mut state, "w2", 3, "taking it over"));
+    let answered = done::<proto::Placed>(apply(
+        &mut state,
+        change(Change::BringBack(proto::BringBack {
+            machine: String::from("m1"),
+            from: String::from("w1"),
+            to: String::from("w2"),
+        })),
+    ));
+    assert_eq!(
+        answered.waiting, None,
+        "the answer is the record's once it is back"
+    );
+    assert_eq!(waiting(&state), None);
+    assert!(
+        state
+            .table::<crate::state::WaitingSaid>()
+            .get(&String::from("m1"))
+            .is_none(),
+        "once it arrives no more, who said what goes"
+    );
+}
+
+/// Words that stood before either worker said any since the machine began to
+/// arrive are the worker's it came from: the worker it is on saying nothing
+/// leaves them.
+#[test]
+fn from_the_fourteenth_rules_words_from_before_the_switch_are_the_worker_s_it_came_from() {
+    let mut state = at(14);
+    state.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.waiting = Some(String::from("held still for the switch"));
+    });
+    done::<proto::Placed>(waits(&mut state, "w2", 1, ""));
+    assert_eq!(
+        waiting(&state).as_deref(),
+        Some("held still for the switch")
+    );
+    done::<proto::Placed>(waits(&mut state, "w1", 1, ""));
+    assert_eq!(waiting(&state), None);
+}
