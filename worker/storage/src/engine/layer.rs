@@ -3136,6 +3136,37 @@ impl Replay {
         }
     }
 
+    /// The first of `ordinals` past the segment this replay ended in whose
+    /// first batch is this layer's, at or past the sequence the replay would
+    /// read next: a log that goes on past where it read back to. A place
+    /// asked for ahead (its header alone), another layer's bytes, or an
+    /// earlier batch of this layer is none of that.
+    pub fn later_batch(
+        &self,
+        log: &dyn LogBytes,
+        ordinals: impl IntoIterator<Item = u32>,
+    ) -> Result<Option<(u32, u64)>, StoreError> {
+        let ended = self.ordinal(self.at);
+        for ordinal in ordinals {
+            if ordinal <= ended || !log.has(ordinal)? {
+                continue;
+            }
+            let at = u64::from(ordinal) * self.segment + BLOCK_U64;
+            if !log.reads_whole(at, BLOCK_U64)? {
+                continue;
+            }
+            let mut block = vec![0; BLOCK];
+            log.read(at, &mut block)?;
+            if let Ok(descriptor) = Descriptor::decode(&block)
+                && descriptor.tag == self.tag
+                && descriptor.seq >= self.seq
+            {
+                return Ok(Some((ordinal, descriptor.seq)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `log` has a batch that reads back whole where this replay
     /// would read on: at its end, or first in the segment after, where a
     /// segment's batches ended there.
@@ -3168,14 +3199,18 @@ impl Replay {
     }
 }
 
-pub fn replay(
+/// The layer's log replayed from `from` through its end, and the first of `ordinals` past where it ended that holds a
+/// later batch of the layer (see [`Replay::later_batch`]).
+pub fn replay_seeing_past(
     store: &Arc<LayerStore>,
     layer_tag: u64,
     from: Option<&Checkpoint>,
-) -> Result<Replayed, StoreError> {
+    ordinals: impl IntoIterator<Item = u32>,
+) -> Result<(Replayed, Option<(u32, u64)>), StoreError> {
     let mut replay = Replay::starting(layer_tag, store.segment_size(), from);
     replay.through_end(store)?;
-    Ok(replay.replayed())
+    let later = replay.later_batch(store, ordinals)?;
+    Ok((replay.replayed(), later))
 }
 
 fn slots(pooled: &BTreeMap<u32, PoolPlace>) -> [BTreeMap<u32, PoolPlace>; 2] {

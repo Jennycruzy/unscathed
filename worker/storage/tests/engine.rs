@@ -5433,6 +5433,9 @@ mod warm_bench;
 #[path = "engine/claims.rs"]
 mod claims;
 
+#[path = "engine/not_whole.rs"]
+mod not_whole;
+
 #[path = "engine/zero_batch_at_the_end.rs"]
 mod zero_batch_at_the_end;
 

@@ -479,8 +479,19 @@ enum Record {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
-    Fresh { local_from: u64 },
-    Pooled { end: u64 },
+    Fresh {
+        local_from: u64,
+    },
+    /// As `Fresh`, for a layer read from the pool: its record is written
+    /// only once the open is taken ([`LayerStore::taken`]), so a dir such a
+    /// read leaves without one, failed or cut short, is never this worker's
+    /// copy of the layer.
+    Replaying {
+        local_from: u64,
+    },
+    Pooled {
+        end: u64,
+    },
     Recover,
 }
 
@@ -800,7 +811,9 @@ impl LayerStore {
                 state.layer == name && state.segment == segment && state.chunk == chunk
             });
         let (local_from, pooled_end, keep, record) = match (opening, &found) {
-            (Opening::Fresh { local_from }, _) => (local_from, local_from, false, Record::Synced),
+            (Opening::Fresh { local_from } | Opening::Replaying { local_from }, _) => {
+                (local_from, local_from, false, Record::Synced)
+            }
             (Opening::Pooled { end }, Some(state)) => (state.local_from, end, true, Record::Synced),
             (Opening::Pooled { end }, None) => (u64::MAX, end, false, Record::Cache),
             (Opening::Recover, Some(state)) => {
@@ -878,7 +891,8 @@ impl LayerStore {
                 new.extend(found_parts.into_iter().filter(|ordinal| *ordinal >= own));
             }
         }
-        if !keep || found.as_ref() != Some(&state) {
+        let replaying = matches!(opening, Opening::Replaying { .. });
+        if !replaying && (!keep || found.as_ref() != Some(&state)) {
             store.save_state(&state, record)?;
         }
         // A layer this worker begins (a freeze's new live layer) is here for
@@ -888,7 +902,7 @@ impl LayerStore {
         // would be written again. After the record's own syncs, which on ext4
         // and xfs have already committed the dir's making, so this one most
         // often finds nothing left to write.
-        if made && record == Record::Synced {
+        if made && record == Record::Synced && !replaying {
             if crate::durable::record_fails(store.dir()) {
                 return Err(io(format!("syncing {}", root.display()))(io::Error::other(
                     "the sync of the layers' root failed",
@@ -899,6 +913,24 @@ impl LayerStore {
                 .map_err(io(format!("syncing {}", root.display())))?;
         }
         Ok(Some(store))
+    }
+
+    /// Writes the record of a store opened `Replaying`, synced with the
+    /// layers' root, once its open is taken: from then on it is this
+    /// worker's copy of the layer.
+    pub(super) fn taken(&self) -> Result<(), StoreError> {
+        let state = LayerState {
+            layer: self.name.clone(),
+            segment: self.segment,
+            chunk: self.chunk,
+            local_from: self.local_from(),
+            follows: self.follows.clone(),
+        };
+        self.save_state(&state, Record::Synced)?;
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        fs::File::open(root)
+            .and_then(|parent| parent.sync_all())
+            .map_err(io(format!("syncing {}", root.display())))
     }
 
     pub fn exists(root: &Path, name: &str) -> Result<bool, StoreError> {
