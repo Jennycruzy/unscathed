@@ -2,7 +2,9 @@
 # The check is a POSIX sh script, and runs to its end under `set -eu` with nothing taken out of it: a step that fails
 # ends it there, and its last line says so. A step whose host cannot give what it needs does not fail: it says so
 # (LACKING, SKIPPED) and goes on, and the last line counts it apart. So no wrapper is to turn `set -e` off or count
-# failed steps itself.
+# failed steps itself. Nor is it to be run under nohup or as a shell's background job unless the signals those leave
+# ignored are made default again (`env --default-signal=HUP,INT,QUIT ./check`): a test that hangs up its command
+# cannot where SIGHUP is ignored.
 set -eu
 cd "$(dirname "$0")"
 
