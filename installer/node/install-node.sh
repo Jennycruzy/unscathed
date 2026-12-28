@@ -1201,6 +1201,34 @@ module_buildable_rpm() {
     no_side_upgrade $needed
 }
 
+# Of the drivers on stdin, one a line as driver:symbol:what it is for[:wanted], those kernel $running (its configuration
+# $config) does not have, added to $without, and those wanted only to $wanted. A driver is had when the kernel is built
+# with it, or, as a module or not at all, when modinfo finds a module of that name for this kernel (one DKMS built
+# included); a module the kernel is built to load whose file is not here is not had. A driver of - is the kernel's own
+# or not at all. POSIX sh, as module_buildable.
+drivers_lacked() {
+    while IFS=: read -r driver symbol use only; do
+        [ -n "$driver" ] || continue
+        built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
+        if [ "$only" = wanted ]; then
+            # Not had, the node runs all the same and says so: a warning, never a refusal.
+            [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || wanted="$wanted, $driver (CONFIG_$symbol)"
+            continue
+        fi
+        if [ "$driver" = - ]; then
+            [ "$built" = y ] || without="$without; a kernel built with CONFIG_$symbol, for $use"
+            continue
+        fi
+        [ "$built" != y ] || continue
+        ! /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || continue
+        if [ "$built" = m ]; then
+            without="$without; the kernel's $driver driver, for $use, which this kernel is built to load as a module whose file is not installed for it (CONFIG_$symbol=m, and modinfo finds no $driver)"
+        else
+            without="$without; the kernel's $driver driver, for $use, which this kernel is built without (CONFIG_$symbol) and no module of which is installed for it"
+        fi
+    done
+}
+
 # What a worker uses of kernel $1 that a kernel may be built without, found before anything on the host is changed,
 # each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
 # tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
@@ -1217,26 +1245,7 @@ worker_drivers() {
     [ -f "$config" ] || config=/boot/config-$running
     [ -f "$config" ] || return 0
     without="" wanted=""
-    while IFS=: read -r driver symbol use only; do
-        [ -n "$driver" ] || continue
-        built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
-        if [ "$only" = wanted ]; then
-            # Not had, the worker runs all the same and says so: a warning, never a refusal.
-            [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || wanted="$wanted, $driver (CONFIG_$symbol)"
-            continue
-        fi
-        if [ "$driver" = - ]; then
-            [ "$built" = y ] || without="$without; a kernel built with CONFIG_$symbol, for $use"
-            continue
-        fi
-        [ "$built" != y ] || continue
-        ! /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || continue
-        if [ "$built" = m ]; then
-            without="$without; the kernel's $driver driver, for $use, which this kernel is built to load as a module whose file is not installed for it (CONFIG_$symbol=m, and modinfo finds no $driver)"
-        else
-            without="$without; the kernel's $driver driver, for $use, which this kernel is built without (CONFIG_$symbol) and no module of which is installed for it"
-        fi
-    done <<DRIVERS
+    drivers_lacked <<DRIVERS
 dummy:DUMMY:the device its machines' gateway is on
 geneve:GENEVE:the tunnel between the workers
 tun:TUN:a machine's network card
@@ -1257,6 +1266,36 @@ DRIVERS
     fi
     if [ -n "$without" ]; then
         echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
+        return 1
+    fi
+}
+
+# What the cluster's own network uses of kernel $1 on an ingress node's host, which the node joins at its start with or
+# without an edge card, found before anything on the host is changed and said in worker_drivers' words: the device the
+# network answers from, the tunnel to the workers, and the BPF programs with the links of tc they are attached by. With
+# $2 set (an edge card) the socket match of the edge's table is wanted, and only warned of. With no configuration to
+# read the host is taken with a warning: the node says at its start what it lacks. POSIX sh, as module_buildable.
+ingress_drivers() {
+    running=$1 edge=${2:-}
+    config=/lib/modules/$running/build/include/config/auto.conf
+    [ -f "$config" ] || config=/boot/config-$running
+    if [ ! -f "$config" ]; then
+        echo "warning: kernel $running's configuration is not on the host: the drivers the cluster's network needs (dummy, geneve, BPF, tcx) are not checked; the ingress node says at its start which it lacks"
+        return 0
+    fi
+    without="" wanted=""
+    drivers_lacked <<DRIVERS
+dummy:DUMMY:the device the cluster's network answers from on its host
+geneve:GENEVE:the tunnel to the workers
+-:BPF_SYSCALL:the BPF programs of the cluster's network
+-:NET_XGRESS:tc's links (tcx) its programs are attached by
+$([ -z "$edge" ] || printf '%s\n' "nft_socket:NFT_SOCKET:-:wanted" "nf_socket_ipv4:NF_SOCKET_IPV4:-:wanted")
+DRIVERS
+    if [ -n "$wanted" ]; then
+        echo "warning: kernel $running has no ${wanted#, }: the ingress node runs without the rule that keeps its host from answering a caller's segment for a public port before its programs carry it"
+    fi
+    if [ -n "$without" ]; then
+        echo "this host runs kernel $running, which an ingress node cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
         return 1
     fi
 }
