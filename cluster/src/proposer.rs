@@ -139,6 +139,19 @@ pub fn never_proposed(status: &Status) -> bool {
     said_no || never_sent(status)
 }
 
+/// For tests: the kind of the io error under `status`, if one is.
+#[cfg(feature = "proposals-said")]
+fn io_kind(status: &Status) -> Option<std::io::ErrorKind> {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        cause = error.source();
+    }
+    None
+}
+
 /// Whether the call that failed with `status` never reached the control
 /// node: its connection was refused, or not made within [`CONNECT`].
 fn never_sent(status: &Status) -> bool {
@@ -221,6 +234,12 @@ pub struct Proposer {
     heard: Arc<crate::heard::Heard>,
     up: Vec<(u64, Up)>,
     lane: Lane,
+    /// For tests: what the last change this node sent on to a control node
+    /// came to there, by that node's name and address.
+    #[cfg(feature = "proposals-said")]
+    said: Mutex<Option<String>>,
+    #[cfg(feature = "proposals-said")]
+    named: BTreeMap<u64, String>,
 }
 
 /// How many changes other than a switch the leader has agreed at once: a
@@ -363,7 +382,39 @@ impl Proposer {
             heard,
             up,
             lane: Lane::default(),
+            #[cfg(feature = "proposals-said")]
+            said: Mutex::new(None),
+            #[cfg(feature = "proposals-said")]
+            named: common
+                .controls
+                .iter()
+                .map(|control| {
+                    (
+                        id(&control.name),
+                        format!("{} at {}:{}", control.name, control.at, ports::NODES),
+                    )
+                })
+                .collect(),
         })
+    }
+
+    /// For tests: what the last change this node sent on to a control node
+    /// came to there.
+    #[cfg(feature = "proposals-said")]
+    pub fn last_said(&self) -> Option<String> {
+        self.said.lock().ok()?.clone()
+    }
+
+    #[cfg(feature = "proposals-said")]
+    fn says(&self, node: u64, what: String) {
+        let named = self
+            .named
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(|| node.to_string());
+        if let Ok(mut said) = self.said.lock() {
+            *said = Some(format!("{named}: {what}"));
+        }
     }
 
     /// The control node this node takes to lead: the one Raft names, while
@@ -377,10 +428,19 @@ impl Proposer {
         )
     }
 
+    /// The term this node knows the cluster to be in.
+    fn term(&self) -> Option<u64> {
+        Some(self.raft.as_ref()?.metrics().borrow_watched().current_term)
+    }
+
     /// Returns once `node` is no longer the control node this node takes to
-    /// lead.
-    async fn gone(&self, node: u64) {
-        while self.leader() == Some(node) {
+    /// lead, or leads in a term newer than `term`: one started again, whose
+    /// old program can never answer what was asked of it before. The term is
+    /// this node's own raft's, as it hears the leader: a node that hears
+    /// nothing from the new one goes on waiting for the other end, the
+    /// leader unheard for [`crate::heard::LEADER_LOST_AFTER`].
+    async fn gone(&self, node: u64, term: Option<u64>) {
+        while self.leader() == Some(node) && self.term() <= term {
             tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8).await;
         }
     }
@@ -531,6 +591,10 @@ impl Proposer {
                     .iter()
                     .filter(|(node, _)| leader.is_some_and(|leader| leader != *node)),
             );
+        #[cfg(feature = "proposals-said")]
+        if let Ok(mut said) = self.said.lock() {
+            *said = Some(String::from("sent to no control node"));
+        }
         for (node, up) in ordered {
             let request = ProposeRequest {
                 from: from.to_owned(),
@@ -541,15 +605,37 @@ impl Proposer {
                 }),
             };
             let mut up = up.clone();
+            let term = self.term();
             let call = up.propose(request);
             let answered = if leader == Some(*node) {
                 tokio::select! {
                     answered = call => Some(answered),
-                    () = self.gone(*node) => None,
+                    () = self.gone(*node, term) => None,
                 }
             } else {
                 tokio::time::timeout(NOT_LEADING_PATIENCE, call).await.ok()
             };
+            #[cfg(feature = "proposals-said")]
+            self.says(
+                *node,
+                match &answered {
+                    None => String::from("no answer: gone, or past its patience"),
+                    Some(Ok(_)) => String::from("answered"),
+                    Some(Err(status)) => format!(
+                        "{:?} {:?}, {PROPOSED}: {:?}, never sent: {}, io error: {:?}, from {}",
+                        status.code(),
+                        status.message(),
+                        status
+                            .metadata()
+                            .get(PROPOSED)
+                            .and_then(|said| said.to_str().ok()),
+                        never_sent(status),
+                        io_kind(status),
+                        std::error::Error::source(status)
+                            .map_or_else(|| String::from("the node"), ToString::to_string),
+                    ),
+                },
+            );
             let Some(answered) = answered else {
                 tracing::warn!(
                     node,
@@ -614,39 +700,36 @@ pub struct Nodes {
     fabric: Arc<crate::fabric::Fabric>,
 }
 
-fn parse_v4(text: &str) -> Option<(u32, u32)> {
-    let (address, prefix) = text.split_once('/').unwrap_or((text, "32"));
-    let address: std::net::Ipv4Addr = address.parse().ok()?;
-    let prefix: u32 = prefix.parse().ok().filter(|prefix| *prefix <= 32)?;
-    Some((u32::from(address), prefix))
+/// The address of an ingress node's address as it says it: an IPv4 or IPv6
+/// address, with or without the length of its block.
+fn address_of(text: &str) -> Option<std::net::IpAddr> {
+    text.split_once('/')
+        .map_or(text, |(address, _)| address)
+        .parse()
+        .ok()
 }
 
-fn within(address: u32, block: &str) -> bool {
-    parse_v4(block).is_some_and(|(base, prefix)| {
-        let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-        address & mask == base & mask
-    })
-}
-
+/// The ranges each of an ingress node's `addresses` is in, IPv4 and IPv6
+/// alike, an address once for each range whose blocks have it.
 fn held(
     ranges: &[crate::configuration::RangeConfig],
     addresses: &[String],
 ) -> Vec<crate::proto::RangeHeld> {
     let mut held: Vec<crate::proto::RangeHeld> = addresses
         .iter()
-        .filter_map(|text| parse_v4(text))
-        .flat_map(|(address, _)| {
+        .filter_map(|text| address_of(text))
+        .flat_map(|address| {
             ranges
                 .iter()
                 .filter(move |range| {
-                    range
-                        .blocks
-                        .iter()
-                        .any(|block| within(address, block.as_str()))
+                    range.blocks.iter().any(|block| {
+                        crate::apply::public::Block::parse(block.as_str())
+                            .is_some_and(|block| block.contains(address))
+                    })
                 })
                 .map(move |range| crate::proto::RangeHeld {
                     range: range.name.to_string(),
-                    address: std::net::Ipv4Addr::from(address).to_string(),
+                    address: address.to_string(),
                     r#use: match range.r#use {
                         crate::configuration::RangeUse::Ports => crate::proto::RangeUse::Ports,
                         crate::configuration::RangeUse::Hosts => crate::proto::RangeUse::Hosts,

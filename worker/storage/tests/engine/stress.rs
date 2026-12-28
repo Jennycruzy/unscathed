@@ -212,6 +212,26 @@ fn warm_through(engine: &Engine, volume: &str) -> Result<Arc<Disk>, EngineError>
     }
 }
 
+/// The name of `layer`'s dir in a worker's layers, as the engine escapes
+/// it: every byte but a letter, a digit, `-` and `_` as `%xx`.
+fn layer_dir(layer: &str) -> String {
+    let mut dir = String::with_capacity(layer.len());
+    for byte in layer.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => dir.push(char::from(byte)),
+            other => dir.push_str(&format!("%{other:02x}")),
+        }
+    }
+    dir
+}
+
+/// A layer's dir is named as the engine names it, for a name with a dot.
+#[test]
+fn a_layers_dir_is_named_as_the_engine_escapes_it() {
+    assert_eq!(layer_dir("v.18f5600b1acad8af"), "v%2e18f5600b1acad8af");
+    assert_eq!(layer_dir("v-0_a"), "v-0_a");
+}
+
 fn kept_but_gone(dir: &Path, chunk: u64, reached: &BTreeMap<u32, u64>) -> Vec<u64> {
     let records = std::fs::read(dir.join("have")).unwrap_or_default();
     records
@@ -325,7 +345,7 @@ impl Run {
             .path()
             .join(self.node())
             .join("layers")
-            .join(self.live());
+            .join(layer_dir(&self.live()));
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .map(|entries| {
                 entries
@@ -343,8 +363,20 @@ impl Run {
             .take_while(|record| &record[8..12] == b"VXHV")
             .map(|record| u64::from_le_bytes(record[..8].try_into().expect("eight bytes")))
             .collect();
+        let segment = self.place.segment;
+        let checkpoint =
+            match virtax_storage::engine::newest_checkpoint_names(&dir, &self.live(), segment) {
+                Ok(Some((at, seq, names))) => {
+                    format!(
+                        "newest checkpoint at {at} (segment {}), batch {seq}, names {names:?}",
+                        at / segment
+                    )
+                }
+                Ok(None) => String::from("no checkpoint"),
+                Err(error) => format!("the checkpoint does not read: {error}"),
+            };
         self.listings.push_back(format!(
-            "step {} ({what}) on {}: {} {files:?}, have {have:?}",
+            "step {} ({what}) on {}: {} {files:?}, have {have:?}; {checkpoint}",
             self.step,
             self.node(),
             dir.display()
@@ -542,6 +574,8 @@ impl Run {
         let (ended, took) = stopping.join().expect("a stop");
         self.stop_took("while cleaning", ended, took);
         self.place.set_delay(Duration::ZERO);
+        // What the stop left on this worker's disk, before the warm reads it.
+        self.listed("stopped while cleaning, before the warm");
         self.reopen(self.node);
         self.compare("replayed after a stop in the middle of pushing and cleaning");
     }
@@ -698,7 +732,7 @@ impl Run {
                     .path()
                     .join(&left)
                     .join("layers")
-                    .join(layer.as_str())
+                    .join(layer_dir(layer.as_str()))
                     .exists()
             })
             .map(|layer| layer.as_str().to_owned())
@@ -1154,7 +1188,7 @@ fn one(seed: u64, steps: usize, size: u64) {
             .path()
             .join(run.node())
             .join("layers")
-            .join(&live);
+            .join(layer_dir(&live));
         // The engine's cleaner goes on while this looks: a segment the map
         // reached when it was taken may be cleaned and given back, its file
         // removed, before its file is looked for. A segment the map reaches
