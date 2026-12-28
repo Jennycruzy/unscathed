@@ -517,6 +517,9 @@ pub struct LayerStore {
     /// could not: the copy then cannot be trusted past a start, and its
     /// layer is served here no longer.
     failed_unkept: std::sync::OnceLock<String>,
+    /// Held while the record of the failed parts is written: one writer of
+    /// it at a time, from the set as it stands under the lock.
+    keeping_failed: Mutex<()>,
     /// The layer this one follows, made by a freeze here, as its record or
     /// its `follows` file had it when it was opened: kept in every record
     /// written of it.
@@ -965,6 +968,7 @@ impl LayerStore {
             sync_failed: std::sync::atomic::AtomicBool::new(false),
             failed_parts: Mutex::new(std::collections::BTreeSet::new()),
             failed_unkept: std::sync::OnceLock::new(),
+            keeping_failed: Mutex::new(()),
             writer,
             follows,
         });
@@ -1690,6 +1694,14 @@ impl LayerStore {
     /// layer's own record is made safe: written aside, synced, put in place,
     /// the dir synced. None left removes it.
     fn keep_failed(&self) -> Result<(), StoreError> {
+        // One writer of the record at a time (a sync's failure and a let-go
+        // of the copy below the push may come at once): each writes the set
+        // as it stands once it holds the lock, so the last one written is
+        // the newest, and no two share `failed.new`.
+        let _keeping = self
+            .keeping_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let parts: Vec<u32> = self
             .failed_parts
             .lock()
