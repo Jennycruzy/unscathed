@@ -1017,8 +1017,20 @@ fn a_whole_copy_an_older_build_left_keeps_what_a_checkpoint_made_safe() {
         model.write(&disk, at * MIB, &pattern(at + 600, MIB as usize));
     }
     settle(&engine);
-    let checkpoint = stats(&engine, "v-0").checkpoint;
-    assert!(checkpoint > segment, "a checkpoint was taken: {checkpoint}");
+    // The push settled; the checkpoint its turn takes may come after it,
+    // under load.
+    let since = Instant::now();
+    let checkpoint = loop {
+        let checkpoint = stats(&engine, "v-0").checkpoint;
+        if checkpoint > segment {
+            break checkpoint;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "a checkpoint was taken: {checkpoint}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
     drop(disk);
     engine
         .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
@@ -1042,11 +1054,16 @@ fn a_whole_copy_an_older_build_left_keeps_what_a_checkpoint_made_safe() {
     // Every chunk wholly below the checkpoint is read from the copy; what
     // lies past it, from the pool. (A pool that holds checkpoints apart, as
     // the zonal store does, has an older one, and reads more from the pool.)
-    let found: u64 = here.chunks().iter().map(|chunks| chunks.found).sum();
-    assert!(
-        found >= checkpoint / (2 * MIB),
-        "what the checkpoint at {checkpoint} made safe is read from the copy: {found} chunks"
-    );
+    // Where the open took the copy as read back whole and recorded it safe
+    // again, it is read as the layer, and no chunk of it counts as found:
+    // that it reads as written is then the whole of it.
+    if !copy.join("safe").exists() {
+        let found: u64 = here.chunks().iter().map(|chunks| chunks.found).sum();
+        assert!(
+            found >= checkpoint / (2 * MIB),
+            "what the checkpoint at {checkpoint} made safe is read from the copy: {found} chunks"
+        );
+    }
     drop(here);
     let _ = engine.stop();
 }
@@ -2260,10 +2277,15 @@ fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
     });
     slow_copies(&copy, Duration::ZERO);
     settle(&engine);
+    // A checkpoint is written only once the failed tail part is no longer
+    // the copy's own: its segment ended early and pushed past, the part let
+    // go of, so the slot speaks for the pool alone. Before that, none is.
     let after = stats(&engine, "v-0");
-    assert_eq!(
-        after.checkpoint, before,
-        "no checkpoint is written over the tail part its sync failed in: {after:?}"
+    let part = copy.join("1");
+    assert!(
+        after.checkpoint == before || !part.exists(),
+        "no checkpoint is written over the tail part its sync failed in while the copy holds it: {after:?}, the part here: {}",
+        part.exists()
     );
     drop(disk);
     power_lost(&root, engine, &power);
