@@ -11832,3 +11832,43 @@ fn a_checkpoint_whose_body_was_never_put_whole_gives_way_to_the_other_slot() {
         model.check(&disk);
     }
 }
+
+/// A segment held for a layer here whose first piece the bucket hides (its
+/// header and what follows it) while this worker's copy shows it pushed:
+/// the open fails and says why, and the place is never taken as a stray. On
+/// a bucket held in memory, appending and not.
+#[test]
+fn a_held_segment_this_worker_pushed_is_never_a_stray_while_hidden() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        open_on(&place, "worker-0");
+        let data = pattern(11, 64 * 1024);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        disk.write(0, &data).expect("a write");
+        disk.flush().expect("a flush");
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        let first = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects.piece(key).is_some_and(|piece| {
+                    piece.starts_with(b"VXSG")
+                        && piece.windows(4096).any(|window| window == &data[..4096])
+                })
+            })
+            .expect("the log's first piece");
+        objects.delete_now(&first);
+        let engine = place.worker("worker-0");
+        let Err(refused) = engine.warm(&VolumeName::from("v")) else {
+            panic!("a held segment this worker pushed is taken as a stray while hidden");
+        };
+        assert!(
+            refused.to_string().contains("though this worker pushed it"),
+            "it says why: {refused}"
+        );
+    }
+}

@@ -130,6 +130,10 @@ pub struct Found {
     /// header of it: a grant whose header was never written, which still
     /// carries a former owner's header or none. They are not the layer's.
     pub strays: Vec<(PoolName, u64)>,
+    /// Of `strays`, those whose header read as never written after the
+    /// pool's patience: a grant whose header was never made safe, or one the
+    /// store hides. This worker's own copy tells which it is.
+    pub unread: Vec<(PoolName, u64)>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -527,6 +531,7 @@ impl Pools {
                             ));
                         }
                         tracing::warn!(%layer, ?place, %error, "a segment the cluster holds for this layer here reads as never written in the pool after the pool's patience: taken as one whose header was never made safe");
+                        found.unread.push((place.name.clone(), place.at));
                     } else {
                         tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
                     }
