@@ -227,6 +227,11 @@ enum Shape {
     Stream,
 }
 
+/// The most one answer of the control API may be, as in every client: a
+/// list of every machine of a cluster of thousands is one answer, more than
+/// tonic's default 4 MiB.
+const MOST_ANSWER: usize = 1 << 30;
+
 #[derive(Clone)]
 pub struct Api {
     pool: DescriptorPool,
@@ -341,7 +346,8 @@ impl Api {
     }
 
     async fn ready(&self) -> Result<tonic::client::Grpc<Route>, Failure> {
-        let mut grpc = tonic::client::Grpc::new(self.route.clone());
+        let mut grpc =
+            tonic::client::Grpc::new(self.route.clone()).max_decoding_message_size(MOST_ANSWER);
         grpc.ready().await.map_err(|error| {
             Failure::new(Class::Unavailable, "the control API cannot be reached")
                 .with("error", error.to_string())
