@@ -7468,33 +7468,121 @@ fn a_wait_is_said_half_a_second_in_however_often_turns_let_go_of_something() {
 /// Writes that begin to wait again soon after a turn that let go of
 /// something, if not of all it wanted: the keeper takes a turn at once, not
 /// at the end of its back-off.
+///
+/// Timed from the first turn, which the back-off runs from: a keeper that
+/// waits its back-off out takes the next turn a second after it, whatever
+/// the load, while one that ends it takes it a look or two after the writes
+/// begin to wait. A try whose own steps up to the new wait took long enough
+/// to leave the two apart by less than the margin tells nothing, and is
+/// taken again.
 #[test]
 fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
+    // The keeper's first back-off after a turn that let go of something.
+    const BACK_OFF: Duration = Duration::from_secs(1);
+    const SETUP_MOST: Duration = Duration::from_millis(300);
+    let mut tries = Vec::new();
+    for _ in 0..5 {
+        let place = Place::small();
+        let mut model = Model::new(8 * MIB);
+        open_on(&place, "worker-0");
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 71, 200);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        // Its pushes quiet first: a push that lands ends a back-off too, and
+        // would hide the end the test is for.
+        let mut said = engine.droppable_said();
+        let mut quiet = std::time::Instant::now();
+        while quiet.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = engine.droppable_said();
+            if now != said {
+                said = now;
+                quiet = std::time::Instant::now();
+            }
+        }
+        let watched = Watched::new(&engine, 0);
+        // Seen as soon as it is counted: the back-off runs from its end.
+        let since = std::time::Instant::now();
+        let first = loop {
+            let kept = engine.room_kept();
+            if kept.turns == 1 {
+                break kept;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(3),
+                "the room keeper did not get there: {kept:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let turned = std::time::Instant::now();
+        assert!(first.freed > 0, "the turn let go of something: {first:?}");
+        watched.set(PLENTY);
+        until_seen(&engine, false);
+        watched.set(0);
+        until_seen(&engine, true);
+        let setup = turned.elapsed();
+        until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
+        let next = turned.elapsed();
+        // Anything said droppable from before the first turn on.
+        let moved = engine.droppable_said() != said;
+        drop(watched);
+        model.check(&disk);
+        let _ = engine.stop();
+        tries.push((setup, next));
+        // A copy made droppable between the turns ends the back-off by
+        // itself: such a try tells nothing of the end the test is for.
+        if setup > SETUP_MOST || moved {
+            continue;
+        }
+        // A keeper that waited its back-off out reads a second or more.
+        assert!(
+            next < BACK_OFF - Duration::from_millis(50),
+            "the next turn came {next:?} after the first, {:?} after the writes began to wait again, in a back-off of {BACK_OFF:?}; tries {tries:?}",
+            next - setup
+        );
+        return;
+    }
+    panic!("no try came to the new wait within {SETUP_MOST:?} of the first turn: {tries:?}");
+}
+
+/// Something made droppable by another during a turn that let go of
+/// nothing (a push landing, a layer made whole) ends the back-off that
+/// follows the turn: the keeper's next turn comes within a look, not at the
+/// end of its back-off.
+#[test]
+fn a_copy_made_droppable_by_another_during_a_turn_ends_the_back_off() {
+    const BACK_OFF: Duration = Duration::from_secs(1);
     let place = Place::small();
-    let mut model = Model::new(8 * MIB);
-    open_on(&place, "worker-0");
     let engine = place.worker("worker-0");
-    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-    scribble(&mut model, &disk, 71, 200);
-    disk.flush().expect("a flush");
-    settle(&engine);
     let watched = Watched::new(&engine, 0);
     let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
-    assert!(first.freed > 0, "the turn let go of something: {first:?}");
-    watched.set(PLENTY);
-    until_seen(&engine, false);
-    watched.set(0);
-    until_seen(&engine, true);
-    let waiting = std::time::Instant::now();
-    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
-    assert!(
-        waiting.elapsed() < Duration::from_millis(500),
-        "the next turn came {:?} after the writes began to wait again, in a back-off of 1 s",
-        waiting.elapsed()
-    );
+    assert_eq!(first.freed, 0, "nothing here to let go of: {first:?}");
+    // The second turn lets go of nothing too (its back-off a second, then
+    // two); another says, during it, that a copy may be droppable.
+    let saying = Arc::clone(&engine);
+    let said = Arc::new(std::sync::Mutex::new(None));
+    let at = Arc::clone(&said);
+    engine.during_next_turn(move || {
+        saying.say_droppable();
+        *at.lock().expect("said") = Some(std::time::Instant::now());
+    });
+    let second = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns >= 2);
+    assert_eq!(second.freed, 0, "{second:?}");
+    until_kept(&engine, Duration::from_secs(5), |kept| kept.turns >= 3);
+    let next = said
+        .lock()
+        .expect("said")
+        .expect("said during the second turn")
+        .elapsed();
     drop(watched);
-    model.check(&disk);
     let _ = engine.stop();
+    // Waited out, the third turn comes two seconds after the second.
+    assert!(
+        next < BACK_OFF,
+        "the next turn came {next:?} after the one during which a copy became droppable elsewhere"
+    );
 }
 
 /// The disk's writes go on and wait again between two of the keeper's
