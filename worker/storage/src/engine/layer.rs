@@ -4985,6 +4985,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .filter(|ordinal| layer.store.place(*ordinal).is_none())
             .collect();
         let before = layer.store.ordinal(log.pushed);
+        let end = log.end;
         drop(log);
         let map = layer
             .map
@@ -4999,10 +5000,12 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .count();
         // The tail's own segments the map no longer reaches come back with
         // the rest once the push and the checkpoint pass them: written over
-        // already, the log never reaches them again.
+        // already, the log never reaches them again. Not the one the log
+        // ends in, where the next writes go: it may be reached yet.
+        let ends_in = layer.store.ordinal(end);
         let unreached = wanted
             .iter()
-            .filter(|ordinal| !live.contains_key(ordinal))
+            .filter(|ordinal| **ordinal != ends_in && !live.contains_key(ordinal))
             .count();
         (wanted, returns + unreached)
     };

@@ -1893,6 +1893,82 @@ fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
     model.check(&disk);
 }
 
+/// As above, the tail's newest write written over by zeros (a batch with no
+/// payload, in the segment the log ends in): that segment holds nothing the
+/// map reaches, but the next writes go there, so it is not counted among
+/// what the loan gives back. Lent, then written into there, the layer repays
+/// the loan and the reserve is whole again.
+#[test]
+fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    source.hold_cleaning(true);
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 100, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    both_slots_placed_and_all_pushed(&source);
+    source.hold_checkpoints(true);
+    held.hold();
+    for round in 0..4u64 {
+        model.write(&disk, 0, &pattern(round + 10, (2 * MIB) as usize));
+    }
+    disk.write_zeroes(0, 2 * MIB).expect("zeros");
+    model.bytes[..(2 * MIB) as usize].fill(0);
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    source.hold_checkpoints(false);
+    held.let_go();
+    let since = Instant::now();
+    loop {
+        let now = stats(&source, "v-0");
+        if now.borrowed > 0 {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the tail is lent: {now:?}"
+        );
+        fill_to(&place, KEPT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let lent: Vec<String> = source
+        .traced(&LayerName::from("v-0"))
+        .into_iter()
+        .filter(|line| line.contains(" lend "))
+        .collect();
+    assert!(
+        lent.iter()
+            // Two it holds below the push, and 13 and 14 of the tail: never
+            // 15, the segment the log ends in (5 when it was counted).
+            .any(|line| line.contains("lend [13, 14, 15] on 4 returns: lent 3")),
+        "the segment the log ends in is not among the returns: {lent:?}"
+    );
+    // A write into the segment the log ends in: reached again.
+    model.write(&disk, 4 * MIB, &pattern(77, MIB as usize));
+    disk.flush().expect("a flush");
+    let now = repaid(&source, "v-0");
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
+    assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
+    model.check(&disk);
+}
+
 /// How far the pool has layer v-0, as its writer last told.
 fn pushed_through(place: &Place) -> u64 {
     place
