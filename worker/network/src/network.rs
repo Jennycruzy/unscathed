@@ -422,6 +422,15 @@ impl Network {
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
+        // The speaker of this build lets the learned map of the builds before
+        // go at its start: while its pin is there, the host's speaker is of
+        // the build before, and fills a map these programs do not read.
+        if speaker_of_the_build_before(&settings.pins) {
+            warn!(
+                map = virtax_fabric_maps::LEARNED_BEFORE,
+                "the host's speaker is of the build before: no route of the fabric reaches the programs until it is of this one"
+            );
+        }
         let mut ebpf = load(
             &settings.pins,
             object,
@@ -2800,6 +2809,25 @@ fn hold_the_pins(pins: &Path) -> Result<std::fs::File, Error> {
             info!(pins = %pins.display(), "another network holds the pin directory: waited for, as a program it replaces ends");
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether the pin of the learned map of the builds before is in `pins`:
+/// the host's speaker is then of the build before.
+fn speaker_of_the_build_before(pins: &Path) -> bool {
+    pins.join(virtax_fabric_maps::LEARNED_BEFORE).exists()
+}
+
+#[cfg(test)]
+mod speaker_before_tests {
+    /// The pin of the learned map of the builds before tells of a speaker of
+    /// the build before; its absence, of none.
+    #[test]
+    fn a_pin_of_the_learned_map_before_tells_of_a_speaker_of_the_build_before() {
+        let pins = tempfile::tempdir().expect("a directory");
+        assert!(!super::speaker_of_the_build_before(pins.path()));
+        std::fs::write(pins.path().join(virtax_fabric_maps::LEARNED_BEFORE), b"").expect("a pin");
+        assert!(super::speaker_of_the_build_before(pins.path()));
     }
 }
 
