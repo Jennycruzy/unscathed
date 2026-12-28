@@ -4,7 +4,8 @@
 
 use super::*;
 use virtax_storage::durable::{
-    PowerLoss, copy_syncs, fail_records, fail_syncs, slow_copies, slow_starts, slow_syncs, watch,
+    PowerLoss, copy_syncs, fail_records, fail_syncs, reclaims, slow_copies, slow_starts,
+    slow_syncs, watch,
 };
 
 const SIZE: u64 = 32 * MIB;
@@ -825,6 +826,49 @@ fn a_copy_whose_sync_failed_is_never_recorded_safe() {
         "it reads as written after a power loss"
     );
     drop(here);
+    let _ = engine.stop();
+}
+
+/// A part whose sync fails while its pages are dirty (a disk that answered
+/// EIO), then a checkpoint whose own sync of it answers well: no slot ever
+/// speaks for those pages, and after a power loss the layer reads as written
+/// on its worker.
+#[test]
+fn a_part_whose_sync_failed_is_never_spoken_for_by_a_slot() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    fail_syncs(&root, true);
+    // Past a segment: the filled one's sync, behind the writes, fails with
+    // its pages dirty.
+    for index in 0..5u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    settle(&engine);
+    thread::sleep(Duration::from_millis(300));
+    fail_syncs(&root, false);
+    // A checkpoint: its own sync of the same parts answers well.
+    assert!(engine.checkpoint_turn(&volume));
+    settle(&engine);
+    drop(disk);
+    power_lost(&root, engine, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
     let _ = engine.stop();
 }
 
@@ -1731,5 +1775,505 @@ fn a_write_laid_while_its_segment_is_synced_is_safe_before_a_later_freeze_record
         );
         thread::sleep(Duration::from_millis(50));
     }
+    let _ = engine.stop();
+}
+
+/// What [`a_part_whose_sync_failed_waits_to_be_pushed`] leaves: the model
+/// as it stood after each of the first two writes too.
+struct FailedPart {
+    engine: Arc<Engine>,
+    disk: Arc<Disk>,
+    held: Arc<WritesHeld>,
+    model: Model,
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+/// A part of worker-0's copy whose sync fails while its pages are dirty,
+/// while the pool takes none of the push's writes: the push of what came
+/// before it waits at the pool, and the rest of the part is read only after
+/// the sync failed. Answers the engine, its disk, the place's gate, and the
+/// model as it stood after each of the first two writes.
+fn a_part_whose_sync_failed_waits_to_be_pushed(
+    place: &Place,
+    root: &std::path::Path,
+) -> FailedPart {
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(place.base()));
+    held.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    model.write(&disk, 0, &pattern(1, MIB as usize));
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let first = model.bytes.clone();
+    fail_syncs(root, true);
+    held.hold();
+    model.write(&disk, MIB, &pattern(2, MIB as usize));
+    let since = Instant::now();
+    while held.holds() == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the push of the second write waits at the pool"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let second = model.bytes.clone();
+    // Past the first segment: its sync, behind the writes, fails with its
+    // pages dirty.
+    for index in 2..6u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    thread::sleep(Duration::from_millis(300));
+    fail_syncs(root, false);
+    FailedPart {
+        engine,
+        disk,
+        held,
+        model,
+        first,
+        second,
+    }
+}
+
+/// Whether each 4 KiB of `disk` reads as one of `models` had it there: no
+/// block holds bytes no machine wrote.
+fn as_written_by_one_of(disk: &Disk, models: &[&[u8]]) -> usize {
+    let mut read = vec![0; models[0].len()];
+    disk.read(0, &mut read).expect("a read");
+    read.chunks(4096)
+        .enumerate()
+        .filter(|(index, block)| {
+            !models
+                .iter()
+                .any(|model| &model[index * 4096..(index + 1) * 4096] == *block)
+        })
+        .count()
+}
+
+/// The pages of a part whose sync failed are reclaimed before the push reads
+/// them, so the part no longer reads back what was written there: the push
+/// puts nothing of it, the volume is served there no longer and says why,
+/// nothing of the copy is let go, and another worker carries the layer on
+/// from what the pool has, every block as some write left it.
+#[test]
+fn a_failed_part_that_no_longer_reads_as_written_is_never_put_in_the_pool() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    reclaims(&root, true);
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        first,
+        second,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    let since = Instant::now();
+    let refused = loop {
+        let mut block = vec![0; 4096];
+        if let Err(error) = disk.read(0, &mut block) {
+            break error;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the disk is served there no longer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    reclaims(&root, false);
+    assert!(
+        matches!(refused, DiskError::Corrupt(_)),
+        "a read is refused, saying why: {refused}"
+    );
+    assert!(
+        disk.write(0, &[1; 4096]).is_err(),
+        "and a write is refused too"
+    );
+    let told = place.record.told();
+    assert!(
+        told.iter().any(|told| matches!(
+            told,
+            Told::Behind { volume, why: Some(why), .. }
+                if volume.as_str() == "v" && why.contains("failed a sync")
+        )),
+        "the worker is told why: {told:?}"
+    );
+    let part = place.dir.path().join("worker-0/layers/v-0/0");
+    assert!(part.exists(), "nothing of the copy is let go");
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    other.asking_again_at_most(Duration::from_secs(1));
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("carried on from what the pool has");
+    assert_eq!(
+        as_written_by_one_of(&disk, &[&first, &second]),
+        0,
+        "every block as a write left it, none of the part that failed"
+    );
+    drop(disk);
+    let _ = other.stop();
+}
+
+/// The same failed sync with every page still reading as written: the part
+/// is pushed and served as any, the volume goes on, and another worker reads
+/// it as written.
+#[test]
+fn a_failed_part_that_still_reads_as_written_is_pushed_as_any() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    settle(&engine);
+    assert_eq!(differing(&model, &disk), 0, "it reads as written here");
+    assert!(
+        !place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Behind { .. })),
+        "nothing is said lost"
+    );
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
+    assert_eq!(differing(&model, &disk), 0, "and as written from the pool");
+    drop(disk);
+    let _ = other.stop();
+}
+
+/// A freeze while a part of the copy that failed a sync is ahead of the
+/// push: the freeze's own sync of it answers well, but nothing on this
+/// worker's disk speaks for the part, so its end is not recorded there and
+/// the pool is waited for instead. With the pool taking none of the push's
+/// writes, the freeze is refused; once the pool takes them, the layer goes on
+/// and reads as written, here and on another worker.
+#[test]
+fn a_freeze_over_a_part_whose_sync_failed_waits_for_the_pool() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let frozen = engine.freeze(&VolumeName::from("v"), LayerName::from("v-1"));
+    assert!(
+        frozen.is_err(),
+        "refused: its end is not recorded on the disk, and the pool lacks it: {frozen:?}"
+    );
+    held.let_go();
+    settle(&engine);
+    assert_eq!(differing(&model, &disk), 0, "it reads as written here");
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
+    assert_eq!(differing(&model, &disk), 0, "and as written from the pool");
+    drop(disk);
+    let _ = other.stop();
+}
+
+/// As a_part_whose_sync_failed_is_never_spoken_for_by_a_slot, with the
+/// storage server stopped and started again between the failed sync and the
+/// checkpoint: the started one finds the part's failure noted, so no slot of
+/// its speaks for those pages either, and after a power loss the layer reads
+/// as written.
+#[test]
+fn a_part_whose_sync_failed_is_never_spoken_for_by_a_slot_after_a_start() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    fail_syncs(&root, true);
+    for index in 0..5u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    settle(&engine);
+    thread::sleep(Duration::from_millis(300));
+    fail_syncs(&root, false);
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    // Started again, the host still up: the kernel still hands back what was
+    // written, though the disk does not hold it.
+    let again = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    again.hold_checkpoints(true);
+    let disk = again.warm(&volume).expect("warm after the start");
+    assert!(again.checkpoint_turn(&volume));
+    settle(&again);
+    drop(disk);
+    power_lost(&root, again, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A part whose sync fails while the record of that failure cannot be made
+/// safe either: the copy cannot be trusted past a start, so its volume is
+/// served there no longer and the worker is told why.
+#[test]
+fn a_failed_part_whose_note_cannot_be_made_safe_is_served_no_longer() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.hold_checkpoints(true);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(SIZE);
+    fail_syncs(&root, true);
+    fail_records(&root, true);
+    for index in 0..5u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    let _ = disk.flush();
+    let since = Instant::now();
+    let refused = loop {
+        let mut block = vec![0; 4096];
+        if let Err(error) = disk.read(0, &mut block) {
+            break error;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the disk is served there no longer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    fail_syncs(&root, false);
+    fail_records(&root, false);
+    assert!(
+        matches!(refused, DiskError::Corrupt(_)),
+        "a read is refused, saying why: {refused}"
+    );
+    let told = place.record.told();
+    assert!(
+        told.iter().any(|told| matches!(
+            told,
+            Told::Behind { volume, why: Some(why), .. }
+                if volume.as_str() == "v" && why.contains("could not be made safe")
+        )),
+        "the worker is told why: {told:?}"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A part whose sync failed, put in the pool as its machine wrote it, whose
+/// pages the disk then hands back as they were before (a reclaim, here every
+/// byte of the part's file made zero): while the copy still holds it, a
+/// guest's read of it is read from the pool, and so is the cleaner's copy of
+/// what it still holds, so the disk reads as written before and after the
+/// cleaner has emptied it.
+#[test]
+fn a_failed_part_the_push_has_passed_is_read_from_the_pool() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        mut model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    settle(&engine);
+    let part = place.dir.path().join("worker-0/layers/v-0/0");
+    {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .expect("the failed part");
+        let len = file.metadata().expect("its size").len();
+        file.write_all_at(&vec![0; len as usize], 0)
+            .expect("its pages handed back as zeros");
+    }
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "a guest's read of the failed part is the pool's"
+    );
+    let first = 0u32;
+    // Two of the three MiB the part holds written again elsewhere: the
+    // cleaner takes it, and copies the one it still holds.
+    for index in 0..2u64 {
+        model.write(&disk, index * MIB, &pattern(index + 100, MIB as usize));
+    }
+    let since = Instant::now();
+    let mut more = 0u64;
+    loop {
+        settle(&engine);
+        if !stats(&engine, "v-0").live.contains_key(&first) {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the cleaner empties the failed part"
+        );
+        let at = 8 * MIB + (more % 64) * 4096;
+        model.write(&disk, at, &pattern(more + 30_000, 4096));
+        more += 1;
+    }
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "what the cleaner copied of the failed part is the pool's"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// As a_failed_part_the_push_has_passed_is_read_from_the_pool, with the
+/// storage server stopped and started again between the failed sync and the
+/// read: the started one finds the part's failure noted, and a guest's read
+/// of the part is still the pool's.
+#[test]
+fn a_failed_part_the_push_has_passed_is_read_from_the_pool_after_a_start() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        model,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    settle(&engine);
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    let engine = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after the start");
+    let part = place.dir.path().join("worker-0/layers/v-0/0");
+    if part.exists() {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .expect("the failed part");
+        let len = file.metadata().expect("its size").len();
+        file.write_all_at(&vec![0; len as usize], 0)
+            .expect("its pages handed back as zeros");
+    }
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "a guest's read of the failed part is the pool's after a start"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// Two syncs of the tail part at once: a write-out's, which fails, and a
+/// checkpoint's, begun after it and through its look at the failed parts
+/// before the failure came. The disk tells the error to one sync of the file
+/// alone, so the checkpoint's own sync of the part answers well; still no
+/// slot speaks for the pages the failure lost, and after a power loss the
+/// layer reads as written.
+#[test]
+fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    // Past the first segment, the log ending in the second, all pushed.
+    for index in 0..6u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    settle(&engine);
+    let before = stats(&engine, "v-0").checkpoint;
+    let copy = root.join("layers").join("v-0");
+    let slow = Duration::from_secs(4);
+    slow_copies(&copy, slow);
+    fail_syncs(&root, true);
+    let begun = Instant::now();
+    thread::scope(|threads| {
+        // The write-out's sync of the tail begins first, and fails once
+        // its slow sync answers.
+        threads.spawn(|| engine.write_out());
+        thread::sleep(Duration::from_secs(2));
+        // The checkpoint's turn begins while it is under way.
+        threads.spawn(|| assert!(engine.checkpoint_turn(&volume)));
+        // After the write-out's sync has failed (at `slow`), before the
+        // checkpoint's own first sync answers (at two seconds and `slow`):
+        // a second each side, as a loaded host may start a thread late.
+        thread::sleep(
+            (begun + slow + Duration::from_secs(1)).saturating_duration_since(Instant::now()),
+        );
+        fail_syncs(&root, false);
+    });
+    slow_copies(&copy, Duration::ZERO);
+    settle(&engine);
+    let after = stats(&engine, "v-0");
+    assert_eq!(
+        after.checkpoint, before,
+        "no checkpoint is written over the tail part its sync failed in: {after:?}"
+    );
+    drop(disk);
+    power_lost(&root, engine, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
     let _ = engine.stop();
 }

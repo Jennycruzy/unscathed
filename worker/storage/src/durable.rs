@@ -71,7 +71,7 @@ pub fn wrote(_path: &std::path::Path, _at: u64, _len: u64) {}
 
 #[cfg(feature = "testing")]
 pub use model::{
-    PowerLoss, copy_syncs, copy_waits, dir_removed, dir_synced, fail_records, fail_syncs,
+    PowerLoss, copy_syncs, copy_waits, dir_removed, dir_synced, fail_records, fail_syncs, reclaims,
     record_fails, removed, slow_copies, slow_starts, slow_syncs, start_waits, sync_begins,
     sync_fails, sync_waits, synced, watch, wrote,
 };
@@ -88,6 +88,10 @@ mod model {
         safe: HashMap<PathBuf, Vec<u8>>,
         /// Where syncs fail, for now.
         failing: Vec<PathBuf>,
+        /// Where the pages a failed sync lost are reclaimed at once: read
+        /// back from then on as they were last made safe, as the kernel
+        /// hands them back once it has dropped them from its cache.
+        reclaiming: Vec<PathBuf>,
         /// Where syncs take this long before they answer, for now.
         slow: Vec<(PathBuf, std::time::Duration)>,
         /// Where a copy's segment's sync answers only after this long.
@@ -127,6 +131,11 @@ mod model {
         dirty: std::collections::BTreeMap<u64, u64>,
         /// Each page's count of writes so far.
         writes: HashMap<u64, u64>,
+        /// The pages a failed sync lost, each at its count of writes then: a
+        /// sync that began before that failure and answers after it makes
+        /// none of them safe, as the kernel marked them clean, unless the
+        /// page was written again since.
+        lost: HashMap<u64, u64>,
     }
 
     /// A sync under way, by the file and the thread that syncs it: what it
@@ -159,6 +168,18 @@ mod model {
         watched.failing.retain(|under| under != root);
         if failing {
             watched.failing.push(root.to_path_buf());
+        }
+    }
+
+    /// The pages a failed sync of a file under `root` loses are read back,
+    /// from then on, as they were last made safe (zeros where never), as
+    /// the kernel reads them again once it has reclaimed them; or no more.
+    pub fn reclaims(root: &Path, reclaiming: bool) {
+        let mut watched = watched();
+        let watched = watched.get_or_insert_with(Watched::default);
+        watched.reclaiming.retain(|under| under != root);
+        if reclaiming {
+            watched.reclaiming.push(root.to_path_buf());
         }
     }
 
@@ -269,18 +290,51 @@ mod model {
                     .syncing
                     .remove(&key)
                     .map_or_else(|| pages.dirty.clone(), |(_, dirty)| dirty);
+                let mut lost = Vec::new();
                 for (page, writes) in began {
                     if pages.dirty.get(&page) == Some(&writes) {
                         pages.dirty.remove(&page);
+                        pages.lost.insert(page, writes);
+                        lost.push(page);
                     }
                 }
                 watched.begun.remove(path);
+                if watched.reclaiming.iter().any(|root| path.starts_with(root)) {
+                    reclaimed(path, &lost, watched.safe.get(path));
+                }
             }
             None => {
                 watched.failed.insert(path.to_path_buf());
             }
         }
         true
+    }
+
+    /// Writes back into `path` each of the `lost` pages as `safe` has it
+    /// (zeros past it), as a read of a page the kernel reclaimed hands back
+    /// what the disk holds.
+    fn reclaimed(path: &Path, lost: &[u64], safe: Option<&Vec<u8>>) {
+        use std::os::unix::fs::FileExt;
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+            return;
+        };
+        let len = file.metadata().map_or(0, |metadata| metadata.len());
+        for page in lost {
+            let from = page * PAGE;
+            if from >= len {
+                continue;
+            }
+            let to = (from + PAGE).min(len);
+            let mut bytes = vec![0; usize::try_from(to - from).unwrap_or(0)];
+            if let Some(safe) = safe {
+                let (from, to) = (from as usize, to as usize);
+                if from < safe.len() {
+                    let end = to.min(safe.len());
+                    bytes[..end - from].copy_from_slice(&safe[from..end]);
+                }
+            }
+            let _ = file.write_all_at(&bytes, from);
+        }
     }
 
     /// The writes of layers' records under `root` fail from now on, or no
@@ -389,6 +443,11 @@ mod model {
             let mut safe = watched.safe.remove(path).unwrap_or_default();
             safe.resize(bytes.len(), 0);
             for (page, writes) in began {
+                // Lost to another sync's failure since this one began, and
+                // not written again: this one answers well with nothing of it.
+                if pages.lost.get(&page) == Some(&writes) {
+                    continue;
+                }
                 if let Ok(from) = usize::try_from(page * PAGE) {
                     let to = (from + PAGE as usize).min(bytes.len());
                     if from < to {
@@ -426,6 +485,7 @@ mod model {
             let writes = pages.writes.entry(page).or_default();
             *writes += 1;
             pages.dirty.insert(page, *writes);
+            pages.lost.remove(&page);
         }
     }
 
@@ -635,5 +695,43 @@ mod page_tests {
         PowerLoss::cut(root.path()).come_back().expect("back");
         assert_eq!(page(&path, 0), 5, "written again and synced: on the disk");
         assert_eq!(page(&path, 1), 0, "never written: zeros");
+    }
+
+    /// Two syncs of one part at once: one begun before the other fails.
+    /// The failure loses the pages dirty when it began, and the first, which
+    /// answers well after it, makes none of them safe (the kernel marked them
+    /// clean): after a power loss they read as last made safe.
+    #[test]
+    fn a_sync_that_answers_well_after_another_failed_makes_its_lost_pages_safe_never() {
+        let root = tempfile::tempdir().expect("a dir");
+        watch(root.path());
+        let (path, file) = part(root.path());
+        put(&path, &file, 0, 1);
+        assert!(sync(&path), "made safe");
+        put(&path, &file, 0, 2);
+        let (begun, failed) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                sync_begins(&path);
+                begun.wait();
+                failed.wait();
+                assert!(!sync_fails(&path), "this one answers well");
+                synced(&path);
+            });
+            threads.spawn(|| {
+                begun.wait();
+                fail_syncs(root.path(), true);
+                assert!(!sync(&path), "this one fails");
+                fail_syncs(root.path(), false);
+                failed.wait();
+            });
+        });
+        drop(file);
+        PowerLoss::cut(root.path()).come_back().expect("back");
+        assert_eq!(
+            page(&path, 0),
+            1,
+            "lost to the failed sync: its last safe bytes, whatever the other answered"
+        );
     }
 }

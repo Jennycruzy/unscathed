@@ -210,6 +210,13 @@ pub struct Layer {
     /// it was safe): it is never told whole, so no point is ready without
     /// the last of what was written to it.
     short_of_frozen: std::sync::atomic::AtomicBool,
+    /// Why this layer can go on here no more, once it cannot: a part of its
+    /// copy failed a sync and no longer reads back what was written there.
+    /// Nothing more of it is pushed, and the disk refuses every read and
+    /// write of it.
+    lost: std::sync::OnceLock<String>,
+    /// Whether the checkpoints held back by a failed part were said, once.
+    checkpoints_held_said: std::sync::atomic::AtomicBool,
     /// Whether this layer's record of the layer it follows (see
     /// [`follows`]) is still to be made safe: done before its push writes
     /// anything to the pool.
@@ -796,6 +803,8 @@ impl Layer {
             filled: Mutex::new(Vec::new()),
             written_back: std::sync::atomic::AtomicU64::new(opened_at),
             short_of_frozen: std::sync::atomic::AtomicBool::new(false),
+            lost: std::sync::OnceLock::new(),
+            checkpoints_held_said: std::sync::atomic::AtomicBool::new(false),
             follows_unsafe: std::sync::atomic::AtomicBool::new(false),
             follows_making: Mutex::new(()),
             recording: Mutex::new(()),
@@ -895,6 +904,16 @@ impl Layer {
         match self.droppable_to() {
             Some(allowed) => self.store.drop_below(to.min(allowed)),
             None => Ok(Vec::new()),
+        }
+    }
+
+    /// What the push has put of the log where a part of the copy failed a
+    /// sync, else 0: below it such a part is read from the pool, which has it
+    /// as the machine wrote it.
+    pub fn pushed_where_failed(&self) -> u64 {
+        match self.store.sync_failed() {
+            true => self.log().pushed,
+            false => 0,
         }
     }
 
@@ -2520,6 +2539,23 @@ impl Layer {
             self.store.sync(ordinal)?;
             self.synced(ordinal, written);
         }
+        // A part from `from` on whose sync failed, here or in another sync
+        // of it, is not made safe whatever this one answered: nothing on this
+        // worker's disk speaks for it, and the pool is waited for instead.
+        let failed: Vec<u32> = self
+            .store
+            .failed_parts()
+            .into_iter()
+            .filter(|ordinal| *ordinal >= from)
+            .collect();
+        if !failed.is_empty() {
+            return Err(StoreError::Io {
+                what: format!("syncing layer {} locally from part {from}", self.name),
+                source: std::io::Error::other(format!(
+                    "parts {failed:?} of the copy failed a sync: they are not made safe here"
+                )),
+            });
+        }
         Ok(())
     }
 
@@ -2938,6 +2974,11 @@ impl Layer {
 
     pub fn failure(&self) -> Option<String> {
         self.log().failure.clone()
+    }
+
+    /// Why this layer can go on here no more; none while it can.
+    pub fn lost(&self) -> Option<&str> {
+        self.lost.get().map(String::as_str)
     }
 }
 
@@ -3641,6 +3682,21 @@ pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: 
     let Some(snapshot) = due else {
         return;
     };
+    // Held back while a part that failed a sync is ahead of the push: said
+    // once, at warn, and asked at every turn until the push has passed it.
+    if let Some(failed) = failed_ahead(shared, layer) {
+        if !layer
+            .checkpoints_held_said
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::warn!(layer = %layer.name, parts = ?failed, pushed = layer.log().pushed, "no checkpoint of this layer is written while parts of its copy that failed a sync are ahead of the push: its checkpoints and give-backs wait until the push has passed them");
+        }
+        layer.checkpoints().pending = Some(snapshot);
+        return;
+    }
+    layer
+        .checkpoints_held_said
+        .store(false, std::sync::atomic::Ordering::Release);
     match write_checkpoint(shared, layer, &snapshot) {
         Ok(slot) => {
             tracing::debug!(layer = %layer.name, at = snapshot.end, extents = snapshot.extents.len(), slot, "a checkpoint of the layer's log is written");
@@ -3673,11 +3729,53 @@ fn soon(shared: &Shared, held: &Checkpoints) -> bool {
         .is_some_and(|apart| held.begun.is_some_and(|begun| begun.elapsed() < apart))
 }
 
+/// The parts of `layer`'s copy that failed a sync and that the push has not
+/// passed whole yet; none when there are none.
+fn failed_ahead(shared: &Shared, layer: &Layer) -> Option<Vec<u32>> {
+    let failed = layer.store.failed_parts();
+    let pushed = layer.log().pushed / shared.segment * shared.segment;
+    let ahead: Vec<u32> = failed
+        .into_iter()
+        .filter(|ordinal| (u64::from(*ordinal) + 1) * shared.segment > pushed)
+        .collect();
+    (!ahead.is_empty()).then_some(ahead)
+}
+
 fn write_checkpoint(
     shared: &Arc<Shared>,
     layer: &Arc<Layer>,
     snapshot: &Snapshot,
 ) -> Result<u8, EngineError> {
+    // No slot speaks for a part whose sync failed: once the push has passed
+    // every such part, the copy lets go of its own log below what is pushed,
+    // which is then read from the pool; until then no checkpoint is written.
+    // The look, the syncs and the look again are under `syncing`, as every
+    // other sync of the copy's log is: a disk tells a write-back's error to
+    // one sync of the file alone, so a sync of a part here may answer well
+    // where another's of it failed, and that one is marked first.
+    let syncing = layer
+        .syncing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let failed = layer.store.failed_parts();
+    if !failed.is_empty() {
+        let pushed = layer.log().pushed / shared.segment * shared.segment;
+        if failed_ahead(shared, layer).is_some() {
+            return Err(EngineError::Invalid(format!(
+                "parts {failed:?} of the copy failed a sync, and the push has not passed them yet: no checkpoint speaks for them"
+            )));
+        }
+        let doomed = layer
+            .drop_local(pushed)
+            .map_err(|error| EngineError::Invalid(error.to_string()))?;
+        tracing::warn!(layer = %layer.name, parts = ?failed, below = pushed, "this worker's copy of the layer lets go of its own log below what is pushed, as parts of it failed a sync: that is read from the pool from now on");
+        super::room::deleted(&doomed);
+        if !layer.store.failed_parts().is_empty() {
+            return Err(EngineError::Invalid(format!(
+                "parts {failed:?} of the copy failed a sync, and the copy could not let go of them"
+            )));
+        }
+    }
     let since = layer.checkpoints().at.max(layer.store.local_from());
     let first = layer.store.ordinal(since);
     let last = layer.store.ordinal(snapshot.safe.saturating_sub(1));
@@ -3691,6 +3789,13 @@ fn write_checkpoint(
                 .map_err(|error| EngineError::Invalid(error.to_string()))?;
         }
     }
+    let failed = layer.store.failed_parts();
+    if !failed.is_empty() {
+        return Err(EngineError::Invalid(format!(
+            "parts {failed:?} of the copy failed a sync while the checkpoint's syncs ran: no checkpoint speaks for them"
+        )));
+    }
+    drop(syncing);
     let mark = shared.pools.mark();
     let stream = encode_map(layer.tag, snapshot.end, snapshot.seq, &snapshot.extents);
     let layout = Stream {
@@ -3778,6 +3883,14 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             let mut log = layer.log();
             loop {
                 if shared.is_stopped() || layer.is_removed() {
+                    return;
+                }
+                // A copy whose failed parts could not be noted safe is not to
+                // be trusted past a start: it goes on here no more.
+                if let Some(why) = layer.store.failed_unkept() {
+                    let why = why.to_owned();
+                    drop(log);
+                    let _ = lose(shared, layer, why);
                     return;
                 }
                 if log.held && !log.dropped {
@@ -3975,6 +4088,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             }
             Ok(None) => return,
             Err(EngineError::Stopped) => return,
+            Err(_) if layer.lost().is_some() => return,
             Err(error) => {
                 tracing::warn!(layer = %layer.name, %error, "pushing a layer failed; trying again");
                 layer.log().failure = Some(error.to_string());
@@ -4511,9 +4625,11 @@ fn clean_segment(
             data.resize(offset + (sectors * 512) as usize, 0);
             {
                 let _reading = layer.reading();
-                layer
-                    .store
-                    .read_through(place + done * 512, &mut data[offset..])?;
+                layer.store.read_through(
+                    place + done * 512,
+                    &mut data[offset..],
+                    layer.pushed_where_failed(),
+                )?;
             }
             moving.push(Moving {
                 sector: run.sector + done,
@@ -5330,6 +5446,14 @@ fn push_range(
         .store
         .read_local(from, &mut data)
         .map_err(|error| EngineError::Invalid(error.to_string()))?;
+    // A part whose sync failed goes to the pool only as its machine wrote it:
+    // every batch of the range is read whole first (its descriptor, each data
+    // entry's checksum), or nothing of it is put. Only such a part is read so.
+    if layer.store.failed_parts().contains(&ordinal)
+        && let Some(torn) = torn_at(&data, from, layer.tag, shared.segment)
+    {
+        return Err(lost_here(shared, layer, ordinal, torn));
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
     let pieces = data.chunks(super::format::PIECE as usize).count();
     let base = place.at + from % shared.segment;
@@ -5347,6 +5471,71 @@ fn push_range(
     super::place::every_answer(&receiver, pieces)?;
     flush_all(&[&place], mark)?;
     Ok(())
+}
+
+/// Where in `data`, read from `from` of a layer's log (whole batches, within
+/// one segment), the first batch lies that does not read back whole: its
+/// descriptor not one of the layer's (`tag`), past the segment's end, or a
+/// data entry whose checksum does not match. None when every batch does.
+fn torn_at(data: &[u8], from: u64, tag: u64, segment: u64) -> Option<u64> {
+    let mut at = 0usize;
+    while at < data.len() {
+        let here = from + at as u64;
+        let descriptor = data
+            .get(at..at + BLOCK)
+            .and_then(|block| Descriptor::decode(block).ok())
+            .filter(|descriptor| {
+                descriptor.tag == tag && here % segment + descriptor.bytes() <= segment
+            });
+        let Some(descriptor) = descriptor else {
+            return Some(here);
+        };
+        let end = at + usize::try_from(descriptor.bytes()).unwrap_or(usize::MAX);
+        let Some(payload) = data.get(at + BLOCK..end) else {
+            return Some(here);
+        };
+        let mut offset = 0usize;
+        for entry in &descriptor.entries {
+            if let EntryKind::Data { crc } = entry.kind {
+                let len = entry.sectors as usize * 512;
+                if payload
+                    .get(offset..offset + len)
+                    .is_none_or(|bytes| data_crc(bytes) != crc)
+                {
+                    return Some(here);
+                }
+                offset += len;
+            }
+        }
+        at = end;
+    }
+    None
+}
+
+/// Layer `layer` can go on here no more: part `ordinal` of its copy failed a
+/// sync and no longer reads back what was written there (a batch at `torn`
+/// does not read whole). Nothing of the part is put in the pool; the layer
+/// is lost here, its volumes served here no longer, and the worker is told
+/// why. The copy is kept as it is, to be looked at.
+fn lost_here(shared: &Shared, layer: &Layer, ordinal: u32, torn: u64) -> EngineError {
+    let part = layer.store.dir().join(ordinal.to_string());
+    let why = format!(
+        "part {} of this worker's copy of layer {} failed a sync and no longer reads back what was written there (the batch at {torn} does not read whole): nothing of it is put in the pool, and the layer is carried on from what the pool has",
+        part.display(),
+        layer.name
+    );
+    tracing::error!(layer = %layer.name, part = %part.display(), torn, "a part of this worker's copy that failed a sync no longer reads back what was written there: nothing of it is put in the pool, and its volume is served here no longer");
+    lose(shared, layer, why)
+}
+
+/// Layer `layer` can go on here no more, for `why`: it is lost here, its
+/// volumes are served here no longer, and the worker is told why, once.
+fn lose(shared: &Shared, layer: &Layer, why: String) -> EngineError {
+    if layer.lost.set(why.clone()).is_ok() {
+        layer.changed.notify_all();
+        shared.lost(&layer.name, &why);
+    }
+    EngineError::Corrupt(AnyLayer::Disk(layer.name.clone()), why)
 }
 
 /// Every place a frozen layer this storage server wrote from its first is

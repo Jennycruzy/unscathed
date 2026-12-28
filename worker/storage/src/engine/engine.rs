@@ -345,6 +345,14 @@ impl Engine {
                 None => virtax_bucket::Holding::Unknown(String::from("the engine has stopped")),
             }));
         }
+        // A layer that can go on here no more refuses the volumes it serves,
+        // for good on this store, and tells the worker why.
+        let lost = Arc::downgrade(&engine);
+        let _ = engine.shared.lost_hook.set(Arc::new(move |layer, why| {
+            if let Some(engine) = lost.upgrade() {
+                engine.served_no_longer(layer, why);
+            }
+        }));
         let shared = Arc::clone(&engine.shared);
         engine
             .shared
@@ -714,6 +722,53 @@ impl Engine {
             why: None,
         });
         Ok(Some(live))
+    }
+
+    /// Layer `layer` can go on here no more, for `why` (see
+    /// [`Shared::lost`]): each volume served here whose chain has it is
+    /// refused on this store from now on, as one whose store lost its newest
+    /// writes is, and the worker is told why. Its disk refuses every read and
+    /// write already (the layer says it is lost); it is carried on from what
+    /// the pool has wherever it is opened next.
+    fn served_no_longer(&self, layer: &LayerName, why: &str) {
+        let slots: Vec<(VolumeName, Slot)> = self
+            .volumes
+            .lock()
+            .map(|volumes| {
+                volumes
+                    .iter()
+                    .map(|(volume, slot)| (volume.clone(), Arc::clone(slot)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (volume, slot) in slots {
+            let Some(disk) = slot.try_lock().ok().and_then(|held| held.clone()) else {
+                continue;
+            };
+            let chain = disk.chain();
+            if !chain
+                .live
+                .iter()
+                .chain(chain.frozen.iter())
+                .any(|held| held.name == *layer)
+            {
+                continue;
+            }
+            let Some(live) = chain.live.as_ref().map(|live| live.name.clone()) else {
+                continue;
+            };
+            tracing::error!(%volume, %layer, %why, "a volume is served here no longer: a layer of it can go on here no more");
+            if let Some(identity) = self.shared.identity.get()
+                && let Err(error) = identity.refuse(&volume, &live)
+            {
+                tracing::error!(%volume, layer = %live, %error, "the store's identity did not keep the volume refused: it is refused while this server runs");
+            }
+            self.shared.tell(Told::Behind {
+                volume,
+                live,
+                why: Some(why.to_owned()),
+            });
+        }
     }
 
     /// The layer the writes of `volume`, warm here, go to.
