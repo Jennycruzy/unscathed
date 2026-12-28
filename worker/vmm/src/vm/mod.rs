@@ -1045,6 +1045,9 @@ struct Built {
     room: Room,
     giver: Arc<memory::Giver>,
     steps: Steps,
+    /// Whether the processors the machine is given are in its comeback page:
+    /// not yet in a build deferred until its state comes.
+    presence_written: bool,
 }
 
 /// Makes the machine's processors and readies its interrupt controller for
@@ -1264,7 +1267,9 @@ impl Built {
             processors::SIZE,
             Arc::new(Mutex::new(processors::Registers(presence.clone()))),
         );
-        arch::watch(&presence, &guest, &vm);
+        // A vmm built ahead writes nothing into the machine's memory before its
+        // state comes: what it is given is written as it finishes.
+        arch::watch(&presence, &guest, &vm, !defer);
         let buses = Arc::new(Buses {
             ports,
             memory: mmio,
@@ -1310,6 +1315,7 @@ impl Built {
             room,
             giver,
             steps,
+            presence_written: !defer,
         })
     }
 
@@ -1416,8 +1422,12 @@ impl Built {
             room,
             giver,
             mut steps,
+            presence_written,
         } = self;
         giver.seal()?;
+        if !presence_written {
+            arch::given(&presence, &guest);
+        }
         let size = shape.size;
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
@@ -1950,6 +1960,13 @@ impl Vm {
             let mut root = lock(&self.root);
             (root.save_timed(&mut steps)?, root.address(), root.owed())
         };
+        // The interrupt controllers before the processors: KVM's read of the
+        // IOAPIC leaves out what it delivered, so an edge it delivers in
+        // between is then in the processor's APIC read after it, and never in
+        // neither.
+        let early = arch::chips_early(&self.vm, &self.irqchip)?;
+        #[cfg(feature = "testing")]
+        save_testing::between(&self.vm);
         let present = self.processors.present();
         let started = std::time::Instant::now();
         let mut processors = Vec::new();
@@ -1969,8 +1986,14 @@ impl Vm {
         }
         steps.push((String::from("processors"), started.elapsed().as_micros()));
         let started = std::time::Instant::now();
-        let chips = arch::save_chips(&self.vm, &self.irqchip)?;
+        let chips = arch::save_chips(&self.vm, &self.irqchip, early)?;
         steps.push((String::from("chips"), started.elapsed().as_micros()));
+        // The clock is read under one hold of its lock: two holds of it in one
+        // expression would wait on each other for ever.
+        let (clock_index, clock_setting) = {
+            let clock = lock(&self.clock);
+            (u32::from(clock.index()), clock.setting())
+        };
         let state = saved::State {
             architecture: arch::ARCHITECTURE.into(),
             cpus: u32::try_from(processors.len())?,
@@ -1988,9 +2011,9 @@ impl Vm {
             chips: Some(chips),
             legacy: Some(saved::Legacy {
                 serial: Some(serial.save()),
-                clock_index: u32::from(lock(&self.clock).index()),
+                clock_index,
                 pci_address,
-                clock_setting: lock(&self.clock).setting(),
+                clock_setting,
                 timer: lock(&self.timer).count(),
             }),
             devices,
@@ -2059,3 +2082,31 @@ mod untouched_tests;
 
 #[cfg(test)]
 mod mend_tests;
+
+/// For the vmm's own tests: what a save does between its read of the
+/// machine's interrupt controllers and its read of the processors.
+#[cfg(feature = "testing")]
+pub mod save_testing {
+    use std::sync::Mutex;
+
+    type Between = Box<dyn Fn(&kvm_ioctls::VmFd) + Send>;
+
+    static BETWEEN: Mutex<Option<Between>> = Mutex::new(None);
+
+    /// Has `between` run in every save from now on, between the two reads.
+    pub fn set(between: Option<Between>) {
+        *BETWEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = between;
+    }
+
+    pub(super) fn between(vm: &kvm_ioctls::VmFd) {
+        if let Some(between) = BETWEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            between(vm);
+        }
+    }
+}
