@@ -479,12 +479,39 @@ impl Pools {
             let (place, read) = receiver
                 .recv()
                 .map_err(|_| PoolFailure("a read of a segment header was dropped".to_owned()))?;
-            let block = read?;
+            let mut block = read?;
+            let key = (place.name.to_string(), place.at);
+            // No header where the record holds the segment for this layer,
+            // its bytes read as never written: a store that may answer that
+            // an object is not there a while is asked again within its
+            // patience before that is taken.
+            let absent = block.iter().all(|byte| *byte == 0);
+            let patience = place.pool.patience();
+            if absent
+                && (held_here.contains(&key) || sealed.contains(&key))
+                && let Some(patience) = patience
+            {
+                block = header_again(&place, patience)?;
+            }
             let header = match SegmentHeader::decode(&block) {
                 Ok(header) => header,
+                // A sealed segment was written whole: one with no header of
+                // this layer is never taken as none.
+                Err(error) if sealed.contains(&key) => {
+                    return Err(EngineError::Corrupt(
+                        layer.clone(),
+                        format!(
+                            "a segment the cluster has sealed for it, at {place:?}, has no header in the pool: {error}"
+                        ),
+                    ));
+                }
                 Err(error) => {
-                    tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
-                    if held_here.contains(&(place.name.to_string(), place.at)) {
+                    if held_here.contains(&key) && absent && patience.is_some() {
+                        tracing::warn!(%layer, ?place, %error, "a segment the cluster holds for this layer here reads as never written in the pool after the pool's patience: taken as one whose header was never made safe");
+                    } else {
+                        tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
+                    }
+                    if held_here.contains(&key) {
                         found.strays.push((place.name.clone(), place.at));
                     }
                     continue;
@@ -761,6 +788,23 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
         Some(_) | None => Ok(()),
     }
 }
+
+/// The header block of `place` read again until it holds anything, or
+/// until `patience` has passed: the block as last read.
+fn header_again(place: &PoolPlace, patience: std::time::Duration) -> Result<Vec<u8>, EngineError> {
+    let ends = std::time::Instant::now() + patience;
+    loop {
+        std::thread::sleep(HEADER_AGAIN_AFTER);
+        let mut block = vec![0; BLOCK];
+        place.pool.read(place.at, &mut block)?;
+        if block.iter().any(|byte| *byte != 0) || std::time::Instant::now() >= ends {
+            return Ok(block);
+        }
+    }
+}
+
+/// How long apart a header read as never written is read again.
+const HEADER_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 
 #[cfg(test)]
 mod every_answer_tests {

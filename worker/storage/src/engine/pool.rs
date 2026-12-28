@@ -143,6 +143,14 @@ pub trait PoolIo: Send + Sync {
     /// others.
     fn written(&self, _at: u64, _len: u64) {}
 
+    /// How long bytes this pool reads as never written are read again
+    /// where they must be there: a pool whose store may answer that an
+    /// object is not there a while (a bucket) waits its patience. None for
+    /// the others, which read their bytes in place.
+    fn patience(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
     /// back that no worker reads any more: not at all (false) when it has
     /// been written to here since. Nothing, for a pool that keeps its bytes
@@ -574,6 +582,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn written(&self, at: u64, len: u64) {
         virtax_bucket::BucketPool::written(self, at, len);
+    }
+
+    fn patience(&self) -> Option<std::time::Duration> {
+        Some(virtax_bucket::BucketPool::patience(self))
     }
 
     fn forget(&self, at: u64, len: u64) {

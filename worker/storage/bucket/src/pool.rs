@@ -692,6 +692,12 @@ impl BucketPool {
         }
     }
 
+    /// How long the bucket is asked again before what it answers is taken:
+    /// the volume's patience.
+    pub fn patience(&self) -> Duration {
+        self.inner.settings.patience
+    }
+
     /// Notes the pieces holding any of `[at, at + len)` as written in the
     /// bucket, as their writer knows from what it pushed and was answered:
     /// one found missing is waited for, never taken as empty, though this
