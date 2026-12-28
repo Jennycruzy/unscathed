@@ -115,7 +115,9 @@ async fn a_capture_asked_of_a_run_that_ended_unseen_is_never_taken_of_the_next()
         waiting_of(&staged, "mch-run")
     );
     for _ in 0..2 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Judged once the worker has seen its marker and let the machine's
+        // captures go: from then on a capture agreed before it is never taken.
+        until_captures_let_go(&staged, "mch-run").await;
         let point = point_of(&staged, "pnt-run").expect("the point is there");
         assert!(
             !point.ready,
@@ -207,8 +209,36 @@ async fn from_the_thirteenth_rules_a_capture_asked_of_a_run_that_ended_unseen_fa
         staged.placed("mch-run-13").map(|placed| placed.wanted()),
         Some(model::Phase::Running)
     );
+    // A capture agreed before the worker's marker may be of the run that
+    // ended, and is never taken: the late case (hibernation/seen.rs). This
+    // one is asked once the worker has seen its marker and let the
+    // machine's captures go, so it is of the new run.
+    until_captures_let_go(&staged, "mch-run-13").await;
     staged.capture("mch-run-13", "pnt-run-13-again").await;
     staged.down().await;
+}
+
+/// Until the worker has seen its marker and lets `machine`'s captures be
+/// taken again: its kept file of held captures no longer names the machine.
+pub(super) async fn until_captures_let_go(staged: &Staged, machine: &str) {
+    let kept = staged.directory.path().join("captures_held.json");
+    let let_go = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let held = std::fs::read(&kept)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_none_or(|kept| kept["held"].get(machine).is_some());
+            if !held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        let_go.is_ok(),
+        "the worker lets {machine}'s captures go once it has seen its marker"
+    );
 }
 
 /// Only what was open when the run's end was found is never taken: a
