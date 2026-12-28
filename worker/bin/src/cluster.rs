@@ -571,6 +571,18 @@ impl Local {
         self.rules.store(11, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Has the cluster at `rules` from now on.
+    #[cfg(test)]
+    pub fn at_rules(&self, rules: u32) {
+        self.rules.store(rules, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the cluster at the fourteenth rules from now on.
+    #[cfg(test)]
+    pub fn at_the_fourteenth_rules(&self) {
+        self.rules.store(14, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Has this worker's view keep `volume`'s chain as `frozen` under
     /// `live`, whatever the record applies, until [`Local::caught_up`].
     #[cfg(test)]
@@ -742,7 +754,10 @@ impl Local {
     /// Why the cluster takes `change` from no worker but another: a report of
     /// a machine the cluster has on a worker, from a worker it is neither on
     /// nor moving to, as the cluster's own apply refuses it (NotItsWorker).
+    /// From the fourteenth rules, as the record takes it, the worker a
+    /// machine arrives from says why the machine waits.
     fn not_its_worker(&self, change: &Change) -> Option<String> {
+        let fourteenth = self.rules() >= 14;
         let machine = match change {
             Change::Transition { machine, .. }
             | Change::Regions { machine, .. }
@@ -755,6 +770,12 @@ impl Local {
         let state = self.state.lock().expect("the state is not poisoned");
         let placed = state.machines.get(machine)?;
         let on = placed.on.as_ref()?;
+        if fourteenth
+            && matches!(change, Change::Waiting { .. })
+            && placed.arriving.as_ref() == Some(&self.node)
+        {
+            return None;
+        }
         (*on != self.node && placed.moving.as_ref() != Some(&self.node)).then(|| {
             format!(
                 "machine {machine} is on {on}, not on {}, nor moving to it: its worker reports it",

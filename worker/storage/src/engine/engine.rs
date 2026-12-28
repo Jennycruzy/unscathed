@@ -2827,7 +2827,10 @@ impl Engine {
         };
         let from = replayed.from;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
-        refuse_unplaced(name, &layer)?;
+        if let Err(refused) = refuse_unplaced(name, &layer) {
+            layer.store.fetches_ended();
+            return Err(refused);
+        }
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(Recovered::Opened(layer))
@@ -2934,10 +2937,19 @@ impl Engine {
             quiet: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
-        refuse_unplaced(name, &layer)?;
+        // A layer refused here is never opened: what its replay fetched is
+        // kept or let go first, so that nothing writes in its dir once the
+        // caller removes it.
+        if let Err(refused) = refuse_unplaced(name, &layer) {
+            layer.store.fetches_ended();
+            return Err(refused);
+        }
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
-        layer.store.taken()?;
+        if let Err(failed) = layer.store.taken() {
+            layer.store.fetches_ended();
+            return Err(failed.into());
+        }
         Ok(layer)
     }
 
@@ -3085,16 +3097,20 @@ impl Engine {
         let opened_from_pool = fits.is_err();
         match (&opened, &refused, held) {
             (Ok(_), None, Some(held)) => self.drop_held(name, held, fits.err())?,
+            // The copy set aside is put back whether or not the removal of
+            // what the open made succeeded, and the removal's failure is said
+            // before the putting back's.
             (Ok(layer), Some(_), held) if opened_from_pool => {
                 layer.store.fetches_ended();
-                remove_layer_dir(layer)?;
-                if let Some(held) = held {
-                    self.put_held_back(name, &held)?;
-                }
+                let removed = remove_layer_dir(layer);
+                let back = held.map_or(Ok(()), |held| self.put_held_back(name, &held));
+                removed.and(back)?;
             }
             (Err(_), _, Some(held)) => {
-                remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name)?;
-                self.put_held_back(name, &held)?;
+                let removed =
+                    remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name);
+                let back = self.put_held_back(name, &held);
+                removed.and(back)?;
             }
             _ => {}
         }

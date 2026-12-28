@@ -775,7 +775,13 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         Conflict::NoEndpointThere { node } => out.field("node", node),
         Conflict::NoInit { machine } => out.field("machine", machine),
         Conflict::BootBlockStays { block } => out.field("block", block),
-        Conflict::NotDrained { node } => out.field("node", node),
+        Conflict::NotDrained { node, disks } => {
+            out.field("node", node)?;
+            if !disks.is_empty() {
+                out.field("disks", disks)?;
+            }
+            Ok(())
+        }
         Conflict::NotArriving { machine } => out.field("machine", machine),
         Conflict::RunsThere { machine, on } | Conflict::NotHeard { machine, on } => {
             out.field("machine", machine)?;

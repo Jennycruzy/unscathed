@@ -782,6 +782,32 @@ pub fn forget_link(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// For a test: the dirs under which a keeper waits this long before it
+/// writes the chunks it took, as a slow disk would have it.
+#[cfg(feature = "testing")]
+static KEEPS_SLOWLY: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+/// Has a keeper wait `wait` before it writes the chunks of a store under
+/// `under`, for a test; None to stop.
+#[cfg(feature = "testing")]
+pub fn keeps_slowly(under: &Path, wait: Option<Duration>) {
+    let mut slow = KEEPS_SLOWLY.lock().unwrap_or_else(PoisonError::into_inner);
+    slow.retain(|(dir, _)| dir != under);
+    if let Some(wait) = wait {
+        slow.push((under.to_path_buf(), wait));
+    }
+}
+
+#[cfg(feature = "testing")]
+fn keeps_slowly_here(dir: &Path) -> Option<Duration> {
+    KEEPS_SLOWLY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(under, _)| dir.starts_with(under))
+        .map(|(_, wait)| *wait)
+}
+
 /// For a test of a disk a later build wrote: the link of layer `name` under
 /// `root` moved from its `follows` file into its record, as that build
 /// writes it. Whether it had one.
@@ -1977,6 +2003,10 @@ impl LayerStore {
     /// `have`, so a crash never leaves a chunk recorded whose bytes are not on
     /// the disk. Answers which were kept; every one's fetch has ended.
     fn keep_batch(&self, fetches: &[&Fetch]) -> Vec<bool> {
+        #[cfg(feature = "testing")]
+        if let Some(wait) = keeps_slowly_here(&self.dir) {
+            std::thread::sleep(wait);
+        }
         let written: Vec<Option<u32>> = fetches
             .iter()
             .map(|fetch| {

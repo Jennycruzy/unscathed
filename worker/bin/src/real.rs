@@ -147,6 +147,8 @@ pub struct Real {
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
+    /// On a worker that puts memory away, what it lets its machines hold.
+    kept: std::sync::OnceLock<u64>,
     /// What the host's speaker says, and the endpoint as configured, on a
     /// worker whose host has one.
     speaks: std::sync::OnceLock<(
@@ -485,6 +487,7 @@ fn usage_request(
             overcommit: Some(overcommit.proto()),
             memory_put_away: usage.memory_put_away,
             put_away_room: usage.put_away_room,
+            memory_kept: None,
             pool: stretches
                 .iter()
                 .map(|stretch| cluster::PoolStretch {
@@ -526,6 +529,13 @@ impl Real {
 
     /// How far this worker lets placement promise its memory, which it says
     /// with every usage report; set once, from its own configuration.
+    /// What this worker, putting memory away, lets its machines hold: told
+    /// to the control nodes beside its usage, from the fourteenth rules what
+    /// it is placed by.
+    pub fn keeps(&self, kept: u64) {
+        let _ = self.kept.set(kept);
+    }
+
     pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
         let _ = self.overcommit.set(overcommit);
     }
@@ -645,6 +655,7 @@ impl Real {
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
+            kept: std::sync::OnceLock::new(),
             speaks: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
@@ -3026,6 +3037,9 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
+        if let Some(told) = request.usage.as_mut() {
+            told.memory_kept = self.kept.get().copied();
+        }
         request.held = self
             .cluster
             .repository()

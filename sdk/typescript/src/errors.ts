@@ -57,7 +57,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase; toward?: Phase }
   | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
-  | { class: "conflict"; code: "node-not-drained"; node: NodeName }
+  | { class: "conflict"; code: "node-not-drained"; node: NodeName; disks: DiskId[] }
   | { class: "conflict"; code: "not-arriving"; machine: MachineId }
   | { class: "conflict"; code: "runs-there"; machine: MachineId; on: NodeName }
   | { class: "conflict"; code: "not-heard"; machine: MachineId; on: NodeName }

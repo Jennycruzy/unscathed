@@ -148,6 +148,10 @@ message Usage {
   // How far each layer that was ordered pinned is on the worker's own disk,
   // as its storage server told it. A leader of rules 9 keeps it.
   repeated PinnedHere pinned = 21;
+  // On a worker that puts memory away: the bytes of its memory it lets its
+  // machines hold, the rest of the host its own. A leader of rules 14 keeps
+  // it.
+  optional uint64 memory_kept = 22;
 }
 
 message PinnedHere {
