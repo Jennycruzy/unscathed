@@ -327,10 +327,14 @@ pub fn write_out(bytes: &[u8]) {
 }
 
 /// Ends vx when its standard output could not be written: quietly with 0
-/// when its reader has gone away, as `head` does; for any other reason, a
-/// full disk among them, as a failure that says why, never as done.
+/// when its reader has gone away, as `head` does or a socket's peer that
+/// resets; for any other reason, a full disk among them, as a failure that
+/// says why, never as done.
 pub fn unwritten(error: &io::Error) -> ! {
-    if error.kind() == io::ErrorKind::BrokenPipe {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    ) {
         std::process::exit(0);
     }
     let failure = Failure::unavailable("standard output cannot be written")
