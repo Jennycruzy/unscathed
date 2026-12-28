@@ -15,7 +15,7 @@ use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
@@ -30,6 +30,13 @@ const CHUNK: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(10);
 const MOST_SOCKET_NAME: usize = 107;
 const WAIT: Duration = Duration::from_secs(30);
+/// How many connections of one listen wait at once to be taken: one more
+/// arriving then waits outside init, in the kernel's queue of the listen,
+/// until one of them is taken or given up.
+const WAITING_MOST: usize = 64;
+/// How long a listen that cannot take a connection waits before it tries
+/// again, as when nothing more can be opened.
+const TAKE_AGAIN: Duration = Duration::from_millis(100);
 const SOCKET_MODE: u32 = 0o600;
 /// The lowest port a user other than root listens on, whatever the machine's
 /// kernel allows, as OpenSSH's server holds it.
@@ -780,7 +787,7 @@ pub async fn tunnel(
 
 pub struct Waiting {
     next: AtomicU64,
-    connections: Mutex<HashMap<String, Connection>>,
+    connections: Mutex<HashMap<String, (Connection, OwnedSemaphorePermit)>>,
 }
 
 impl Waiting {
@@ -794,15 +801,19 @@ impl Waiting {
         })
     }
 
-    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, Connection>> {
+    fn connections(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (Connection, OwnedSemaphorePermit)>> {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn keep(self: &Arc<Self>, connection: Connection) -> String {
+    /// Keeps `connection` to be taken, holding its listen's `room` until it
+    /// is taken or given up.
+    fn keep(self: &Arc<Self>, connection: Connection, room: OwnedSemaphorePermit) -> String {
         let id = format!("{:x}", self.next.fetch_add(1, Ordering::Relaxed));
-        self.connections().insert(id.clone(), connection);
+        self.connections().insert(id.clone(), (connection, room));
         let waiting = Arc::clone(self);
         let forgotten = id.clone();
         tokio::spawn(async move {
@@ -813,7 +824,9 @@ impl Waiting {
     }
 
     fn take(&self, id: &str) -> Option<Connection> {
-        self.connections().remove(id)
+        self.connections()
+            .remove(id)
+            .map(|(connection, _room)| connection)
     }
 }
 
@@ -1034,15 +1047,21 @@ pub async fn listen(
     };
     let waiting = machine.waiting();
     let (send, receive) = mpsc::channel(16);
+    let room = Arc::new(Semaphore::new(WAITING_MOST));
     tokio::spawn(async move {
         loop {
+            let taken = tokio::select! {
+                taken = Arc::clone(&room).acquire_owned() => taken,
+                () = send.closed() => break,
+            };
+            let Ok(taken) = taken else { break };
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
                 () = send.closed() => break,
             };
             match accepted {
                 Ok((connection, from)) => {
-                    let connection = waiting.keep(connection);
+                    let connection = waiting.keep(connection, taken);
                     if send
                         .send(Ok(ListenAnswer { connection, from }))
                         .await
@@ -1051,7 +1070,14 @@ pub async fn listen(
                         break;
                     }
                 }
-                Err(error) => tracing::warn!(%error, "cannot take a connection"),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot take a connection");
+                    drop(taken);
+                    tokio::select! {
+                        () = tokio::time::sleep(TAKE_AGAIN) => {}
+                        () = send.closed() => break,
+                    }
+                }
             }
         }
         drop(listener);
