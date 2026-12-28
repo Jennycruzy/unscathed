@@ -523,6 +523,9 @@ pub struct Lazy<M> {
 /// then lets its pin go: so that a speaker started anew at an upgrade holds
 /// what the host held, as it does at any start. A program of the build
 /// before that still holds the old map keeps it as long as it runs. Says how
+/// linux/bpf.h's BPF_NOEXIST: an entry put only where there is none.
+const BPF_NOEXIST: u32 = 1;
+
 /// many entries were carried over, or none when there was no such pin.
 pub fn carry_over_the_learned_map_before(pins: &Path) -> io::Result<Option<usize>> {
     let before = pins.join(virtax_fabric_maps::LEARNED_BEFORE);
@@ -556,10 +559,15 @@ pub fn carry_over_the_learned_map_before(pins: &Path) -> io::Result<Option<usize
                 vni: 0,
             };
         }
-        learned
-            .map
-            .insert(key, &ways, 0)
-            .map_err(|error| refused(error, LEARNED_SHAPE.entries))?;
+        // Never over an entry this build wrote: an old pin that outlived a
+        // carry over (its removal failed) is carried again only where this
+        // build's map has nothing.
+        match learned.map.insert(key, &ways, u64::from(BPF_NOEXIST)) {
+            Ok(()) => {}
+            Err(aya::maps::MapError::SyscallError(failed))
+                if failed.io_error.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(error) => return Err(refused(error, LEARNED_SHAPE.entries)),
+        }
     }
     std::fs::remove_file(&before)?;
     Ok(Some(entries.len()))
