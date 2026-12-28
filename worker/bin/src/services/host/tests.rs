@@ -30,6 +30,11 @@ struct Fake {
     pull_fails: Arc<std::sync::atomic::AtomicBool>,
     /// The registry does not answer at all, not even what a tag names.
     down: Arc<std::sync::atomic::AtomicBool>,
+    /// The registry answers, and refuses the image.
+    refused: Arc<std::sync::atomic::AtomicBool>,
+    /// The registry holds what is asked of it until this is let go.
+    held: Arc<std::sync::atomic::AtomicBool>,
+    resolves: Arc<std::sync::atomic::AtomicUsize>,
     pulls: Arc<std::sync::atomic::AtomicUsize>,
     /// Run with where the files go, just before they are unpacked there.
     before: Before,
@@ -41,6 +46,9 @@ impl Default for Fake {
             digest: Arc::new(Mutex::new("sha256:abc1".to_owned())),
             pull_fails: Arc::default(),
             down: Arc::default(),
+            refused: Arc::default(),
+            held: Arc::default(),
+            resolves: Arc::default(),
             pulls: Arc::default(),
             before: Arc::default(),
         }
@@ -48,9 +56,21 @@ impl Default for Fake {
 }
 
 impl Fetch for Fake {
-    fn resolve(&self, _: &str) -> anyhow::Result<String> {
+    fn resolve(&self, image: &str) -> anyhow::Result<String> {
+        self.resolves
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while self.held.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             bail!("the registry does not answer");
+        }
+        if self.refused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(virtax_images::ImageError::NoSuchImage {
+                image: virtax_images::ImageName::new(image),
+                reason: "401 Unauthorized".to_owned(),
+            }
+            .into());
         }
         Ok(self.digest.lock().unwrap().clone())
     }
@@ -2456,5 +2476,118 @@ async fn a_copy_found_while_its_registry_is_away_is_left_running_when_its_tag_ha
     tokio::time::sleep(Duration::from_millis(7000)).await;
     assert!(runs(old), "left running");
     assert_eq!(trial.started("args").len(), 1, "not started again");
+    again.cancel();
+}
+
+/// A registry that answers with a refusal is said to have refused, not to
+/// have not answered, and the copy found runs on, held against it.
+#[tokio::test]
+async fn a_copy_found_while_its_registry_refuses_its_image_runs_on_and_is_said_refused() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial
+        .fake
+        .refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        trial.hosts().compare(&trial.service("")),
+        Compared::Unknown(why) if why == REFUSED
+    ));
+    trial
+        .fake
+        .refused
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        trial.hosts().compare(&trial.service("")),
+        Compared::Unknown(why) if why == UNANSWERED
+    ));
+    trial
+        .fake
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    trial
+        .fake
+        .refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(runs(old), "it runs on while its registry refuses its image");
+    assert_eq!(trial.started("args").len(), 1);
+    again.cancel();
+}
+
+/// A registry that does not answer is asked again less and less often: 5 s
+/// after the first try, then 10 s after that.
+#[tokio::test]
+async fn a_registry_that_does_not_answer_is_asked_again_less_and_less_often() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = trial
+        .fake
+        .resolves
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(13_000)).await;
+    assert_eq!(
+        trial
+            .fake
+            .resolves
+            .load(std::sync::atomic::Ordering::SeqCst)
+            - before,
+        2,
+        "found, then asked again 5 s later, and not again 5 s after that"
+    );
+    assert!(runs(old));
+    again.cancel();
+}
+
+/// A registry that holds the try keeps the end of the copy from being seen
+/// no longer than a second.
+#[tokio::test]
+async fn a_copy_that_ends_while_its_registry_holds_the_try_is_seen_to_end_at_once() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial.started_by_a_worker_before(&trial.service("")).await;
+    trial
+        .fake
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    trial
+        .fake
+        .held
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    kill(old);
+    until_ended(old).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let seen = !trial.place.path().join("pids/echo").exists();
+    trial
+        .fake
+        .held
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    trial
+        .fake
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(seen, "its end is seen while the registry holds the try");
+    trial.until_started(2).await;
     again.cancel();
 }
