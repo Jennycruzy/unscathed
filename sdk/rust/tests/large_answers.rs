@@ -24,3 +24,21 @@ async fn a_list_past_four_mebibytes_is_read_whole() {
     let listed = client.machines().list().await.expect("the whole list");
     assert_eq!(listed.len(), MACHINES);
 }
+
+/// An answer past what a client reads is exhausted, as the TypeScript and Python SDKs say it: tonic gives it as
+/// OutOfRange, and the control API itself sends none.
+#[tokio::test]
+async fn an_answer_past_what_a_client_reads_is_exhausted() {
+    let (fake, client) = Fake::start().await;
+    fake.fail(
+        "Machine.List",
+        tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 1073741825 bytes, the limit is: 1073741824 bytes",
+        ),
+    );
+    let refused = client.machines().list().await.expect_err("past the limit");
+    assert!(
+        matches!(refused, virtax::Error::Exhausted(_)),
+        "{refused:?}"
+    );
+}

@@ -2743,10 +2743,12 @@ fn other(class: Class, name: String, reason: String) -> Error {
 impl From<tonic::Status> for Error {
     fn from(status: tonic::Status) -> Self {
         let class = match status.code() {
-            Code::InvalidArgument | Code::OutOfRange => Class::Invalid,
+            Code::InvalidArgument => Class::Invalid,
             Code::NotFound => Class::Missing,
             Code::FailedPrecondition | Code::AlreadyExists | Code::Aborted => Class::Conflict,
-            Code::ResourceExhausted => Class::Exhausted,
+            // The control API sends no OutOfRange: it is tonic's own, for a message past what a side reads
+            // (`virtax_client::MOST_ANSWER`), which the TypeScript and Python SDKs' gRPC gives as ResourceExhausted.
+            Code::ResourceExhausted | Code::OutOfRange => Class::Exhausted,
             Code::PermissionDenied | Code::Unauthenticated => Class::Forbidden,
             Code::Unimplemented => return Self::Unavailable(Unavailable::NotInApi),
             Code::Ok
