@@ -2277,3 +2277,61 @@ fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A quiet layer whose tail part fails a sync, with no write after it: the
+/// segment its log ends in is ended early, so the push passes the part and a
+/// checkpoint is written within seconds, not when writes have filled the
+/// segment. The layer goes on in the next segment, and reads as written
+/// after a power loss.
+#[test]
+fn a_quiet_layers_failed_tail_part_is_ended_early_and_its_checkpoints_come_back() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    // Past the first segment, the log ending in the second.
+    for index in 0..6u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    settle(&engine);
+    let before = stats(&engine, "v-0");
+    // The tail's sync fails, its pages dirty: nothing is written after.
+    fail_syncs(&root, true);
+    engine.write_out();
+    fail_syncs(&root, false);
+    let since = Instant::now();
+    loop {
+        assert!(engine.checkpoint_turn(&volume));
+        let now = stats(&engine, "v-0");
+        if now.checkpoint > before.checkpoint {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "a checkpoint is written within seconds of the failed sync: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    // It goes on in the next segment.
+    model.write(&disk, 8 * MIB, &pattern(50, MIB as usize));
+    settle(&engine);
+    assert_eq!(differing(&model, &disk), 0, "it reads as written here");
+    drop(disk);
+    power_lost(&root, engine, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
