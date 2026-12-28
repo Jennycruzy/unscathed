@@ -128,19 +128,37 @@ impl Api {
     /// arm64 worker with every interrupt controller it gives said, a GICv3
     /// for one that says none.
     fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
+        let state = self.state();
         members
             .into_iter()
-            .map(|mut member| {
-                member.held = self.cluster.held_by(member_name(&member));
-                // What a worker lets its machines hold is the record's
-                // own, for placing them: no caller is answered with it.
-                member.memory_kept = None;
-                gives_said(&mut member);
-                member
+            .map(|member| {
+                let held = self.cluster.held_by(member_name(&member));
+                answered(&state, held, member)
             })
             .collect()
     }
 }
+
+/// `member` as Node and Nodes answer it from `state`: with what holds it
+/// up as it last said (`held`), from the fourteenth rules what a draining
+/// worker still holds, and the interrupt controllers an arm64 worker gives.
+fn answered(
+    state: &virtax_cluster::state::State,
+    held: Option<String>,
+    mut member: Member,
+) -> Member {
+    member.held = held;
+    // What a worker lets its machines hold is the record's own, for placing
+    // them: no caller is answered with it.
+    member.memory_kept = None;
+    member.holding = virtax_cluster::apply::holding(state, member_name(&member));
+    gives_said(&mut member);
+    member
+}
+
+#[cfg(test)]
+#[path = "cluster_holding_tests.rs"]
+mod holding_tests;
 
 /// `member` with the interrupt controllers it gives said, when it is a
 /// worker of arm64: what the cluster keeps as none is a GICv3 alone.
