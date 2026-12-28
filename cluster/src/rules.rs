@@ -206,8 +206,13 @@ pub fn doubt_held_number(rules: u32) -> bool {
 /// not hold its drain, since it can never let such a disk go; a worker that
 /// is dead is drained once no machine is on it, as before. A worker that still holds a
 /// disk does not leave, and is told which disks; a dead one leaves, and the
-/// disks it held are said lost by it and stay held by it, never nobody's. The
-/// raise repairs nothing: a worker drained before it stays drained.
+/// disks it held are said lost by it and stay held by it, never nobody's. A
+/// node that leaves holds no address, nor again whatever it says: the
+/// hosts' records are made again without it, a gateway on it names no
+/// holder, and another node's configuration may name it; until one does, a
+/// certificate of a host on it is not renewed over HTTP. The raise
+/// repairs nothing: a worker drained before it stays drained, and an address
+/// a node that left before it still holds stays held.
 pub const FOURTEENTH: u32 = 14;
 
 /// Whether `state` applies changes by the fourteenth rules or newer.
