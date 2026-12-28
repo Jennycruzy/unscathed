@@ -30,6 +30,7 @@ mod seen_kept;
 mod services;
 mod speaker;
 mod state;
+mod taps;
 mod triggers;
 mod vhost_net;
 mod vmm;
@@ -1179,7 +1180,7 @@ async fn serve<C: cluster::Cluster>(
         vmms: flags.vmms,
         blocks: flags.blocks,
         held: flags.held,
-        taps: flags.taps,
+        taps: flags.taps.into(),
     };
     let (seen_cache, seen_guest) = (
         flags
