@@ -1,4 +1,8 @@
 #!/bin/sh
+# The check is a POSIX sh script, and runs to its end under `set -eu` with nothing taken out of it: a step that fails
+# ends it there, and its last line says so. A step whose host cannot give what it needs does not fail: it says so
+# (LACKING, SKIPPED) and goes on, and the last line counts it apart. So no wrapper is to turn `set -e` off or count
+# failed steps itself.
 set -eu
 cd "$(dirname "$0")"
 
@@ -6,6 +10,7 @@ cd "$(dirname "$0")"
 # last line says whether it ran to its end and what it ran: a package's tests
 # passing is not the whole check passing.
 if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
+    echo "check: run by $(readlink /proc/$$/exe 2>/dev/null || echo 'a shell this host does not name'), options $-"
     log=$(mktemp)
     status=$(mktemp)
     # The installer's root tests that this kernel cannot run (it makes no link of a kind they make) say so here, one
