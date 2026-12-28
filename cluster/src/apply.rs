@@ -1319,10 +1319,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         // drained yet, is told the disks it still holds: what it waits for.
         // None while machines are on it: they alone keep it.
         let disks = match crate::rules::fourteenth(state)
-            && state
-                .table::<Machines>()
-                .count::<MachineOn>(&change.node)
-                == 0
+            && state.table::<Machines>().count::<MachineOn>(&change.node) == 0
         {
             true => state
                 .table::<Volumes>()
@@ -1428,10 +1425,16 @@ fn settle_drains(state: &mut State) {
 }
 
 /// From the fourteenth rules, whether `worker` has nothing left to let go:
-/// it holds no disk, and no machine that moved from it is still on its way
-/// (until the machine runs where it went, its move may be undone back to it).
+/// it holds no disk but those it said lost, and no machine that moved from
+/// it is still on its way (until the machine runs where it went, its move may
+/// be undone back to it).
 fn lets_nothing_go(state: &State, worker: &String) -> bool {
-    state.table::<Volumes>().count::<VolumeByHolder>(worker) == 0
+    // A disk the worker said lost it can never let go: it does not hold the
+    // drain, and the worker does not leave while it holds it.
+    !state
+        .table::<Volumes>()
+        .on::<VolumeByHolder>(worker)
+        .any(|volume| volume.lost.as_ref() != Some(worker))
         && !state.table::<Machines>().in_order().any(|machine| {
             machine
                 .arriving
