@@ -791,6 +791,15 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        // A log read back short is read again for as long as the slowest of
+        // the pools may answer an object it has as not there (a bucket's
+        // patience): only then is the refusal for good.
+        let not_whole_most = self
+            .shared
+            .pools
+            .each()
+            .filter_map(|(_, pool)| pool.patience())
+            .fold(most, Duration::max);
         let started = Instant::now();
         let mut lacked: Option<(LayerName, Vec<u32>)> = None;
         loop {
@@ -816,7 +825,7 @@ impl Engine {
                 // view of the record behind, a read the pool answered absent
                 // once), and only one that still reads back short at the
                 // last try is refused, told the worker once.
-                Err(EngineError::LogNotWhole { .. }) if !last => {
+                Err(EngineError::LogNotWhole { .. }) if started.elapsed() < not_whole_most => {
                     if self.shared.pause(ASKED_AGAIN_EVERY) {
                         return Err(EngineError::Stopped);
                     }

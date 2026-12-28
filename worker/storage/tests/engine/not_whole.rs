@@ -448,3 +448,73 @@ fn a_pool_read_that_failed_leaves_no_copy_of_the_layer() {
     );
     let _ = other.stop();
 }
+
+/// A pool whose store may answer an object as not there for `patience`
+/// (as a bucket does), answering the reads of one range as zeros until
+/// `until`.
+struct AbsentUntil {
+    pool: Arc<dyn PoolIo>,
+    at: u64,
+    len: u64,
+    until: Instant,
+    patience: Duration,
+}
+
+impl AbsentUntil {
+    fn zeroed(&self, at: u64, len: usize) -> bool {
+        at < self.at + self.len && self.at < at + len as u64 && Instant::now() < self.until
+    }
+}
+
+impl Through for AbsentUntil {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        if self.zeroed(at, into.len()) {
+            into.fill(0);
+            return Ok(());
+        }
+        self.pool.read(at, into)
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        if self.zeroed(at, len) {
+            done(Ok(vec![0; len]));
+            return;
+        }
+        self.pool.read_then(at, len, done);
+    }
+    fn patience(&self) -> Option<Duration> {
+        Some(self.patience)
+    }
+}
+
+through!(AbsentUntil);
+
+/// A batch the pool answers as zeros for longer than the warm asks again,
+/// but within the pool's patience: the log is read again until the patience
+/// has passed, and the layer opens with every write, refused for nothing.
+#[test]
+fn a_batch_absent_past_the_asking_but_within_the_pool_s_patience_opens() {
+    let place = Place::small();
+    let (model, places) = written_on(&place, "worker-0", 14);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let absent = Arc::new(AbsentUntil {
+        pool: place.base(),
+        at: places[&1] + 4096,
+        len: 4096,
+        until: Instant::now() + Duration::from_secs(3),
+        patience: Duration::from_secs(6),
+    });
+    let other = place.worker_on("worker-1", Arc::clone(&absent) as Arc<dyn PoolIo>);
+    other.asking_again_at_most(Duration::from_secs(1));
+    let disk = other
+        .warm(&v())
+        .expect("opened once the batch is read, within the pool's patience");
+    model.check(&disk);
+    assert_eq!(told_behind_why(&place), None, "nothing is told");
+    drop(disk);
+    let _ = other.stop();
+}
