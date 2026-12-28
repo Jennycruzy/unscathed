@@ -10208,6 +10208,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: beside,
                 });
             }
+            // A save the pool refused is not ordered again at once: the merge
+            // fails, and is tried again after MERGE_AGAIN, as when this pass
+            // waited for it.
+            if let Some((_, why)) =
+                self.parts.link.heard.failure(
+                    &|order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
+                )
+            {
+                bail!("its merged layer of memory was not saved to the pool: {why}");
+            }
             for layer in &unsaved {
                 self.order_save(layer);
             }

@@ -655,3 +655,45 @@ async fn a_pause_given_while_a_merged_layer_is_saved_is_taken_at_once() {
     .expect("once the pool has it whole, the merged layer is named in their place");
     bench.end().await;
 }
+
+/// A merged layer's save the pool refuses is not ordered again at once, nor
+/// at every pass after: the merge fails and is tried again after it has
+/// rested, as when the pass waited for the save.
+#[tokio::test]
+async fn a_merged_layer_s_save_the_pool_refuses_is_not_ordered_again_at_every_pass() {
+    let bench = Bench::new().await;
+    let name = "m-merged-refused";
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    for cycle in 1..=super::super::LONGEST {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Hibernated)).await;
+        if cycle == super::super::LONGEST {
+            bench.here.lock().unwrap().saving_fails = true;
+        }
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Running)).await;
+    }
+    let saves = bench.here.lock().unwrap().saves;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let ordered = bench.here.lock().unwrap().saves - saves;
+    assert!(
+        ordered <= 1,
+        "the refused save is ordered {ordered} times in 3 s"
+    );
+    bench.end().await;
+}
