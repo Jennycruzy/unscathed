@@ -974,6 +974,10 @@ fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_oth
         build: String::from("build"),
         ..Default::default()
     });
+    let Ok(_) = state.put::<crate::state::ControlApplies>(crate::state::ControlApplied::new(
+        String::from("ctl-0"),
+        crate::APPLIES,
+    ));
     for name in ["i1", "i2"] {
         done::<proto::Member>(run(
             &mut state,
@@ -1011,6 +1015,23 @@ fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_oth
             node: String::from("i1"),
         }),
     ));
+    done::<proto::Member>(run(
+        &mut state,
+        Change::Health(proto::FoundHealth {
+            node: String::from("i2"),
+            found: proto::Found::Alive as i32,
+        }),
+    ));
+    let built = run(
+        &mut state,
+        Change::Built(proto::Built {
+            node: String::from("i2"),
+            build: String::from("build14"),
+            applies: Some(crate::APPLIES),
+            size: None,
+        }),
+    );
+    assert!(matches!(built, Outcome::Done(_)), "{built:?}");
     let held = |state: &State| -> Vec<(String, String)> {
         let mut held: Vec<(String, String)> = state
             .table::<Ranges>()
