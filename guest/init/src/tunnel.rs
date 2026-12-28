@@ -334,12 +334,19 @@ async fn connect_as(
     let made = tokio::task::spawn_blocking(move || {
         as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
             (Spot::Port(address), _) => {
+                let deadline = std::time::Instant::now() + PATIENCE;
                 match std::net::TcpStream::connect_timeout(&address, PATIENCE) {
-                    Err(error) if refused(&error) && also.is_some() => {
-                        std::net::TcpStream::connect_timeout(
-                            &also.expect("a second place"),
-                            PATIENCE,
-                        )
+                    // The second place within what is left of the patience;
+                    // whatever keeps it from answering, the first refusal is
+                    // the answer: nothing listens there.
+                    Err(first) if refused(&first) && also.is_some() => {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        match also.filter(|_| !left.is_zero()) {
+                            Some(also) => {
+                                std::net::TcpStream::connect_timeout(&also, left).map_err(|_| first)
+                            }
+                            None => Err(first),
+                        }
                     }
                     made => made,
                 }
@@ -486,17 +493,18 @@ pub async fn connect(
 ) -> Result<Connection, Status> {
     match spot {
         Spot::Port(address) => {
-            match tokio::time::timeout(PATIENCE, TcpStream::connect(address)).await {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            match tokio::time::timeout_at(deadline, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                // The second place within what is left of the patience;
+                // whatever keeps it from answering (no ::1 on a machine with
+                // IPv6 off, no answer in time), the first refusal is the
+                // answer: nothing listens there.
                 Ok(Err(error)) if refused(&error) && also.is_some() => {
                     let also = also.expect("a second place");
-                    match tokio::time::timeout(PATIENCE, TcpStream::connect(also)).await {
+                    match tokio::time::timeout_at(deadline, TcpStream::connect(also)).await {
                         Ok(Ok(stream)) => Ok(Connection::Tcp(stream)),
-                        Ok(Err(error)) => Err(unreachable(&error)),
-                        Err(_) => Err(Status::unavailable(format!(
-                            "no answer from {also} within {} seconds",
-                            PATIENCE.as_secs()
-                        ))),
+                        Ok(Err(_)) | Err(_) => Err(nothing_listens()),
                     }
                 }
                 Ok(Err(error)) => Err(unreachable(&error)),
@@ -1256,5 +1264,67 @@ mod places {
         assert!(waiting.take(&id).is_some());
         assert_eq!(listen.available_permits(), 1);
         assert_eq!(waiting.room.available_permits(), WAITING_IN_A_MACHINE);
+    }
+}
+
+#[cfg(test)]
+mod no_ipv6 {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::{Spot, connect};
+    use crate::off_the_host::{self, Namespace};
+
+    const INSIDE: &str =
+        "tunnel::no_ipv6::inside_with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens";
+
+    /// A machine whose IPv6 is off has no ::1 to try: a port nothing listens
+    /// on is still answered NothingListens, as before ::1 was tried.
+    #[test]
+    fn with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens_in_a_namespace_of_its_own() {
+        let mut child = off_the_host::command("unshare", &[Namespace::Net])
+            .args(["--map-root-user", "--net"])
+            .arg(std::env::current_exe().expect("the test's own program"))
+            .args(["--exact", INSIDE, "--ignored", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(said.contains("test result: ok. 1 passed"), "{said}");
+    }
+
+    #[tokio::test]
+    #[ignore = "run inside a net namespace of its own by with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens_in_a_namespace_of_its_own"]
+    async fn inside_with_no_ipv6_a_port_nothing_listens_on_is_nothing_listens() {
+        off_the_host::refuse_on_this_host(&[Namespace::Net]);
+        std::fs::write("/proc/sys/net/ipv6/conf/lo/disable_ipv6", "1").expect("IPv6 off on lo");
+        let up = std::process::Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .expect("ip runs");
+        assert!(up.success(), "the loopback comes up");
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("a port")
+            .local_addr()
+            .expect("its address")
+            .port();
+        let refused = connect(
+            None,
+            Spot::Port(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)),
+        )
+        .await
+        .err()
+        .expect("nothing listens");
+        assert_eq!(refused.code(), tonic::Code::NotFound, "{refused:?}");
+        assert_eq!(
+            refused.message(),
+            "nothing listens there inside the machine"
+        );
     }
 }
