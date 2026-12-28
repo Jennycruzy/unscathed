@@ -8381,6 +8381,66 @@ fn a_live_layer_whose_map_reaches_a_segment_with_no_place_is_refused_at_its_open
     );
 }
 
+/// The same refusal over a disk slow to keep what is fetched, so that what
+/// the open fetched is still landing when it is refused, and this worker holding a
+/// copy of the layer that does not fit (no record): the open is refused for
+/// what it lacks, the copy is back where it was, and nothing the open
+/// fetched is left beside it.
+fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(place: &Place) {
+    let (_, lost, _) = written_then_left(place);
+    record_at(place, &lost, Use::Free);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let copy = layers.join("v-0");
+    std::fs::create_dir_all(&copy).expect("a copy made");
+    std::fs::write(copy.join("mine"), b"this worker's").expect("the copy's file");
+    virtax_storage::engine::keeps_slowly(&layers, Some(Duration::from_millis(300)));
+    let engine = place.worker("worker-0");
+    engine.asking_again_at_most(Duration::from_secs(1));
+    let warmed = engine.warm(&VolumeName::from("v"));
+    thread::sleep(Duration::from_millis(600));
+    virtax_storage::engine::keeps_slowly(&layers, None);
+    match warmed {
+        Err(EngineError::Unplaced { layer, segments }) => {
+            assert_eq!(layer, LayerName::from("v-0"));
+            assert_eq!(segments, vec![0], "the segment is named");
+        }
+        Ok(_) => panic!("the layer was opened"),
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&copy)
+        .expect("the copy is back")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec!["mine".to_owned()],
+        "the copy as it was, and nothing fetched beside it"
+    );
+    assert!(
+        !layers.join("%held").join("v-0").exists(),
+        "the copy is not left aside"
+    );
+    let _ = engine.stop();
+}
+
+#[test]
+fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was_over_a_file_pool() {
+    an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(&Place::small());
+}
+
+#[test]
+fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was_over_a_bucket() {
+    let (place, _) = Place::small_on_memory(false);
+    an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(&place);
+}
+
 /// The same layer when the place is only missing from the worker's first
 /// answer, as a view behind leaves it out: the open is tried again, the
 /// volume asked again, and the second answer names it: the layer opens and

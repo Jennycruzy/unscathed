@@ -52,6 +52,8 @@ pub use place::{Readability, readability};
 pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use room::RoomKept;
 #[cfg(feature = "testing")]
+pub use store::keeps_slowly;
+#[cfg(feature = "testing")]
 pub use store::link_into_record;
 pub use virtax_host_module::Pages;
 
