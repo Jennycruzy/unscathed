@@ -1330,10 +1330,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         // drained yet, is told the disks it still holds: what it waits for.
         // None while machines are on it: they alone keep it.
         let disks = match crate::rules::fourteenth(state)
-            && state
-                .table::<Machines>()
-                .count::<MachineOn>(&change.node)
-                == 0
+            && state.table::<Machines>().count::<MachineOn>(&change.node) == 0
         {
             true => state
                 .table::<Volumes>()
@@ -1399,10 +1396,18 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
             })
             .collect();
         if !rows.is_empty() {
+            let freed: BTreeSet<String> = state
+                .table::<Ranges>()
+                .by_in_order::<RangeByHolder>(&change.node..=&change.node)
+                .flat_map(|range| range.held.iter())
+                .filter(|held| held.by == change.node)
+                .map(|held| held.address.clone())
+                .collect();
             for row in rows {
                 let Ok(_) = state.put::<Ranges>(row);
             }
             public::refresh_hosts(state);
+            public::gateways_held_again(state, &freed);
         }
     }
     Ok(Answer::of(&proto::Left { left: change.node }))
@@ -2555,7 +2560,10 @@ pub(crate) fn may_hold(state: &State, node: &str) -> bool {
 fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
     if !may_hold(state, &hold.node) {
-        tracing::info!(node = hold.node, "a hold of a node that is no member changes nothing");
+        tracing::info!(
+            node = hold.node,
+            "a hold of a node that is no member changes nothing"
+        );
         return noted();
     }
     let before = listeners(state);
@@ -2567,6 +2575,19 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         });
     }
     public::refresh_name_servers(state, &before, None);
+    // From the fourteenth rules a gateway names the node that holds its
+    // address now: the addresses this hold may move, before and after it.
+    let moved: BTreeSet<String> = match crate::rules::fourteenth(state) {
+        true => state
+            .table::<Ranges>()
+            .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
+            .flat_map(|range| range.held.iter())
+            .filter(|held| held.by == hold.node)
+            .map(|held| held.address.clone())
+            .chain(hold.held.iter().map(|held| held.address.clone()))
+            .collect(),
+        false => BTreeSet::new(),
+    };
     let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
         .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
@@ -2610,6 +2631,7 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         }
     }
     public::refresh_hosts(state);
+    public::gateways_held_again(state, &moved);
     noted()
 }
 
