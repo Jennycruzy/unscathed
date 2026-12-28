@@ -213,6 +213,7 @@ fn mergeApart(bytes: [*]u8) c_int {
     const layers = merging.layers[0..merging.count];
     if (Away.limited() or Away.usedPages() != 0) @call(.never_inline, merge.bringBack, .{ layers, merging.pages });
     const merged = Layer.make(argument.as, .shared, .kept, merging.pages) orelse return -E.NOMEM;
+    kernel.hooks.holdMergeGathering();
     const gathered = @call(.never_inline, merge.gatherApart, .{ merged, layers }) catch |failure| {
         merged.put();
         return switch (failure) {
