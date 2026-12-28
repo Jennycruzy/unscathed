@@ -591,7 +591,11 @@ impl Service for Api {
         {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
         }
-        let devices = self.new_devices(&state, kinds)?;
+        let devices = at_the_point_s_places(
+            &state,
+            request.start.as_ref(),
+            self.new_devices(&state, kinds)?,
+        );
         let named = request.on.clone().filter(|on| !on.is_empty());
         if named.is_none() {
             crate::no_room::before(&state)?;
@@ -1117,6 +1121,47 @@ fn own_disks(
 
 #[cfg(test)]
 mod own_disks_tests;
+
+/// The devices of a machine made from a point, each block given without a
+/// place at the place the point's block of that name had. A block given with
+/// a place, an empty one too, keeps it; so does every device of a machine
+/// not made from a point.
+fn at_the_point_s_places(
+    state: &virtax_cluster::state::State,
+    start: Option<&Start>,
+    mut devices: Vec<NewDevice>,
+) -> Vec<NewDevice> {
+    let Some(start::From::Point(from)) = start.and_then(|start| start.from.as_ref()) else {
+        return devices;
+    };
+    let Some(point) = state
+        .table::<virtax_cluster::state::Points>()
+        .get(&from.point)
+    else {
+        return devices;
+    };
+    let place_of = |name: &str| {
+        point
+            .shape
+            .iter()
+            .flat_map(|shape| &shape.devices)
+            .find_map(|device| match &device.kind {
+                Some(device::Kind::Block(theirs)) if theirs.name == name => theirs.mount_at.clone(),
+                _ => None,
+            })
+    };
+    for device in &mut devices {
+        if let Some(new_device::Kind::Block(block)) = &mut device.kind
+            && block.mount_at.is_none()
+        {
+            block.mount_at = place_of(&block.name);
+        }
+    }
+    devices
+}
+
+#[cfg(test)]
+mod point_places_tests;
 
 /// A machine to be made from a point whose environment names a secret or a
 /// store that is gone, refused as the request comes in, as one that names

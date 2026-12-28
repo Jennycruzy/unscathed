@@ -3725,6 +3725,10 @@ mod held_tests;
 mod resolved_tests;
 
 #[cfg(test)]
+#[path = "real_begin_tests.rs"]
+mod begin_tests;
+
+#[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod tests {
 
