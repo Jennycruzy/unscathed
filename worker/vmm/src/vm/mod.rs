@@ -1092,6 +1092,34 @@ fn helper(vm: &VmFd, id: u64) -> Option<kvm_ioctls::VcpuFd> {
     }
 }
 
+/// Sets the refill's helper as processor 0 at a start or a restore, once the
+/// processors (and at a restore, the clock) are set: KVM keeps the machine's
+/// clock only while all its processors count alike. The clock is then set
+/// again, so that KVM works its masterclock out with the helper among them,
+/// not only once the processor whose write matched them all runs (here the
+/// helper, which never does). Whether the helper counts as processor 0: one
+/// that does not puts nothing back, and is kept for the clocks alone.
+fn helper_follows(vm: &VmFd, helper: &kvm_ioctls::VcpuFd, first: &kvm_ioctls::VcpuFd) -> bool {
+    match arch::follow(helper, first) {
+        Ok(()) => {
+            if let Err(error) = arch::clock_set_again(vm) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "the machine's clock is not set again once the processor that puts its memory back in sight counts as its processors do: it may be kept less well"
+                );
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "this machine's memory is not put back in sight: the processor that would put it back is not set as its processors are"
+            );
+            false
+        }
+    }
+}
+
 /// Sets the clocks of a machine held since `still` back (`arch::run_on`), and
 /// then its refill's helper as processor 0, as at a start: KVM keeps the
 /// machine's clock only while all its processors count alike, the helper
@@ -1500,16 +1528,7 @@ impl Built {
         // back, and is kept for the clocks alone: KVM counts it among the
         // machine's processors whatever becomes of it.
         let refills = match (&helper, vcpus.first()) {
-            (Some(helper), Some(first)) => match arch::follow(helper, first) {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(
-                        error = format!("{error:#}"),
-                        "this machine's memory is not put back in sight: the processor that would put it back is not set as its processors are"
-                    );
-                    false
-                }
-            },
+            (Some(helper), Some(first)) => helper_follows(&vm, helper, first),
             _ => false,
         };
         // Only an oci machine's: our part inside puts its hour right at the

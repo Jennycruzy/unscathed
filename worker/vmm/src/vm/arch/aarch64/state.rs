@@ -336,6 +336,11 @@ pub fn clock_again(_vm: &VmFd, _still: &Still) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// As [`follow`]: nothing to set here.
+pub fn clock_set_again(_vm: &VmFd) -> anyhow::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

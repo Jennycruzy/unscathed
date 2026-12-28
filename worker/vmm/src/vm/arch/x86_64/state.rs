@@ -465,6 +465,17 @@ pub fn clock_again(vm: &VmFd, still: &Still) -> anyhow::Result<()> {
         .context("cannot set the machine's clock again")
 }
 
+/// Sets the machine's clock again to what it reads, once the helper has
+/// taken processor 0's TSC at a start or a restore: for the reason
+/// [`clock_again`] gives. The clock is set to the value it had a moment
+/// before, which no guest sees: none has run since.
+pub fn clock_set_again(vm: &VmFd) -> anyhow::Result<()> {
+    let mut clock = vm.get_clock().context("cannot read the machine's clock")?;
+    clock.flags = 0;
+    vm.set_clock(&clock)
+        .context("cannot set the machine's clock again")
+}
+
 pub fn still(vm: &VmFd, vcpus: &[&VcpuFd]) -> anyhow::Result<Still> {
     let clock = vm.get_clock().context("cannot read the machine's clock")?;
     let processors = vcpus
@@ -1360,11 +1371,60 @@ mod tests {
                 ..Default::default()
             })
             .expect("the clock from the state");
-        follow(&restored_helper, &restored[0]).expect("set as processor 0");
+        assert!(
+            crate::vm::helper_follows(&restoring, &restored_helper, &restored[0]),
+            "set as processor 0, as `finish` sets it"
+        );
         let _restored_memory = entered(&restoring, &mut restored);
         assert!(
             stable_as_run(&restoring, &mut restored),
             "after a restore, the helper set after the clock"
+        );
+
+        // A restore into a VM whose masterclock is off before the restore's
+        // writes (its processors counted apart): the restore puts them in
+        // step, `finish` sets the helper as processor 0, and the clock is
+        // stable as the machine runs.
+        let off = kvm.create_vm().expect("a VM");
+        super::super::create(&off, crate::fitting::InterruptController::GicV3, 2)
+            .expect("its interrupt controllers");
+        // Their CPUID as the state's: KVM takes no other once they have run.
+        let mut off_vcpus: Vec<VcpuFd> = (0..2u8)
+            .map(|id| {
+                let vcpu = off.create_vcpu(u64::from(id)).expect("a processor");
+                vcpu.set_cpuid2(&cpu::cpuid(&kvm, u32::from(id), 2).expect("this host's CPUID"))
+                    .expect("KVM takes it");
+                vcpu
+            })
+            .collect();
+        let off_helper = off.create_vcpu(2).expect("the helper");
+        let _off_memory = entered(&off, &mut off_vcpus);
+        let apart = Msrs::from_entries(&[kvm_msr_entry {
+            index: TSC,
+            data: 1 << 40,
+            ..Default::default()
+        }])
+        .expect("one MSR");
+        assert_eq!(off_vcpus[1].set_msrs(&apart).expect("written"), 1);
+        assert!(
+            !stable_as_run(&off, &mut off_vcpus),
+            "the VM's clock is off before the restore"
+        );
+        for (vcpu, saved) in off_vcpus.iter().zip(&saved) {
+            restore_processor(vcpu, saved, &host).expect("restored");
+        }
+        off.set_clock(&kvm_clock_data {
+            clock: clock.clock,
+            ..Default::default()
+        })
+        .expect("the clock from the state");
+        assert!(
+            crate::vm::helper_follows(&off, &off_helper, &off_vcpus[0]),
+            "set as processor 0, as `finish` sets it"
+        );
+        assert!(
+            stable_as_run(&off, &mut off_vcpus),
+            "after a restore into a VM whose clock was off before it"
         );
 
         // A machine restored whose helper was not set at its start (`follow`
