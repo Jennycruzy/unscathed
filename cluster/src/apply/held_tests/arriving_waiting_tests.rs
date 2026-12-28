@@ -94,7 +94,11 @@ fn from_the_fourteenth_rules_the_worker_a_machine_arrives_from_says_why_it_waits
         }),
     ));
     assert_eq!(held::machine(&state, 0).arriving, None);
-    assert_eq!(waiting(&state), None, "once it arrives no more, neither stands");
+    assert_eq!(
+        waiting(&state),
+        None,
+        "once it arrives no more, neither stands"
+    );
     let Outcome::Refused(refusal) = waits(&mut state, "w1", 3, "late") else {
         panic!("a word of the worker it no longer arrives from was taken");
     };
