@@ -109,6 +109,7 @@ fn from_the_fourteenth_rules_a_worker_is_drained_only_once_it_has_let_its_disks_
     );
     let refused = not_drained(leave(&mut state, "w1"));
     assert_eq!(refused.node, "w1");
+    assert_eq!(refused.disks, ["d1"], "told the disk it waits for");
     dropped(&mut state, "w1", "d1");
     assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
     done::<proto::Left>(leave(&mut state, "w1"));
@@ -241,4 +242,19 @@ fn from_the_fourteenth_rules_a_draining_worker_found_dead_is_drained_at_once() {
         lost::lost(&state, "d1").map(|lost| lost.worker).as_deref(),
         Some("w1")
     );
+}
+
+/// From the fourteenth rules a worker machines are still on, not drained,
+/// is refused its leave with no disks named: its machines alone keep it.
+#[test]
+fn from_the_fourteenth_rules_a_worker_machines_are_on_is_told_no_disks() {
+    let mut state = at(14);
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
+    transition(&mut state, "m1", Phase::Running);
+    drain(&mut state, "w1");
+    let refused = not_drained(leave(&mut state, "w1"));
+    assert_eq!(refused.node, "w1");
+    assert!(refused.disks.is_empty(), "{refused:?}");
 }

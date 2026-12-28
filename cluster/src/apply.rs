@@ -1315,9 +1315,25 @@ fn placement(state: &mut State, node: &str, to: proto::Placement) -> Applied {
 fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     let member = member_at(state, &change.node)?;
     if is_worker(member) && member.membership() != proto::Membership::Drained {
+        // From the fourteenth rules a worker no machine is on any more, not
+        // drained yet, is told the disks it still holds: what it waits for.
+        // None while machines are on it: they alone keep it.
+        let disks = match crate::rules::fourteenth(state)
+            && state
+                .table::<Machines>()
+                .count::<MachineOn>(&change.node)
+                == 0
+        {
+            true => state
+                .table::<Volumes>()
+                .on::<VolumeByHolder>(&change.node)
+                .map(|volume| volume.name.clone())
+                .collect(),
+            false => Vec::new(),
+        };
         return Err(proto::NotDrained {
             node: change.node,
-            disks: Vec::new(),
+            disks,
         }
         .into());
     }
