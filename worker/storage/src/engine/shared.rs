@@ -733,8 +733,9 @@ impl Shared {
             self.segment,
             super::format::tag(name.as_str()),
         )
-        .ok()
-        .flatten()
+        // A checkpoint that cannot be read is said, as the open says it: a
+        // floor taken as 0 would count every old part on this worker's disk.
+        .map_err(|failure| super::layer::checkpoints_unread(name, failure))?
         .map_or(0, |checkpoint| checkpoint.at / self.segment);
         let entries =
             std::fs::read_dir(&dir).map_err(|source| unread("the layer's copy", &dir, source))?;
