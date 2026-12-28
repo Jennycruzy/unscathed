@@ -6218,7 +6218,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     .unwrap()
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
-    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    let tap = crate::taps::first("vx", "m", "eth0");
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
@@ -8150,7 +8150,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         arriving: None,
     };
     let id = MachineId::from("m");
-    let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
+    let nets = crate::work::nets_with_scopes(&crate::taps::Taps::from("vx-"), &id, &machine);
     let scopes: Vec<(std::net::Ipv4Addr, virtax_network::Scope)> = nets
         .iter()
         .map(|(_, address, scope)| (*address, *scope))

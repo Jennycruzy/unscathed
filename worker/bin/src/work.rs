@@ -547,12 +547,64 @@ impl Served {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Held(BTreeMap<MachineId, HeldMachine>);
 
+/// Where the names allotted to the nets' devices on this worker are kept,
+/// beside its record of what it holds.
+fn taps_path(held: &Path) -> PathBuf {
+    held.with_file_name("taps.json")
+}
+
+/// The device a build before made for a net of a machine this worker holds,
+/// under the name it gave it then, is that net's own: so a machine running
+/// through an upgrade keeps it. Only a name this worker's record lists for
+/// that very machine is taken so.
+fn adopt_taps(
+    held: &Held,
+    state: &crate::state::State,
+    taps: &crate::taps::Taps,
+    there: crate::taps::There<'_>,
+) {
+    for id in held.0.keys() {
+        if let Some(machine) = state.machines.get(id) {
+            adopt_nets(
+                held,
+                id,
+                machine.shape.nets.iter().map(|net| &net.name.0),
+                taps,
+                there,
+            );
+        }
+    }
+}
+
+/// As [`adopt_taps`], for the nets `nets` of machine `id`: as when a vmm
+/// found running at the worker's start says which nets its machine has.
+fn adopt_nets<'a>(
+    held: &Held,
+    id: &MachineId,
+    nets: impl Iterator<Item = &'a String>,
+    taps: &crate::taps::Taps,
+    there: crate::taps::There<'_>,
+) {
+    let Some(entry) = held.0.get(id) else {
+        return;
+    };
+    for net in nets {
+        if let Err(error) = taps.allot(&id.0, net, &entry.taps, there) {
+            tracing::warn!(%id, %net, "{error:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "work/adopt_tests.rs"]
+mod adopt_tests;
+
 /// The nets of `wanted` with their taps under `taps`, addresses and scopes:
 /// what a move, a going back and a redirect carry for each net. A net whose
 /// scope names no routed network is left out, and said: it is never moved
 /// or pointed anywhere under a scope guessed for it.
 pub(crate) fn nets_with_scopes(
-    taps: &str,
+    taps: &crate::taps::Taps,
     id: &MachineId,
     wanted: &Machine,
 ) -> Vec<(String, std::net::Ipv4Addr, virtax_network::Scope)> {
@@ -3726,6 +3778,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held_path = parts.paths.held.clone();
         let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
+        parts
+            .paths
+            .taps
+            .table()
+            .keep_at(&taps_path(&parts.paths.held), Arc::new(durable::Disk))?;
+        let there = |tap: &str| parts.processes.has_tap(tap);
+        adopt_taps(&held, &parts.cluster.state(), &parts.paths.taps, &there);
+        let released = parts.paths.taps.table().release_unheld(
+            |machine| held.0.contains_key(&MachineId::from(machine)),
+            &there,
+        );
+        if let Err(error) = released {
+            tracing::warn!("{error:#}");
+        }
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
@@ -4718,11 +4784,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                                     .expect("the network is not poisoned")
                                     .untap(&tap)
                             });
-                            if let Err(error) = untapped {
-                                tracing::warn!(%id, %tap, "the tap of the vmm built ahead stays: {error:#}");
+                            match untapped {
+                                Ok(()) => self.shared.parts.paths.taps.release(&tap),
+                                Err(error) => {
+                                    tracing::warn!(%id, %tap, "the tap of the vmm built ahead stays: {error:#}");
+                                }
                             }
                         }
-                        None => self.shared.parts.processes.remove_tap(&tap),
+                        None => {
+                            self.shared.parts.processes.remove_tap(&tap);
+                            self.shared.parts.paths.taps.release(&tap);
+                        }
                     }
                 }
             }
@@ -4731,6 +4803,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.found.insert(id.clone());
                 if let Some(found) = &mut self.found_running {
                     found.push((id.clone(), has.nets.clone()));
+                }
+                {
+                    let held = lock(&self.shared.held);
+                    adopt_nets(
+                        &held,
+                        &id,
+                        has.nets.iter().map(|net| &net.name.0),
+                        &self.shared.parts.paths.taps,
+                        &|tap| self.shared.parts.processes.has_tap(tap),
+                    );
                 }
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
@@ -9177,8 +9259,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let mut nets = Vec::new();
         let mut tap_indexes = BTreeMap::new();
+        let listed = lock(&self.held)
+            .0
+            .get(id)
+            .map(|entry| entry.taps.clone())
+            .unwrap_or_default();
         for net in &machine.shape.nets {
-            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+            // The device made here for the net is the one allotted to it,
+            // which every later look at the net finds.
+            let tap = self
+                .parts
+                .paths
+                .taps
+                .allot(&id.0, &net.name.0, &listed, &|tap| {
+                    self.parts.processes.has_tap(tap)
+                })?;
             let address: std::net::Ipv4Addr = net
                 .address
                 .parse()
@@ -9448,11 +9543,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             tracing::warn!(%id, %address, "the net is not sent back: {error:#}");
                         }
                     }
-                    if let Err(error) = tap.parse().and_then(|tap| network.untap(&tap)) {
-                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                    match tap.parse().and_then(|tap| network.untap(&tap)) {
+                        Ok(()) => self.parts.paths.taps.release(tap),
+                        Err(error) => tracing::warn!(%tap, "the tap stays: {error:#}"),
                     }
                 }
-                None => self.parts.processes.remove_tap(tap),
+                None => {
+                    self.parts.processes.remove_tap(tap);
+                    self.parts.paths.taps.release(tap);
+                }
             }
         }
         tracing::info!(%id, from = %expected.from, "a machine that was on its way here is not coming");
