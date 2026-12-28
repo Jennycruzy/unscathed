@@ -2212,3 +2212,67 @@ fn a_failed_part_the_push_has_passed_is_read_from_the_pool_after_a_start() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// Two syncs of the tail part at once: a write-out's, which fails, and a
+/// checkpoint's, begun after it and through its look at the failed parts
+/// before the failure came. The disk tells the error to one sync of the file
+/// alone, so the checkpoint's own sync of the part answers well; still no
+/// slot speaks for the pages the failure lost, and after a power loss the
+/// layer reads as written.
+#[test]
+fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let power = Powered::new(place.base());
+    let engine = place.worker_on("worker-0", Arc::clone(&power) as Arc<dyn PoolIo>);
+    engine.hold_checkpoints(true);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    // Past the first segment, the log ending in the second, all pushed.
+    for index in 0..6u64 {
+        model.write(&disk, index * MIB, &pattern(index + 1, MIB as usize));
+    }
+    settle(&engine);
+    let before = stats(&engine, "v-0").checkpoint;
+    let copy = root.join("layers").join("v-0");
+    let slow = Duration::from_millis(1500);
+    slow_copies(&copy, slow);
+    fail_syncs(&root, true);
+    let begun = Instant::now();
+    thread::scope(|threads| {
+        // The write-out's sync of the tail begins first, and fails once
+        // its slow sync answers.
+        threads.spawn(|| engine.write_out());
+        thread::sleep(Duration::from_millis(500));
+        // The checkpoint's turn begins while it is under way.
+        threads.spawn(|| assert!(engine.checkpoint_turn(&volume)));
+        // After the write-out's sync has failed, before the checkpoint's
+        // own syncs answer: those answer well.
+        thread::sleep(
+            (begun + slow + Duration::from_millis(250)).saturating_duration_since(Instant::now()),
+        );
+        fail_syncs(&root, false);
+    });
+    slow_copies(&copy, Duration::ZERO);
+    settle(&engine);
+    let after = stats(&engine, "v-0");
+    assert_eq!(
+        after.checkpoint, before,
+        "no checkpoint is written over the tail part its sync failed in: {after:?}"
+    );
+    drop(disk);
+    power_lost(&root, engine, &power);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the power loss");
+    assert_eq!(
+        differing(&model, &disk),
+        0,
+        "it reads as written after a power loss"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
