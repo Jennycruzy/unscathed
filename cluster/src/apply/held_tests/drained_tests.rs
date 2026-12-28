@@ -339,3 +339,83 @@ fn from_the_fourteenth_rules_a_draining_worker_says_what_it_still_holds() {
         "a disk it said lost holds nothing"
     );
 }
+
+/// A machine placed on w1 and never run there, w1 draining for it: from the
+/// fourteenth rules w1 is drained as soon as the machine leaves it, however
+/// it leaves; below them it stays draining until something else settles
+/// the drain (public issue 2853).
+fn never_run_on_draining_w1(rules: u32) -> State {
+    let mut state = at(rules);
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
+    drain(&mut state, "w1");
+    assert_eq!(
+        membership(&state, "w1"),
+        proto::Membership::Draining,
+        "m1 is on it"
+    );
+    state
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_worker_is_drained_once_a_machine_never_run_there_is_stopped() {
+    for (rules, drained) in [(13, false), (14, true)] {
+        let mut state = never_run_on_draining_w1(rules);
+        stop(&mut state, "m1");
+        assert_eq!(held::machine(&state, 0).on, None, "at rules {rules}");
+        assert_eq!(
+            membership(&state, "w1") == proto::Membership::Drained,
+            drained,
+            "at rules {rules}"
+        );
+    }
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_worker_is_drained_once_the_start_on_it_is_given_up() {
+    for (rules, drained) in [(13, false), (14, true)] {
+        let mut state = never_run_on_draining_w1(rules);
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                doing: proto::Doing::Start as i32,
+                why: String::from("its vmm ended as it started, 5 times in a row"),
+                at: None,
+                point: String::new(),
+            }),
+        ));
+        assert_eq!(held::machine(&state, 0).on, None, "at rules {rules}");
+        assert_eq!(
+            membership(&state, "w1") == proto::Membership::Drained,
+            drained,
+            "at rules {rules}"
+        );
+    }
+}
+
+#[test]
+fn from_the_fourteenth_rules_a_worker_is_drained_once_a_machine_on_it_is_stopped_for_its_point() {
+    for (rules, drained) in [(13, false), (14, true)] {
+        let mut state = never_run_on_draining_w1(rules);
+        state.update::<Machines, _>(&String::from("m1"), |machine| {
+            machine.from = Some(String::from("pnt_gone"));
+        });
+        done::<proto::Noted>(apply(
+            &mut state,
+            change(Change::LeaderElected(proto::LeaderElected::default())),
+        ));
+        let machine = held::machine(&state, 0);
+        assert_eq!(
+            (machine.wanted(), machine.on.as_deref()),
+            (Phase::Stopped, None),
+            "at rules {rules}: stopped, its point gone"
+        );
+        assert_eq!(
+            membership(&state, "w1") == proto::Membership::Drained,
+            drained,
+            "at rules {rules}"
+        );
+    }
+}

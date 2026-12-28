@@ -935,10 +935,16 @@ fn applied(state: &mut State, change: Change) -> Applied {
                     None => answer,
                 })
             })?;
-            match stopped {
+            let answer = match stopped {
                 Some(answer) => Ok(answer),
                 None => stop_hibernated(state, change.machine),
+            };
+            // From the fourteenth rules a machine that was never run, stopped,
+            // leaves its worker at once: a drain that waited for it ends.
+            if crate::rules::fourteenth(state) {
+                settle_drains(state);
             }
+            answer
         }
         Change::PauseMachine(change) => {
             settled(state, &change.machine)?;
@@ -4517,6 +4523,11 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             at: stayed.at,
         });
     })?;
+    // From the fourteenth rules a start given up leaves its worker: a drain
+    // that waited for the machine ends, as when it stops.
+    if given_up && crate::rules::fourteenth(state) {
+        settle_drains(state);
+    }
     let Ok(_) = state.put::<CallsOff>(CallOff::new(
         stayed.machine,
         proto::CalledOff {
@@ -6303,6 +6314,7 @@ fn fail_frozen(state: &mut State, id: &str, why: &str) {
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
 fn stop_unstartable(state: &mut State) {
+    let mut stopped = false;
     let starting: Vec<(String, String)> = state
         .table::<Machines>()
         .by_in_order::<crate::state::MachineStartingFrom>(..)
@@ -6345,6 +6357,12 @@ fn stop_unstartable(state: &mut State) {
                 at: None,
             },
         ));
+        stopped = true;
+    }
+    // From the fourteenth rules a machine stopped for want of its point
+    // leaves its worker: a drain that waited for it ends.
+    if stopped && crate::rules::fourteenth(state) {
+        settle_drains(state);
     }
 }
 
