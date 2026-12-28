@@ -788,7 +788,7 @@ impl Hosts {
             0
         };
         // SAFETY: crate::oom::set_own, prctl, setgroups, setgid, setuid,
-        // capset and chdir are async-signal-safe and touch nothing of the
+        // capset, chdir and close_range are async-signal-safe and touch nothing of the
         // parent's memory; `into` is NUL-terminated and moved into the
         // closure, and the capability header and data live on the child's
         // own stack across the call.
@@ -828,6 +828,20 @@ impl Hosts {
                     }
                 }
                 if libc::chdir(into.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // No descriptor of the worker's beyond the service's standard
+                // input, output and error outlives the exec, whatever is
+                // opened without O_CLOEXEC, now or later. Marked, not closed:
+                // the standard library's pipe that carries an exec's failure
+                // back is among them and must stay open until the exec.
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Neither the program nor anything it starts gains privileges
