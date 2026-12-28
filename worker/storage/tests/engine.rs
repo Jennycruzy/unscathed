@@ -832,6 +832,23 @@ impl Place {
         (place, objects)
     }
 
+    /// As [`Place::small_on_memory`], its segments `segment` bytes long,
+    /// and so its pieces a quarter of that.
+    fn on_memory_of(
+        segment: u64,
+        appending: bool,
+    ) -> (Self, Arc<virtax_storage::bucket::MemoryObjects>) {
+        let mut place = Self::new(512 * MIB, segment, segment / 2);
+        let objects = Arc::new(match appending {
+            true => virtax_storage::bucket::MemoryObjects::appending(),
+            false => virtax_storage::bucket::MemoryObjects::default(),
+        });
+        let settings = suite_settings(512 * MIB, place.segment);
+        place.bucket = Some((TestBucket::Memory(Arc::clone(&objects)), settings));
+        place.tally = None;
+        (place, objects)
+    }
+
     /// As [`Place::small`], its pool on the zonal client over the zonal
     /// stand-in whatever `VIRTAX_TEST_POOL` says: for the tests of what the
     /// zonal store itself does.
@@ -5433,14 +5450,22 @@ mod warm_bench;
 #[path = "engine/claims.rs"]
 mod claims;
 
+#[path = "engine/not_whole.rs"]
+mod not_whole;
+
 #[path = "engine/zero_batch_at_the_end.rs"]
 mod zero_batch_at_the_end;
 
 #[path = "engine/given_up.rs"]
 mod given_up;
+#[path = "engine/warm_overtaken.rs"]
+mod warm_overtaken;
 
 #[path = "engine/seen_named.rs"]
 mod seen_named;
+
+#[path = "engine/saved_again.rs"]
+mod saved_again;
 
 struct CrashingAtFrozen {
     inner: Arc<View>,
@@ -11676,6 +11701,135 @@ fn a_held_segment_with_no_header_but_a_batch_behind_it_fails_the_open() {
                 .contains("though what stands behind it is this layer's"),
             "it says why: {refused}"
         );
+    }
+}
+
+/// A frozen layer read on a worker that has none of it, a piece of its log
+/// found missing once by the read that fetches it: the read gets what the
+/// layer holds once the piece is there, never zeros. On a bucket held in
+/// memory, appending and not.
+#[test]
+fn a_read_of_a_frozen_layer_never_takes_a_piece_found_missing_as_zeros() {
+    for appending in [false, true] {
+        let (place, objects) = Place::small_on_memory(appending);
+        let size = 8 * MIB;
+        place.record.put("v", size, &[], Some("v-0"), None);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        let data = pattern(7, (3 * MIB) as usize);
+        disk.write(0, &data).expect("a write");
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        let at = 2 * MIB as usize;
+        let piece = objects
+            .keys()
+            .into_iter()
+            .find(|key| {
+                objects.piece(key).is_some_and(|piece| {
+                    piece
+                        .windows(4096)
+                        .any(|window| window == &data[at..at + 4096])
+                })
+            })
+            .expect("the log's piece with those bytes");
+        place.record.put("frozen", size, &["v-0"], None, None);
+        let other = place.worker("worker-1");
+        let frozen = other
+            .warm(&VolumeName::from("frozen"))
+            .expect("warm the frozen volume");
+        objects.missing_reads_next_at(&piece, 1);
+        let mut read = vec![0; 4096];
+        frozen.read(at as u64, &mut read).expect("a read");
+        assert!(
+            read == data[at..at + 4096],
+            "the layer's bytes, not zeros (appending: {appending})"
+        );
+    }
+}
+
+/// The checkpoint slots in `objects`, by the first piece of each slot's
+/// segment: its key and the log's end its head names.
+fn checkpoint_heads(objects: &virtax_storage::bucket::MemoryObjects) -> Vec<(String, u64)> {
+    objects
+        .keys()
+        .into_iter()
+        .filter_map(|key| {
+            let piece = objects.piece(&key)?;
+            let head = piece.get(4096..4096 + 24)?;
+            (piece.starts_with(b"VXSG") && piece[6] == 5 && head.starts_with(b"VXMP")).then(|| {
+                (
+                    key,
+                    u64::from_le_bytes(head[16..24].try_into().expect("8 bytes")),
+                )
+            })
+        })
+        .collect()
+}
+
+/// A checkpoint cut before its body's last piece was made safe (its head in
+/// the pool, a later piece of its body never put): no checkpoint is taken
+/// from that slot, and the layer opens from the other one, whole. On a
+/// bucket held in memory, appending and not.
+#[test]
+fn a_checkpoint_whose_body_was_never_put_whole_gives_way_to_the_other_slot() {
+    for appending in [false, true] {
+        let (place, objects) = Place::on_memory_of(256 * 1024, appending);
+        let size = 32 * MIB;
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(size);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        // Writes apart from each other, each its own extent: a checkpoint's
+        // body longer than a piece.
+        for round in 0..3u64 {
+            for index in 0..3000u64 {
+                model.write(
+                    &disk,
+                    (index * 2 + round % 2) * 4096,
+                    &pattern(round * 3000 + index, 4096),
+                );
+            }
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        let _ = engine.stop();
+        drop(disk);
+        drop(engine);
+        let mut heads = checkpoint_heads(&objects);
+        heads.sort_by_key(|(_, at)| *at);
+        assert!(heads.len() >= 2, "both slots hold a checkpoint: {heads:?}");
+        let (newest, newest_at) = heads.last().cloned().expect("the newest");
+        let older_at = heads[heads.len() - 2].1;
+        let body = format!(
+            "{}01",
+            newest.strip_suffix("00").expect("a segment's first piece")
+        );
+        assert!(
+            objects.piece(&body).is_some(),
+            "its body reaches a second piece: {body}"
+        );
+        objects.delete_now(&body);
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-1"));
+        let other = place.worker("worker-1");
+        let disk = other
+            .warm(&VolumeName::from("v"))
+            .expect("opened from the other slot");
+        let found = stats(&other, "v-0");
+        assert_eq!(
+            found.replayed_from, older_at,
+            "replayed from the older checkpoint, not {newest_at} (appending: {appending})"
+        );
+        model.check(&disk);
     }
 }
 

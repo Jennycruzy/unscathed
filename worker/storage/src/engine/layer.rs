@@ -739,12 +739,39 @@ pub struct Replayed {
     pub from: u64,
 }
 
+/// Tells the pools of `store`'s log that the bytes `map` names below
+/// `pushed` are written there: what a read of the layer, or a fetch of it
+/// into this worker's copy, reads, so that neither ever takes an object
+/// found missing as zeros. Bytes not pushed yet are not in the pool and are
+/// left as they are.
+fn noted_written(store: &LayerStore, map: &ExtentMap, pushed: u64) {
+    let segment = store.segment_size();
+    for extent in map.extents() {
+        let Some(mut at) = extent.place else {
+            continue;
+        };
+        let end = at
+            .saturating_add(extent.sectors.saturating_mul(512))
+            .min(pushed);
+        while at < end {
+            let ordinal = u32::try_from(at / segment).unwrap_or(u32::MAX);
+            let within = at % segment;
+            let len = (segment - within).min(end - at);
+            if let Some(place) = store.place(ordinal) {
+                place.pool.written(place.at + within, len);
+            }
+            at += len;
+        }
+    }
+}
+
 impl Layer {
     pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
         // Written back from where the log ends as it is opened: what it
         // holds already is no write of this run.
         let opened_at = log.end;
         map.count_in(store.segment_size());
+        noted_written(&store, &map, log.pushed);
         Arc::new(Self {
             tag: tag(name.as_str()),
             name,
@@ -3136,6 +3163,37 @@ impl Replay {
         }
     }
 
+    /// The first of `ordinals` past the segment this replay ended in whose
+    /// first batch is this layer's, at or past the sequence the replay would
+    /// read next: a log that goes on past where it read back to. A place
+    /// asked for ahead (its header alone), another layer's bytes, or an
+    /// earlier batch of this layer is none of that.
+    pub fn later_batch(
+        &self,
+        log: &dyn LogBytes,
+        ordinals: impl IntoIterator<Item = u32>,
+    ) -> Result<Option<(u32, u64)>, StoreError> {
+        let ended = self.ordinal(self.at);
+        for ordinal in ordinals {
+            if ordinal <= ended || !log.has(ordinal)? {
+                continue;
+            }
+            let at = u64::from(ordinal) * self.segment + BLOCK_U64;
+            if !log.reads_whole(at, BLOCK_U64)? {
+                continue;
+            }
+            let mut block = vec![0; BLOCK];
+            log.read(at, &mut block)?;
+            if let Ok(descriptor) = Descriptor::decode(&block)
+                && descriptor.tag == self.tag
+                && descriptor.seq >= self.seq
+            {
+                return Ok(Some((ordinal, descriptor.seq)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `log` has a batch that reads back whole where this replay
     /// would read on: at its end, or first in the segment after, where a
     /// segment's batches ended there.
@@ -3168,14 +3226,18 @@ impl Replay {
     }
 }
 
-pub fn replay(
+/// The layer's log replayed from `from` through its end, and the first of `ordinals` past where it ended that holds a
+/// later batch of the layer (see [`Replay::later_batch`]).
+pub fn replay_seeing_past(
     store: &Arc<LayerStore>,
     layer_tag: u64,
     from: Option<&Checkpoint>,
-) -> Result<Replayed, StoreError> {
+    ordinals: impl IntoIterator<Item = u32>,
+) -> Result<(Replayed, Option<(u32, u64)>), StoreError> {
     let mut replay = Replay::starting(layer_tag, store.segment_size(), from);
     replay.through_end(store)?;
-    Ok(replay.replayed())
+    let later = replay.later_batch(store, ordinals)?;
+    Ok((replay.replayed(), later))
 }
 
 fn slots(pooled: &BTreeMap<u32, PoolPlace>) -> [BTreeMap<u32, PoolPlace>; 2] {
@@ -3219,11 +3281,22 @@ fn decoded(
         return Ok(None);
     };
     let mut body = vec![0; len];
+    // A head of this layer whose body does not read back whole (a checkpoint
+    // cut before its last piece was made safe): no checkpoint here, and the
+    // other slot is read, as two slots are kept for.
+    let not_whole = || {
+        tracing::warn!(
+            slot,
+            at = header.log_end,
+            "a checkpoint slot's head names a body that does not read back whole: no checkpoint is taken from it, and the other slot is read"
+        );
+        Ok(None)
+    };
     if read(BLOCK_U64, &mut body)?.is_none() {
-        return Ok(None);
+        return not_whole();
     }
     let Ok(extents) = decode_extents(&header, &body) else {
-        return Ok(None);
+        return not_whole();
     };
     Ok(Some(Checkpoint {
         extents,
@@ -4958,8 +5031,9 @@ fn checkpoint_segment(
 
 /// At a short pool, borrows the segments the log lacks from `ordinal` up to
 /// the last it has written into, all of them or none, out of what the worker
-/// keeps for what is new: only as many as the segments it holds that its map
-/// no longer reaches, which a checkpoint past what is borrowed for gives back.
+/// keeps for what is new: only as many as the segments its map no longer
+/// reaches, those it holds and those of the tail itself, which a checkpoint
+/// past what is borrowed for gives back.
 /// None when the worker lends none, or not all.
 ///
 /// So what a layer has borrowed is at every instant at most what it gives
@@ -4984,6 +5058,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .filter(|ordinal| layer.store.place(*ordinal).is_none())
             .collect();
         let before = layer.store.ordinal(log.pushed);
+        let end = log.end;
         drop(log);
         let map = layer
             .map
@@ -4996,7 +5071,16 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
             .into_iter()
             .filter(|placed| *placed < before && !live.contains_key(placed))
             .count();
-        (wanted, returns)
+        // The tail's own segments the map no longer reaches come back with
+        // the rest once the push and the checkpoint pass them: written over
+        // already, the log never reaches them again. Not the one the log
+        // ends in, where the next writes go: it may be reached yet.
+        let ends_in = layer.store.ordinal(end);
+        let unreached = wanted
+            .iter()
+            .filter(|ordinal| **ordinal != ends_in && !live.contains_key(ordinal))
+            .count();
+        (wanted, returns + unreached)
     };
     let (Ok(count), Ok(returns)) = (u32::try_from(wanted.len()), u32::try_from(returns)) else {
         return Ok(None);
