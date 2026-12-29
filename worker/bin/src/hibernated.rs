@@ -40,6 +40,11 @@ pub fn with_connections(
     if !state.0.starts_with(MARK) || state.0.len() < HEAD || kept(state).is_some() {
         return None;
     }
+    // Only a state of the version this build reads is added to: one of
+    // another version is left as the vmm made it.
+    if state.0[MARK.len()..HEAD] != virtax_vmm::saved::VERSION.to_le_bytes() {
+        return None;
+    }
     let at_unix_ms = at
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
@@ -253,6 +258,13 @@ mod tests {
         assert_eq!(
             with_connections(&Saved(b"not a state".to_vec()), &connections(), at),
             None
+        );
+        let mut later = saved.0.clone();
+        later[MARK.len()..HEAD].copy_from_slice(&(virtax_vmm::saved::VERSION + 1).to_le_bytes());
+        assert_eq!(
+            with_connections(&Saved(later), &connections(), at),
+            None,
+            "a state of a version this build does not read is left as it is"
         );
         assert_eq!(
             without_connections(&with),
