@@ -200,3 +200,54 @@ func TestAWhiteoutThatNamesNoSiblingRemovesNothing(t *testing.T) {
 		"app": "/", "app/a": "a", "app/sub": "/", "app/sub/b": "b",
 	})
 }
+
+// A file with two names, which its layer holds once under the first and as a
+// hard link under the other: a layer above that replaces the first keeps the
+// file's own content under the other name, and so does one that removes it.
+// A third name stays a link, to the name the content went to.
+func TestAFileWithTwoNamesKeepsItsContentUnderTheNameThatStays(t *testing.T) {
+	below := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "tool"},
+		entry{name: "bin/b", link: "bin/a"}, entry{name: "bin/c", link: "bin/a"})
+	replaced := layerOf(t, entry{name: "bin/a", text: "new"})
+	same(t, files(t, below, replaced), map[string]string{
+		"bin": "/", "bin/a": "new", "bin/b": "tool", "bin/c": "-> bin/b",
+	})
+	removed := layerOf(t, entry{name: "bin/.wh.a"})
+	same(t, files(t, below, removed), map[string]string{
+		"bin": "/", "bin/b": "tool", "bin/c": "-> bin/b",
+	})
+}
+
+// A name is the same name whether a layer writes it from the root or not: a
+// file replaced, one removed and a directory made opaque, each way round.
+func TestANameWrittenFromTheRootIsTheSameName(t *testing.T) {
+	for _, way := range []struct{ below, above string }{{"/", ""}, {"", "/"}} {
+		below := layerOf(t, entry{name: way.below + "app/"}, entry{name: way.below + "app/x", text: "old"},
+			entry{name: way.below + "app/y", text: "y"}, entry{name: way.below + "etc/"},
+			entry{name: way.below + "etc/conf.d/"}, entry{name: way.below + "etc/conf.d/old", text: "old"})
+		above := layerOf(t, entry{name: way.above + "app/x", text: "new"}, entry{name: way.above + "app/.wh.y"},
+			entry{name: way.above + "etc/conf.d/"}, entry{name: way.above + "etc/conf.d/.wh..wh..opq"},
+			entry{name: way.above + "etc/conf.d/new", text: "new"})
+		same(t, files(t, below, above), map[string]string{
+			"app": "/", "app/x": "new", "etc": "/", "etc/conf.d": "/", "etc/conf.d/new": "new",
+		})
+	}
+}
+
+// A name that climbs with ".." stays within the disk's root.
+func TestANameThatClimbsStaysWithinTheRoot(t *testing.T) {
+	same(t, files(t, layerOf(t, entry{name: "../../etc/x", text: "x"}, entry{name: "a/../../b", text: "b"})),
+		map[string]string{"etc/x": "x", "b": "b"})
+}
+
+// A hidden file past what is kept in memory goes to a temporary file, and
+// its content reaches the name that stays all the same.
+func TestAHiddenFilePastTheMemoryBoundKeepsItsContentToo(t *testing.T) {
+	was := hiddenInMemory
+	hiddenInMemory = 4
+	defer func() { hiddenInMemory = was }()
+	below := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "a tool of many bytes"},
+		entry{name: "bin/b", link: "bin/a"})
+	above := layerOf(t, entry{name: "bin/.wh.a"})
+	same(t, files(t, below, above), map[string]string{"bin": "/", "bin/b": "a tool of many bytes"})
+}

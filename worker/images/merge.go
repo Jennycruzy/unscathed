@@ -2,9 +2,11 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -59,6 +61,8 @@ func merge(img v1.Image, w io.Writer) error {
 		// What this layer makes opaque hides only the layers below it: kept
 		// aside until the whole layer is read.
 		opaquedHere := map[string]bool{}
+		hidden := &hiddenFiles{byName: map[string]*hiddenFile{}}
+		defer hidden.forget()
 		files := tar.NewReader(from)
 		for {
 			header, err := files.Next()
@@ -68,7 +72,10 @@ func merge(img v1.Image, w io.Writer) error {
 			if err != nil {
 				return fmt.Errorf("reading tar: %w", err)
 			}
-			header.Name = filepath.Clean(header.Name)
+			header.Name = rooted(header.Name)
+			if header.Typeflag == tar.TypeLink {
+				header.Linkname = rooted(header.Linkname)
+			}
 			header.Format = tar.FormatPAX
 			base := filepath.Base(header.Name)
 			dir := filepath.Dir(header.Name)
@@ -94,15 +101,36 @@ func merge(img v1.Image, w io.Writer) error {
 			if header.Typeflag == tar.TypeDir {
 				name = header.Name
 			}
-			if _, ok := taken[name]; ok {
-				continue
-			}
-			if under(taken, name) || within(opaqued, name) {
+			_, above := taken[name]
+			if above || under(taken, name) || within(opaqued, name) {
+				// A file hidden by a layer above may still be this layer's
+				// content of another name of it, a hard link that stays:
+				// kept until the layer is read.
+				if !removed && isFile(header) {
+					if err := hidden.keep(header, files); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			taken[name] = removed || header.Typeflag != tar.TypeDir
 			if removed {
 				continue
+			}
+			if header.Typeflag == tar.TypeLink {
+				if kept := hidden.of(header.Linkname); kept != nil {
+					// The first name of the file that stays takes its
+					// content; every later one is a link to it.
+					if kept.writtenAs != "" {
+						header.Linkname = kept.writtenAs
+					} else {
+						if err := kept.write(out, header.Name); err != nil {
+							return err
+						}
+						kept.writtenAs = header.Name
+						continue
+					}
+				}
 			}
 			if err := out.WriteHeader(header); err != nil {
 				return err
@@ -113,6 +141,7 @@ func merge(img v1.Image, w io.Writer) error {
 				}
 			}
 		}
+		hidden.forget()
 		for dir := range opaquedHere {
 			opaqued[dir] = true
 		}
@@ -149,4 +178,101 @@ func within(opaqued map[string]bool, name string) bool {
 		name = dir
 	}
 	return false
+}
+
+// rooted is a layer's name for an entry as a name from the disk's root,
+// without the root: "/var/x", "./var/x" and "var/x" are the same name, and a
+// name that climbs with ".." stops at the root ("../../etc/x" is "etc/x").
+// The root itself is ".".
+func rooted(name string) string {
+	cleaned := filepath.Clean("/" + name)
+	if cleaned == "/" {
+		return "."
+	}
+	return cleaned[1:]
+}
+
+func isFile(header *tar.Header) bool {
+	return header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA
+}
+
+// A file of the layer being read whose name a layer above took: kept until
+// the layer ends, in case a hard link of the layer names it under a name
+// that stays. Its bytes are in memory while small, else in a file of its own
+// under the system's temporary directory, removed when the layer is read.
+type hiddenFile struct {
+	header    tar.Header
+	small     []byte
+	big       *os.File
+	writtenAs string
+}
+
+// What is kept in memory of one layer's hidden files, at most: past it, a
+// file's bytes go to a temporary file. A variable for the tests alone.
+var hiddenInMemory int64 = 16 << 20
+
+type hiddenFiles struct {
+	byName   map[string]*hiddenFile
+	inMemory int64
+}
+
+func (h *hiddenFiles) keep(header *tar.Header, from io.Reader) error {
+	kept := &hiddenFile{header: *header}
+	switch {
+	case header.Size <= hiddenInMemory-h.inMemory:
+		var b bytes.Buffer
+		if _, err := io.CopyN(&b, from, header.Size); err != nil {
+			return err
+		}
+		kept.small = b.Bytes()
+		h.inMemory += header.Size
+	default:
+		big, err := os.CreateTemp("", "virtax-hidden-*")
+		if err != nil {
+			return fmt.Errorf("keeping a file a layer above hides: %w", err)
+		}
+		_ = os.Remove(big.Name())
+		kept.big = big
+		if _, err := io.CopyN(big, from, header.Size); err != nil {
+			return err
+		}
+	}
+	if earlier := h.byName[header.Name]; earlier != nil && earlier.big != nil {
+		earlier.big.Close()
+	}
+	h.byName[header.Name] = kept
+	return nil
+}
+
+func (h *hiddenFiles) of(name string) *hiddenFile {
+	return h.byName[name]
+}
+
+func (h *hiddenFiles) forget() {
+	for _, kept := range h.byName {
+		if kept.big != nil {
+			kept.big.Close()
+		}
+	}
+	h.byName = map[string]*hiddenFile{}
+	h.inMemory = 0
+}
+
+// write writes the hidden file under `name`, with its own header but that
+// name.
+func (f *hiddenFile) write(out *tar.Writer, name string) error {
+	header := f.header
+	header.Name = name
+	if err := out.WriteHeader(&header); err != nil {
+		return err
+	}
+	if f.big == nil {
+		_, err := out.Write(f.small)
+		return err
+	}
+	if _, err := f.big.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := io.CopyN(out, f.big, f.header.Size)
+	return err
 }
