@@ -1339,7 +1339,10 @@ async fn a_renewed_pair_that_has_run_out_is_not_shown_and_the_certificate_says_w
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(got.why.as_deref(), Some("its certificate is not valid now"));
+        assert_eq!(
+            got.why.as_deref(),
+            Some("its certificate has run out (2021-01-01T00:00:00Z)")
+        );
         assert_eq!(got.expires, made.expires, "the pair before is still shown");
     })
     .await

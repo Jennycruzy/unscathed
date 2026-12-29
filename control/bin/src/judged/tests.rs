@@ -61,13 +61,17 @@ fn a_new_pair_not_valid_now_or_not_whole_is_not_shown() {
     let (passed, key) = made(date_time_ymd(2020, 1, 1), date_time_ymd(2021, 1, 1));
     assert_eq!(
         verdict(&hosts, passed, &key),
-        Verdict::Why(String::from("its certificate is not valid now")),
+        Verdict::Why(String::from(
+            "its certificate has run out (2021-01-01T00:00:00Z)"
+        )),
         "run out"
     );
     let (coming, key) = made(date_time_ymd(2090, 1, 1), date_time_ymd(2091, 1, 1));
     assert_eq!(
         verdict(&hosts, coming, &key),
-        Verdict::Why(String::from("its certificate is not valid now")),
+        Verdict::Why(String::from(
+            "its certificate is valid only from 2090-01-01T00:00:00Z"
+        )),
         "not yet valid"
     );
     let (chain, key) = pair(&["api.example.com"]);

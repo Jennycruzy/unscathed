@@ -294,7 +294,7 @@ fn verdict(hosts: &[String], chain: String, key: &str) -> Verdict {
         return Verdict::Why(why);
     }
     if let Err(why) = whole_and_valid_now(&chain) {
-        return Verdict::Why(String::from(why));
+        return Verdict::Why(why);
     }
     let names = virtax_program::pair::names(&chain);
     let uncovered = hosts.iter().find(|host| {
@@ -310,26 +310,23 @@ fn verdict(hosts: &[String], chain: String, key: &str) -> Verdict {
 
 /// Whether every certificate of `chain` reads, and its first is valid now,
 /// as a pair given for the first time must be.
-fn whole_and_valid_now(chain: &str) -> Result<(), &'static str> {
+fn whole_and_valid_now(chain: &str) -> Result<(), String> {
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
     let certificates = CertificateDer::pem_slice_iter(chain.as_bytes())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "its certificate does not read")?;
+        .map_err(|_| String::from("its certificate does not read"))?;
     let mut parsed = certificates
         .iter()
         .map(|certificate| x509_parser::parse_x509_certificate(certificate).map(|(_, it)| it));
     let first = parsed
         .next()
-        .ok_or("its certificate secret holds no certificate")?
-        .map_err(|_| "its certificate does not read")?;
+        .ok_or_else(|| String::from("its certificate secret holds no certificate"))?
+        .map_err(|_| String::from("its certificate does not read"))?;
     if parsed.any(|other| other.is_err()) {
-        return Err("a certificate of its chain does not read");
+        return Err(String::from("a certificate of its chain does not read"));
     }
-    if !first.validity().is_valid() {
-        return Err("its certificate is not valid now");
-    }
-    Ok(())
+    crate::certificate::valid_now(first.validity())
 }
 
 #[cfg(test)]
