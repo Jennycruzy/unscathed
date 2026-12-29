@@ -1256,6 +1256,96 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
     .expect("the test ends in time");
 }
 
+/// A certificate made elsewhere is renewed by setting its secrets anew: a
+/// new pair that has run out is judged as one given for the first time is,
+/// never shown in place of the pair before, which stays, and the
+/// certificate says why.
+#[tokio::test]
+async fn a_renewed_pair_that_has_run_out_is_not_shown_and_the_certificate_says_why() {
+    use virtax_control_api::secret;
+    use virtax_control_api::secret::secret_client::SecretClient;
+    use virtax_machine::proto::SecretRef;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let mut secrets = SecretClient::with_interceptor(api.clone(), proof.clone());
+        let store = secrets
+            .create_store(secret::CreateStoreRequest {
+                secrets: [
+                    (
+                        "cert".to_owned(),
+                        include_bytes!("fixtures/certificate.pem").to_vec(),
+                    ),
+                    (
+                        "key".to_owned(),
+                        include_bytes!("fixtures/key.pem").to_vec(),
+                    ),
+                ]
+                .into(),
+                described: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let reference = |name: &str| SecretRef {
+            store: store.id.clone(),
+            name: name.to_owned(),
+        };
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        let made = certificates
+            .given(certificate::GivenRequest {
+                certificate: Some(reference("cert")),
+                key: Some(reference("key")),
+                described: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(made.why, None);
+        let (passed, passed_key) = {
+            let mut params = rcgen::CertificateParams::new(vec![
+                "app.example.com".to_owned(),
+                "*.preview.example.com".to_owned(),
+            ])
+            .unwrap();
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
+        secrets
+            .set_all(secret::SetAllRequest {
+                store: store.id.clone(),
+                secrets: [
+                    ("cert".to_owned(), passed.into_bytes()),
+                    ("key".to_owned(), passed_key.into_bytes()),
+                ]
+                .into(),
+            })
+            .await
+            .unwrap();
+        let got = certificates
+            .get(certificate::GetRequest {
+                certificate: made.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.why.as_deref(), Some("its certificate is not valid now"));
+        assert_eq!(got.expires, made.expires, "the pair before is still shown");
+    })
+    .await
+    .expect("the test ends in time");
+}
+
 #[tokio::test]
 async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_are_no_certificate_and_key()
  {
