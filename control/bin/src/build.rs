@@ -332,8 +332,9 @@ pub fn phantoms(state: &State, controls: &[String]) -> BTreeMap<String, String> 
         .collect()
 }
 
-/// Says, at warn, each name [`phantoms`] finds: once when it is first seen,
-/// and once every [`virtax_cluster::proposer::SAID_AGAIN`] while it is there.
+/// Says, at warn, each name [`phantoms`] finds, below the fifteenth rules:
+/// once when it is first seen, and once every
+/// [`virtax_cluster::proposer::SAID_AGAIN`] while it is there.
 fn say_phantoms(
     said: &mut BTreeMap<String, Instant>,
     phantoms: &BTreeMap<String, String>,
@@ -349,7 +350,7 @@ fn say_phantoms(
         tracing::warn!(
             node,
             build,
-            "the record keeps a build of this name as a control node's, but it is no member and no control node of this cluster: it holds back every raise of the rules its build cannot apply, and the name cannot join again; the raise to rules 15 forgets it"
+            "the record keeps a build of this name as a control node's, but it is no member and no control node of this cluster: the name cannot join again, and it holds back a raise below rules 15 that its build cannot apply; it holds no raise to rules 15 back, and that raise forgets it"
         );
         said.insert(node.clone(), now);
     }
@@ -457,7 +458,9 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             Some(_) => holders_of(&api.cluster, &state),
             None => BTreeMap::new(),
         };
-        match leading {
+        // From the fifteenth rules no such build is left: the raise into them
+        // forgot them, and a member's told after it left keeps none.
+        match leading && !virtax_cluster::rules::fifteenth(&state) {
             true => say_phantoms(
                 &mut said_phantoms,
                 &phantoms(&state, &controls),
