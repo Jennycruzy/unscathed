@@ -8518,6 +8518,45 @@ fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(place: 
     let _ = engine.stop();
 }
 
+/// The same refused open whose removal of what it made fails, as one that
+/// something writes into while it is removed fails: the open is refused for
+/// what it lacks all the same, this worker's copy is back where it was, and
+/// the next open is refused for the same, never for a copy left aside.
+#[test]
+fn an_open_refused_whose_removal_fails_puts_the_copy_back() {
+    let place = Place::small();
+    let (_, lost, _) = written_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let copy = layers.join("v-0");
+    std::fs::create_dir_all(&copy).expect("a copy made");
+    std::fs::write(copy.join("mine"), b"this worker's").expect("the copy's file");
+    virtax_storage::engine::removals_fail_under(&layers, true);
+    let engine = place.worker("worker-0");
+    engine.asking_again_at_most(Duration::from_secs(1));
+    for open in ["the first open", "the next open"] {
+        match engine.warm(&VolumeName::from("v")) {
+            Err(EngineError::Unplaced { layer, segments }) => {
+                assert_eq!(layer, LayerName::from("v-0"));
+                assert_eq!(segments, vec![0], "the segment is named ({open})");
+            }
+            Ok(_) => panic!("the layer was opened ({open})"),
+            Err(other) => panic!("refused, but not for what it lacks ({open}): {other}"),
+        }
+        assert_eq!(
+            held_in(&copy),
+            vec![("mine".to_owned(), 13)],
+            "the copy as it was ({open})"
+        );
+        assert!(
+            !layers.join("%held").join("v-0").exists(),
+            "the copy is not left aside ({open})"
+        );
+    }
+    virtax_storage::engine::removals_fail_under(&layers, false);
+    let _ = engine.stop();
+}
+
 /// What a layer's dir on this worker holds: each file's name and length.
 fn held_in(dir: &std::path::Path) -> Vec<(String, u64)> {
     let mut held: Vec<(String, u64)> = std::fs::read_dir(dir)
