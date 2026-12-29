@@ -688,6 +688,64 @@ fn a_namespace_whose_identify_is_refused_is_passed_over_unless_it_may_be_the_one
     );
 }
 
+/// Two writes answered on the two queues of one session, by two callers: the
+/// first one's answer is held between its soiling the session and the
+/// session's being put among the dirty ones. The second is answered, and a
+/// flush asked after it sends a Flush to the session: it is answered only
+/// once the target was asked to make the second write safe.
+#[test]
+fn a_flush_after_a_write_answered_on_another_queue_of_its_session_sends_a_flush() {
+    let f = fake(Options::default(), 1);
+    let v = Arc::new(connect(&f, 1, Duration::from_secs(5)));
+    assert_eq!(v.connections_up(), 2, "one session, two queues");
+    v.write(0, &pattern(1, BLOCK as usize)).expect("writes");
+    v.flush().expect("flushes");
+    let (reached, held) = mpsc::channel::<()>();
+    let (go, gone) = mpsc::channel::<()>();
+    *crate::command::lock(&v.shared().between_soil_and_dirty) = Some(Box::new(move || {
+        let _ = reached.send(());
+        let _ = gone.recv();
+    }));
+    let first = {
+        let v = Arc::clone(&v);
+        thread::spawn(move || v.write(BLOCK, &pattern(2, BLOCK as usize)))
+    };
+    held.recv_timeout(Duration::from_secs(5))
+        .expect("the first write's answer is held between soiling and dirty");
+    let (said, heard) = mpsc::channel();
+    let second = {
+        let v = Arc::clone(&v);
+        let f = f.state.clone();
+        thread::spawn(move || {
+            v.write(4 * BLOCK, &pattern(3, BLOCK as usize))
+                .expect("the second write, on the other queue");
+            let before = f.flushes.load(Ordering::SeqCst);
+            v.flush().expect("flushes");
+            let _ = said.send(f.flushes.load(Ordering::SeqCst) - before);
+        })
+    };
+    // The second write and its flush have a second to be answered while the
+    // first's answer is held; then it goes on.
+    let early = heard.recv_timeout(Duration::from_secs(1)).ok();
+    let _ = go.send(());
+    let sent = early.unwrap_or_else(|| {
+        heard
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second write's flush is answered")
+    });
+    first.join().expect("joins").expect("the first write");
+    second.join().expect("joins");
+    assert!(
+        sent >= 1,
+        "the flush asked after the second write sends a Flush: {sent} sent{}",
+        if early.is_some() {
+            ", answered while the first write's answer was held"
+        } else {
+            ""
+        }
+    );
+}
+
 #[test]
 fn an_io_queue_keeps_the_volumes_time_for_a_send_and_waits_on_answers() {
     let f = fake(Options::default(), 1);
@@ -766,7 +824,7 @@ fn a_send_cut_by_its_bound_is_followed_by_nothing_on_its_stream() {
         thread::sleep(Duration::from_millis(300));
     })));
     f.state.stall_next_data.store(true, Ordering::SeqCst);
-    for writer in 0..32u64 {
+    for writer in 0..48u64 {
         let v = v.clone();
         thread::spawn(move || {
             for round in 0..2u64 {
@@ -786,7 +844,7 @@ fn a_send_cut_by_its_bound_is_followed_by_nothing_on_its_stream() {
             }
         });
     }
-    let ended = until(Duration::from_secs(8), || {
+    let ended = until(Duration::from_secs(10), || {
         lock(&f.state.stalled_framed).is_some()
     });
     stop.store(true, Ordering::SeqCst);
