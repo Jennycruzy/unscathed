@@ -105,6 +105,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        single_node_ingress: false,
     };
     std::thread::scope(|scope| {
         scope
@@ -292,6 +293,7 @@ fn a_single_node_refuses_a_range_whose_answers_leave_from_the_worker() {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: Some(PathBuf::from("/nowhere/single-node")),
+        single_node_ingress: false,
     });
     assert!(
         matches!(opened, Err(Error::AnsweredFromOnASingleNode)),
@@ -321,6 +323,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             largest_segments: Vec::new(),
             endpoint: None,
             single_node: None,
+            single_node_ingress: false,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),

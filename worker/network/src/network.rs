@@ -925,7 +925,11 @@ impl Network {
             mtu: self.settings.mtu,
             servers: u8::try_from(self.settings.name_servers.len())
                 .map_err(|_| Error::NameServers(self.settings.name_servers.len()))?,
-            flags: 0,
+            flags: if self.settings.single_node_ingress {
+                maps::flags::SINGLE_NODE
+            } else {
+                0
+            },
             name_servers,
         };
         let failed = |source| Error::Map {

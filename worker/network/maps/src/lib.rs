@@ -410,6 +410,10 @@ pub struct Config {
 
 pub mod flags {
     pub const TRACE: u8 = 1;
+    /// The programs are an ingress node's of a single node, whose machines'
+    /// calls arrive with their own addresses: set only by that ingress
+    /// node, from its single node's pins; a worker never sets or reads it.
+    pub const SINGLE_NODE: u8 = 2;
 }
 
 pub mod names {

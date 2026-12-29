@@ -1,5 +1,7 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, MOST_BLOCKS, Net, Public, hardware, place, wrapped};
+use virtax_network_maps::{
+    Address, Config, Hardware, MOST_BLOCKS, Net, Public, flags, hardware, place, wrapped,
+};
 
 use crate::decision::{Outcome, Reason};
 use crate::flow::{End, Flow, Point, back, flow_key, readdress};
@@ -34,7 +36,10 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     let Some(public) = maps::public(&port) else {
         return Outcome::pass();
     };
-    if !allowed(public, flow.source.address) {
+    // A frame the flow was read from holds its sender: one that cannot be
+    // read is no machine's.
+    let sent_by = ctx.load::<Hardware>(ETHERNET_SOURCE).unwrap_or_default();
+    if !allowed(public, flow.source.address, config, sent_by) {
         return Outcome::drop(Reason::Blocked);
     }
     let machine = Point {
@@ -75,17 +80,31 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     }
 }
 
-fn allowed(public: &Public, source: Address) -> bool {
+/// Where a frame's own sender stands in it.
+const ETHERNET_SOURCE: usize = 6;
+
+/// Whether the port's `from` lets `source` in. An entry inside the cluster's
+/// machines' block lets in a machine's call alone: one a worker handed across
+/// on a single node, its frame still the machine's own (`sent_by`), and never
+/// a packet from outside bearing such an address. On a cluster of several
+/// nodes a machine's call arrives under its worker's address: no such entry
+/// is given to the programs, and one that were would let nothing in.
+fn allowed(public: &Public, source: Address, config: &Config, sent_by: Hardware) -> bool {
     if public.everyone != 0 {
         return true;
     }
+    let machines = u32::from_ne_bytes(config.mask);
+    let block_of_machines = u32::from_ne_bytes(config.gateway) & machines;
+    let a_machine = config.flags & flags::SINGLE_NODE != 0 && sent_by == hardware(source);
     let source = u32::from_ne_bytes(source);
     let count = usize::from(public.count);
     let mut at = 0;
     while at < MOST_BLOCKS && at < count {
         let block = &public.from[at];
         let mask = u32::from_ne_bytes(block.mask);
-        if (source ^ u32::from_ne_bytes(block.address)) & mask == 0 {
+        let address = u32::from_ne_bytes(block.address);
+        let of_machines = mask & machines == machines && address & machines == block_of_machines;
+        if (source ^ address) & mask == 0 && (a_machine || !of_machines) {
             return true;
         }
         at += 1;
