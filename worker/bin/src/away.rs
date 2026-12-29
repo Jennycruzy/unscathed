@@ -19,6 +19,18 @@ pub fn keep(put_away: &PutAway, memory: u64) -> u64 {
         .map_or_else(|| memory.saturating_sub(reserve(memory)), |keep| keep.0)
 }
 
+/// What a `keep` set in the configuration leaves the host of its `memory`,
+/// and the least it should leave ([`reserve`]), when it leaves less: a keep
+/// the host cannot spare is taken as given, and the host's kernel may end a
+/// vmm, or more, when the module holds that much. None for a keep that
+/// leaves enough, and for one not set, which is reckoned from the memory.
+pub fn too_little_left(put_away: &PutAway, memory: u64) -> Option<(u64, u64)> {
+    let keep = put_away.keep?.0;
+    let left = memory.saturating_sub(keep);
+    let least = reserve(memory);
+    (left < least).then_some((left, least))
+}
+
 /// How the file to put memory away in was found at a start with nothing put
 /// away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +359,18 @@ pub fn refuse_an_older_module(abi: Option<u32>) -> anyhow::Result<()> {
 }
 
 pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
+    if let Some((left, least)) = too_little_left(put_away, memory) {
+        tracing::warn!(
+            keep = put_away.keep.map(|keep| keep.0),
+            memory,
+            left,
+            least,
+            "[own] put_away's keep leaves the host {} GiB of its {} GiB, less than the {} GiB it should keep for itself (the larger of 2 GiB and a sixteenth of its memory): the host's kernel may end a vmm, or more, once the module holds that much; the worker starts all the same",
+            crate::fits::gib(left),
+            crate::fits::gib(memory),
+            crate::fits::gib(least)
+        );
+    }
     refuse_in_memory(&put_away.file)?;
     refuse_an_older_module(
         virtax_host_module::module_abi().context("the host module's ABI does not read")?,
@@ -480,6 +504,42 @@ mod tests {
         assert_eq!(keep(&put_away(None), 16 * GIB), 14 * GIB);
         assert_eq!(keep(&put_away(None), 512 * GIB), 480 * GIB);
         assert_eq!(keep(&put_away(Some(Size(100 * GIB))), 512 * GIB), 100 * GIB);
+    }
+
+    /// A keep set in the configuration that leaves the host less than it
+    /// should keep for itself is said, with both figures: public 3010's 4 GiB
+    /// host with keep = "3GiB" leaves 1 GiB of the 2 GiB. One that leaves
+    /// enough, and one not set, are not.
+    #[test]
+    fn a_keep_that_leaves_the_host_less_than_it_should_keep_is_said_with_both_figures() {
+        let put_away = |keep| PutAway {
+            file: "/var/lib/virtax/put-away".into(),
+            size: Size(8 * GIB),
+            keep,
+        };
+        assert_eq!(
+            too_little_left(&put_away(Some(Size(3 * GIB))), 4 * GIB),
+            Some((GIB, 2 * GIB)),
+            "public 3010's host"
+        );
+        assert_eq!(
+            too_little_left(&put_away(Some(Size(62 * GIB))), 64 * GIB),
+            Some((2 * GIB, 4 * GIB)),
+            "a sixteenth of 64 GiB is the larger"
+        );
+        assert_eq!(
+            too_little_left(&put_away(Some(Size(2 * GIB))), 4 * GIB),
+            None
+        );
+        assert_eq!(
+            too_little_left(&put_away(Some(Size(6 * GIB))), 4 * GIB),
+            Some((0, 2 * GIB))
+        );
+        assert_eq!(
+            too_little_left(&put_away(None), 4 * GIB),
+            None,
+            "reckoned, not set"
+        );
     }
 
     #[test]
