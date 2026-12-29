@@ -1407,3 +1407,69 @@ async fn a_vmm_that_answers_with_an_error_is_not_taken_for_one_hung() {
     want(&worker.local, phase_of("refuses", Phase::Stopped)).await;
     worker.end().await;
 }
+
+/// A machine hibernated whose point lists two regions of its own at 0 (a
+/// run that ended unseen left one beside the next) wakes: one region is
+/// made, the one made last, and it runs.
+#[tokio::test]
+async fn a_wake_from_a_point_with_two_own_regions_at_one_place_makes_the_newer_and_runs() {
+    let machine = "two-at-zero";
+    let worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Hibernated)).await;
+    let point = worker.local.state().machines[&MachineId::from(machine)]
+        .from
+        .clone()
+        .expect("hibernated from its point");
+    let older = MemoryLayerName::from(format!("{machine}.1"));
+    worker
+        .local
+        .change(|state| {
+            let taken = state
+                .points
+                .get_mut(&point)
+                .and_then(|point| point.taken.as_mut())
+                .expect("taken");
+            let size = taken.memory[0].size;
+            taken.memory.push(crate::state::Region {
+                at: 0,
+                size,
+                layers: vec![older.clone()],
+            });
+        })
+        .unwrap();
+    let before = worker.memory.0.lock().unwrap().regions.len();
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    eventually("the machine runs again", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let (count, older_made) = {
+        let module = worker.memory.0.lock().unwrap();
+        (
+            module.regions.len(),
+            module
+                .regions
+                .values()
+                .any(|(under, _)| under.contains(&older)),
+        )
+    };
+    assert_eq!(count, before + 1, "one region is made for the place");
+    assert!(!older_made, "the older region of the place is not made");
+    worker.end().await;
+}

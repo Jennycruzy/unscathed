@@ -345,6 +345,7 @@ impl Coming {
                         shape,
                         boot,
                         taken: Some(crate::state::Taken {
+                            of: None,
                             on: "worker-0".into(),
                             state: Saved(Vec::new()),
                             memory: vec![Region {
