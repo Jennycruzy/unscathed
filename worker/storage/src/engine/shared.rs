@@ -106,6 +106,9 @@ pub struct Shared {
     /// Told when a layer here can go on no more ([`Shared::lost`]): the
     /// engine refuses the volumes it serves it in and says why.
     pub lost_hook: std::sync::OnceLock<LostHook>,
+    /// Set by a test: a layer lost here is told by nothing but a drop.
+    #[cfg(feature = "testing")]
+    pub losses_untold: AtomicBool,
     /// What runs between an order's first look at the store's marks and its
     /// second, for a test that has a KnownStore come between them.
     #[cfg(feature = "testing")]
@@ -186,6 +189,8 @@ impl Shared {
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
             lost_hook: std::sync::OnceLock::new(),
+            #[cfg(feature = "testing")]
+            losses_untold: AtomicBool::new(false),
             given_back_later: Mutex::new(Vec::new()),
             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
             #[cfg(feature = "testing")]
