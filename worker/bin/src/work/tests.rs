@@ -535,6 +535,8 @@ struct Module {
     /// The memory each region is mapped into; removing the region takes the
     /// pages written there with it.
     mapped: BTreeMap<RegionName, String>,
+    /// Regions its listing leaves out, as a paged listing may miss one.
+    unlisted: BTreeSet<RegionName>,
     unmapped: Vec<String>,
     /// How long letting go of a machine's mapping takes, as unmapping many
     /// pages does.
@@ -979,6 +981,7 @@ impl Memory for FakeMemory {
             module
                 .regions
                 .iter()
+                .filter(|(region, _)| !module.unlisted.contains(*region))
                 .map(|(region, (_, own))| crate::memory::Listed {
                     name: region.clone(),
                     own: own.clone(),

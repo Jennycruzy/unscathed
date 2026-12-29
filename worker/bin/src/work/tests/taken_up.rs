@@ -534,6 +534,14 @@ async fn a_stop_whose_listing_fails_removes_none_of_its_regions_until_it_answers
     took_after_the_module_named_another_machine_s_region(Took::StopListingFails).await;
 }
 
+/// A hold waits on a recorded region the listing leaves out, but not for
+/// good: left out three times over UNLISTED_FOR, the region is taken as gone
+/// and dropped from the record, and the capture is taken without it.
+#[tokio::test]
+async fn a_capture_waits_on_a_region_never_listed_only_so_long() {
+    took_after_the_module_named_another_machine_s_region(Took::CaptureRegionNeverListed).await;
+}
+
 /// What is asked of m after the restart: each takes a point of its memory.
 #[derive(Debug, Clone, Copy)]
 enum Took {
@@ -542,6 +550,7 @@ enum Took {
     Move,
     CaptureListingFails,
     StopListingFails,
+    CaptureRegionNeverListed,
 }
 
 async fn took_after_the_module_named_another_machine_s_region(took: Took) {
@@ -668,7 +677,10 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
     // Loaded anew: m's region is made again under a fresh name, and the name
     // recorded for it is another machine's region now. A stop's case keeps
     // m's region under its name: what it shows is the listing's failure.
-    if !matches!(took, Took::StopListingFails) {
+    if !matches!(
+        took,
+        Took::StopListingFails | Took::CaptureRegionNeverListed
+    ) {
         let mut module = memory.0.lock().unwrap();
         let mine = module.regions.remove(&recorded_name).expect("m's region");
         module.regions.insert(RegionName::from("region-9"), mine);
@@ -695,6 +707,50 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         &memory,
         &processes,
     );
+    if let Took::CaptureRegionNeverListed = took {
+        memory
+            .0
+            .lock()
+            .unwrap()
+            .unlisted
+            .insert(recorded_name.clone());
+        want(
+            &local,
+            Want::Capture {
+                machine: "m".into(),
+                point: "p1".into(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while local
+                .state()
+                .points
+                .get(&PointId::from("p1"))
+                .is_none_or(|point| point.taken.is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the capture is taken once the region is taken as gone");
+        let held: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
+                .unwrap();
+        assert!(
+            held["m"]["regions"].as_array().is_none_or(|regions| regions
+                .iter()
+                .all(|region| region["name"] != recorded_name.0)),
+            "the region never listed is dropped from the record: {held}"
+        );
+        second.stop.cancel();
+        second.working.await.unwrap().unwrap();
+        stop.cancel();
+        let _ = serving.await;
+        let _ = peer_serving.await;
+        answering.abort();
+        return;
+    }
     if let Took::StopListingFails = took {
         memory.0.lock().unwrap().listing = Listing::Fails;
         want(
@@ -771,7 +827,10 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         return;
     }
     match took {
-        Took::Capture | Took::CaptureListingFails | Took::StopListingFails => {
+        Took::Capture
+        | Took::CaptureListingFails
+        | Took::StopListingFails
+        | Took::CaptureRegionNeverListed => {
             want(
                 &local,
                 Want::Capture {
@@ -805,9 +864,10 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         loop {
             let state = local.state();
             let point = match took {
-                Took::Capture | Took::CaptureListingFails | Took::StopListingFails => {
-                    Some(PointId::from("p1"))
-                }
+                Took::Capture
+                | Took::CaptureListingFails
+                | Took::StopListingFails
+                | Took::CaptureRegionNeverListed => Some(PointId::from("p1")),
                 Took::Hibernation | Took::Move => {
                     state.machines[&MachineId::from("m")].from.clone()
                 }

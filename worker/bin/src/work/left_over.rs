@@ -496,7 +496,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 tracing::warn!(%id, region = %left.region, "a region left over is not removed while the host module does not say whose it is: tried again later: {why}");
                 return Removal::Kept;
             }
-            Listed::Its | Listed::Not => {}
+            Listed::Not => {
+                // Never removed by a name the listing does not show: a paged
+                // listing may miss a region while another is removed, and the
+                // name may be another machine's. Left out twice in a row, it
+                // is gone: what the entry stood for is given up or kept, and
+                // nothing is removed.
+                let key = (id.clone(), left.region.clone());
+                if lock(&self.left_unlisted).insert(key.clone()) {
+                    tracing::info!(%id, region = %left.region, "a region left over is not among those the host module listed: it is looked for again at the next sweep");
+                    return Removal::Kept;
+                }
+                lock(&self.left_unlisted).remove(&key);
+                tracing::info!(%id, region = %left.region, "a region left over was not listed twice in a row: it is gone, and the layers the entry stood for are given up or kept");
+                self.give_up_or_keep(id, left);
+                return Removal::Removed;
+            }
+            Listed::Its => {
+                lock(&self.left_unlisted).remove(&(id.clone(), left.region.clone()));
+            }
         }
         let bytes = self.parts.memory.held(&left.own).ok();
         match self.remove_counted(&left.region) {

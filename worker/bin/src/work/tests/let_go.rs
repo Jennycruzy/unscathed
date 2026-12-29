@@ -637,7 +637,8 @@ async fn the_reason_is_said_anew_and_a_machine_has_one_kept_entry() {
 }
 
 /// A region left over that is found gone already (removed by another path)
-/// still gives up the layers it lay on.
+/// still gives up the layers it lay on: once two listings in a row leave it
+/// out, as a paged listing may miss a region once.
 #[tokio::test]
 async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
     let alone = Alone::start();
@@ -649,6 +650,11 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
         .shared
         .leave_over(&id, &region, durable::Keeping::Synced);
     alone.memory.remove(&region.name).unwrap();
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        !alone.kept(&id).is_empty(),
+        "left out once, it is looked for again"
+    );
     alone.worker.shared.sweep_left_over();
     assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
     assert!(alone.kept(&id).is_empty());
@@ -748,6 +754,46 @@ async fn a_left_over_is_not_removed_while_the_listing_fails() {
             .contains_key(&region.name),
         "once the module lists it as the one kept, it is removed"
     );
+}
+
+/// A left-over whose region a listing leaves out, while another machine has
+/// that name, is never removed by the name: the sweep removes only what the
+/// listing shows as the one kept.
+#[tokio::test]
+async fn a_left_over_whose_region_a_listing_leaves_out_removes_nothing_by_its_name() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        // The listing leaves the name out (as a paged one may), while the
+        // module has a region of that name, another machine's.
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.remove(&region.name);
+        module.mapped.remove(&region.name);
+        module.unlisted.insert(region.name.clone());
+        module.regions.insert(
+            region.name.clone(),
+            (Vec::new(), MemoryLayerName::from("mch_x.18ed0001")),
+        );
+    }
+    alone.worker.shared.sweep_left_over();
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "nothing is removed by a name the listing does not show"
+    );
+    assert!(alone.kept(&id).is_empty(), "left out twice, the entry goes");
 }
 
 async fn left_over_named_another_s(by_next_attempt: bool) {
