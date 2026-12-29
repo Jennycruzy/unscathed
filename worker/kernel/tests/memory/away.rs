@@ -2815,6 +2815,7 @@ pub(crate) fn test_hooks() {
     hook("hold_writebacks");
     hook("hold_reads");
     hook("steer_slot");
+    hook("as_loaded_anew");
     hook("hold_listed");
     hook("vmalloc_heap");
     hook("probe_stack");

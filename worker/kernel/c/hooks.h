@@ -41,6 +41,11 @@ static inline void virtax_hold_write(void)
 {
 }
 
+static inline bool virtax_names_as_loaded_anew(void)
+{
+	return false;
+}
+
 static inline void virtax_hold_freeze_protect(void)
 {
 }
