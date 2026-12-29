@@ -731,6 +731,14 @@ impl Engine {
     /// write already (the layer says it is lost); it is carried on from what
     /// the pool has wherever it is opened next.
     fn served_no_longer(self: &Arc<Self>, layer: &LayerName, why: &str) {
+        #[cfg(feature = "testing")]
+        if self
+            .shared
+            .losses_untold
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         let slots: Vec<(VolumeName, Slot)> = self
             .volumes
             .lock()
@@ -794,18 +802,31 @@ impl Engine {
         let Some(live) = chain.live.as_ref().map(|live| live.name.clone()) else {
             return true;
         };
+        self.say_served_no_longer(volume, &live, layer, why);
+        true
+    }
+
+    /// Refuses `volume`, whose layer `layer` can go on here no more, on this
+    /// store from now on, as one whose store lost its newest writes is, and
+    /// tells the worker why: saying it again is harmless.
+    fn say_served_no_longer(
+        &self,
+        volume: &VolumeName,
+        live: &LayerName,
+        layer: &LayerName,
+        why: &str,
+    ) {
         tracing::error!(%volume, %layer, %why, "a volume is served here no longer: a layer of it can go on here no more");
         if let Some(identity) = self.shared.identity.get()
-            && let Err(error) = identity.refuse(volume, &live)
+            && let Err(error) = identity.refuse(volume, live)
         {
             tracing::error!(%volume, layer = %live, %error, "the store's identity did not keep the volume refused: it is refused while this server runs");
         }
         self.shared.tell(Told::Behind {
             volume: volume.clone(),
-            live,
+            live: live.clone(),
             why: Some(why.to_owned()),
         });
-        true
     }
 
     /// The layer the writes of `volume`, warm here, go to.
@@ -2080,6 +2101,15 @@ impl Engine {
             std::thread::sleep(long);
         });
         let _ = held.recv();
+    }
+
+    /// Tells nothing of a layer lost here while `untold`, for a test of
+    /// what else says it.
+    #[cfg(feature = "testing")]
+    pub fn leave_losses_untold(&self, untold: bool) {
+        self.shared
+            .losses_untold
+            .store(untold, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Holds every checkpoint's own turn while `held`, for a test that runs
@@ -4095,15 +4125,20 @@ impl Engine {
         // longer reads as written) can be frozen nowhere: at its machine's
         // removal it is given up as it is, as what the pool lacks of it was
         // lost with it. For anything else it stays refused, and held here.
-        if dropping == DropFor::Removal
-            && let Some(why) = self
-                .disk(volume)
-                .and_then(|disk| disk.chain().live.clone())
-                .and_then(|live| live.lost().map(str::to_owned))
+        if let Some((live, why)) = self
+            .disk(volume)
+            .and_then(|disk| disk.chain().live.clone())
+            .and_then(|live| live.lost().map(|why| (live.name.clone(), why.to_owned())))
         {
-            tracing::warn!(%volume, %why, "a volume whose live layer is lost here is dropped for its machine's removal: given up as it is, never frozen");
-            letting.end();
-            return self.give_up_volume(volume);
+            // Said by the drop itself, whatever it is for: a loss found while
+            // this drop held the volume's slot is told by nothing else once
+            // the slot is gone.
+            self.say_served_no_longer(volume, &live, &live, &why);
+            if dropping == DropFor::Removal {
+                tracing::warn!(%volume, %why, "a volume whose live layer is lost here is dropped for its machine's removal: given up as it is, never frozen");
+                letting.end();
+                return self.give_up_volume(volume);
+            }
         }
         if self
             .disk(volume)

@@ -2574,3 +2574,48 @@ fn a_volume_whose_live_layer_is_lost_is_let_go_at_its_machines_removal() {
     );
     let _ = engine.stop();
 }
+
+/// A layer lost while nothing else says it (as when a drop held the volume's
+/// slot until its disk was gone): the drop that finds it says it itself,
+/// whatever it is for. A drop for a stop is refused, and the worker is told
+/// the volume is served here no longer, and why.
+#[test]
+fn a_drop_that_finds_a_lost_layer_says_it_itself() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    reclaims(&root, true);
+    let FailedPart {
+        engine, disk, held, ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    engine.leave_losses_untold(true);
+    held.let_go();
+    let since = Instant::now();
+    while disk.read(0, &mut [0u8; 4096]).is_ok() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer is lost"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    reclaims(&root, false);
+    drop(disk);
+    let behind = |place: &Place| {
+        place.record.told().iter().any(|told| {
+            matches!(
+                told,
+                Told::Behind { volume, why: Some(why), .. }
+                    if volume.as_str() == "v" && why.contains("failed a sync")
+            )
+        })
+    };
+    assert!(!behind(&place), "nothing has said it yet");
+    assert!(
+        engine
+            .drop_volume_for(&VolumeName::from("v"), DropFor::Stop)
+            .is_err(),
+        "a drop for a stop is refused"
+    );
+    assert!(behind(&place), "the drop said it, with its why");
+    engine.leave_losses_untold(false);
+    let _ = engine.stop();
+}
