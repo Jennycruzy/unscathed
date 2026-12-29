@@ -126,6 +126,16 @@ pub(crate) struct State {
     pub flushes: AtomicU64,
     /// Flushes come in but are not answered while this is set.
     pub hold_flushes: AtomicBool,
+    /// The next I/O queue to be sent a write's data with a dozen writes
+    /// granted stops reading what it is sent, its admin and the other queues
+    /// answering on, until `release_stall`: a target that stops taking what
+    /// is sent on one connection.
+    pub stall_next_data: AtomicBool,
+    pub release_stall: AtomicBool,
+    /// Once the stalled queue is let go and its stream has ended: whether
+    /// every PDU on it after the stall was whole on its own (a stream cut
+    /// inside one is whole), or one ran on into another's bytes.
+    pub stalled_framed: Mutex<Option<bool>>,
     /// How long each Flush takes to be answered, in microseconds.
     pub flush_micros: AtomicU64,
     pub zeroes: AtomicU64,
@@ -171,6 +181,9 @@ impl Fake {
             too_large: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             hold_flushes: AtomicBool::new(false),
+            stall_next_data: AtomicBool::new(false),
+            release_stall: AtomicBool::new(false),
+            stalled_framed: Mutex::new(None),
             flush_micros: AtomicU64::new(0),
             zeroes: AtomicU64::new(0),
             admins: AtomicU64::new(0),
@@ -604,6 +617,36 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
         let mut common = [0u8; COMMON_HEADER];
         s.read_exact(&mut common)?;
         let header = Header::parse(&common).map_err(io::Error::other)?;
+        // Once a dozen writes are granted their data and wait for it: more than
+        // a connection's buffers hold, so a send into it is cut by its bound.
+        if header.kind == PduKind::H2cData
+            && pending.len() >= 12
+            && state.stall_next_data.swap(false, Ordering::SeqCst)
+        {
+            while !state.release_stall.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            // What came after, to its end: each PDU walked by its length.
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
+            let mut at = header.plen as usize - COMMON_HEADER;
+            let mut framed = true;
+            while at + COMMON_HEADER <= rest.len() {
+                let mut head = [0u8; COMMON_HEADER];
+                head.copy_from_slice(&rest[at..at + COMMON_HEADER]);
+                match Header::parse(&head) {
+                    Ok(next) if matches!(next.kind, PduKind::H2cData | PduKind::CapsuleCmd) => {
+                        at += next.plen as usize;
+                    }
+                    _ => {
+                        framed = false;
+                        break;
+                    }
+                }
+            }
+            *lock(&state.stalled_framed) = Some(framed);
+            return Ok(());
+        }
         let mut whole = common.to_vec();
         whole.resize(header.plen as usize, 0);
         s.read_exact(&mut whole[COMMON_HEADER..])?;

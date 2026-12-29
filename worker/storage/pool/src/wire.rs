@@ -119,9 +119,15 @@ impl Wire {
         }
     }
 
-    pub fn into_parts(self) -> Result<(TcpStream, IcResp), Fault> {
+    /// The stream and what the target said, for an I/O queue: its reads
+    /// wait as long as the target takes to answer, as the queue's reader
+    /// waits on answers. A send keeps `send` as its bound: a target that
+    /// stops taking what is sent ends the connection within the time the
+    /// volume allows an answer, as one that stops answering does.
+    pub fn into_parts(self, send: Duration) -> Result<(TcpStream, IcResp), Fault> {
         self.stream.set_read_timeout(None)?;
-        self.stream.set_write_timeout(None)?;
+        self.stream
+            .set_write_timeout(Some(send).filter(|send| !send.is_zero()))?;
         Ok((self.stream, self.ic))
     }
 }

@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::command::lock;
 use crate::fake::{Fake, NGUID, Options, SHIFT, Trouble};
 use crate::{Config, ConfigError, PoolError, PoolVolume, Target};
 
@@ -742,5 +743,121 @@ fn a_flush_after_a_write_answered_on_another_queue_of_its_session_sends_a_flush(
         } else {
             ""
         }
+    );
+}
+
+#[test]
+fn an_io_queue_keeps_the_volumes_time_for_a_send_and_waits_on_answers() {
+    let f = fake(Options::default(), 1);
+    let bound = Duration::from_secs(3);
+    let wire = crate::wire::Wire::open(f.paths[0], bound).expect("the connection opens");
+    let (stream, _) = wire.into_parts(bound).expect("its parts");
+    assert_eq!(
+        stream.write_timeout().expect("its send bound"),
+        Some(bound),
+        "a send waits no longer than the volume allows an answer"
+    );
+    assert_eq!(
+        stream.read_timeout().expect("its read bound"),
+        None,
+        "its reader waits as long as an answer takes"
+    );
+}
+
+#[test]
+fn reads_and_writes_go_on_while_one_queue_stops_taking_what_is_sent() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(1));
+    v.write(0, &pattern(9, 4096)).expect("writes");
+    f.state.stall_next_data.store(true, Ordering::SeqCst);
+    let (done, writes) = mpsc::channel();
+    for writer in 0..32u64 {
+        let (v, done) = (v.clone(), done.clone());
+        thread::spawn(move || {
+            for round in 0..2u64 {
+                let at = ((writer * 2 + round) % 15 + 1) << 20;
+                let _ = done.send(v.write(at, &pattern(writer * 2 + round, 1 << 20)));
+            }
+        });
+    }
+    drop(done);
+    // A read of what is not on this side, the first a guest asks, while the
+    // writes' data fills the stalled queue.
+    thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    let mut back = vec![0u8; 4096];
+    v.read(0, &mut back).expect("a read");
+    assert_eq!(back, pattern(9, 4096), "it reads what was written");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "it is answered within the volume's time and a little, not held by the stalled queue: {:?}",
+        start.elapsed()
+    );
+    let mut answered = 0;
+    while let Ok(write) = writes.recv_timeout(Duration::from_secs(10)) {
+        write.expect("each write is done, again elsewhere if its queue stalled");
+        answered += 1;
+    }
+    f.state.release_stall.store(true, Ordering::SeqCst);
+    assert!(
+        !f.state.stall_next_data.load(Ordering::SeqCst),
+        "a queue stopped taking what it was sent"
+    );
+    assert_eq!(answered, 64, "every write is answered");
+}
+
+/// A send the target stops taking is cut by its bound inside a PDU; the
+/// target reads again at once, as a slow one does, and other commands are
+/// sent on the same queue while its socket is not shut yet. None of them
+/// goes on the stream after the cut one: the target reads the stream to its
+/// end and finds no PDU that runs on into another's bytes.
+#[test]
+fn a_send_cut_by_its_bound_is_followed_by_nothing_on_its_stream() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(1));
+    v.hold_overdue(true);
+    // The target reads again just as the send is cut: room opens on the
+    // stream while its socket is not shut yet.
+    let state = Arc::clone(&f.state);
+    v.after_a_failed_send(Some(Box::new(move || {
+        state.release_stall.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(300));
+    })));
+    f.state.stall_next_data.store(true, Ordering::SeqCst);
+    for writer in 0..48u64 {
+        let v = v.clone();
+        thread::spawn(move || {
+            for round in 0..2u64 {
+                let at = ((writer * 2 + round) % 15 + 1) << 20;
+                let _ = v.write(at, &pattern(writer * 2 + round, 1 << 20));
+            }
+        });
+    }
+    // Small writes, each in its capsule, while the bursts fill the queue and
+    // its send is cut: some land on the cut one's queue in the window.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for small in 0..8u64 {
+        let (v, stop) = (v.clone(), Arc::clone(&stop));
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let _ = v.write(small << 12, &pattern(3, 4096));
+            }
+        });
+    }
+    let ended = until(Duration::from_secs(10), || {
+        lock(&f.state.stalled_framed).is_some()
+    });
+    stop.store(true, Ordering::SeqCst);
+    f.state.release_stall.store(true, Ordering::SeqCst);
+    v.hold_overdue(false);
+    v.after_a_failed_send(None);
+    assert!(
+        ended,
+        "a send is cut by its bound, and the stalled stream ends"
+    );
+    assert_eq!(
+        *lock(&f.state.stalled_framed),
+        Some(true),
+        "no PDU on the stream after the cut one runs into another's bytes"
     );
 }
