@@ -49,7 +49,6 @@ unsafe extern "C" {
         architecture: *const c_char,
         scratch: *const c_char,
         stall_millis: u64,
-        most_unpacked: u64,
         write: Write,
         context: *mut c_void,
         size: *mut u64,
@@ -265,7 +264,10 @@ pub(crate) enum Unpacked {
     AtMost(u64),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one call into the Go library"
+)]
 pub(crate) fn from_image(
     image: &str,
     digest: &str,
@@ -328,7 +330,10 @@ pub(crate) fn from_image(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one call into the Go library"
+)]
 pub(crate) fn files(
     image: &str,
     digest: &str,
@@ -337,7 +342,6 @@ pub(crate) fn files(
     architecture: Architecture,
     scratch: &std::path::Path,
     stall: std::time::Duration,
-    most: u64,
     sink: &mut dyn Sink,
 ) -> Outcome {
     let (username, password) = secret(credentials);
@@ -375,7 +379,6 @@ pub(crate) fn files(
                 architecture.as_ptr(),
                 scratch.as_ptr(),
                 millis(stall),
-                most.max(1),
                 write,
                 context,
                 &raw mut out.bytes,

@@ -382,7 +382,6 @@ pub fn convert(
 /// so a worker of one architecture makes a disk of the other. `scratch`, on
 /// the worker's disk, holds for the time of a layer a big file a layer above
 /// hides, and nothing after.
-#[allow(clippy::too_many_arguments)]
 pub fn convert_for(
     image: &ImageName,
     digest: &ImageDigest,
@@ -407,7 +406,7 @@ pub fn convert_for(
 /// As [`convert_for`], for a disk: its layers unpack, read, decompressed
 /// and held to their diff ids whether written or not, to at most `most`
 /// bytes in all, past which it fails, saying so.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the parts of one conversion")]
 pub(crate) fn convert_at_most(
     image: &ImageName,
     digest: &ImageDigest,
@@ -430,7 +429,7 @@ pub(crate) fn convert_at_most(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the parts of one conversion")]
 fn converted(
     image: &ImageName,
     digest: &ImageDigest,
