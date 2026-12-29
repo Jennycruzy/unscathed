@@ -223,7 +223,7 @@ fn ingress_settings(names: &Names) -> Settings {
         endpoint: None,
         single_node: None,
         owners: None,
-        single_node_ingress: false,
+        single_node_ingress: true,
     }
 }
 
