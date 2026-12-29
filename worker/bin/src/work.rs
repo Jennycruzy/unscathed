@@ -256,16 +256,6 @@ const VIEW_SAID_AFTER: Duration = Duration::from_secs(30);
 /// made shorter, when the worker's configuration does not say.
 const LONGEST: usize = 8;
 
-/// How long, and how many listings in a row, a recorded region the host
-/// module's listing leaves out holds up the work that needs it before it is
-/// taken as gone: a healthy host's paged listing misses a region only while
-/// another is removed, never three times over this long.
-#[cfg(not(test))]
-const UNLISTED_FOR: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const UNLISTED_FOR: Duration = Duration::from_millis(200);
-const UNLISTED_TIMES: u32 = 3;
-
 /// How long a machine whose layers could not be merged is left before the
 /// merge is tried again.
 const MERGE_AGAIN: Duration = Duration::from_secs(60);
@@ -1239,10 +1229,6 @@ struct Shared<C, P> {
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
-    /// Each recorded region a listing did not name, with how many listings
-    /// in a row left it out and when the first did: one left out of three
-    /// over [`UNLISTED_FOR`] is taken as gone ([`Hand::its_regions_listed`]).
-    unlisted: Mutex<BTreeMap<(MachineId, RegionName), (u32, Instant)>>,
     /// Each region left over that the last listing did not name: one the
     /// next listing leaves out too is taken as gone, never removed by name.
     left_unlisted: Mutex<BTreeSet<(MachineId, RegionName)>>,
@@ -4023,7 +4009,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
                 merge_failed: Mutex::default(),
-                unlisted: Mutex::default(),
                 left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
@@ -11823,31 +11808,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             !theirs
         });
-        let mut misses = lock(&self.shared.unlisted);
-        let recorded: BTreeSet<RegionName> = machine
+        // A region the listing leaves out is never dropped here: while the
+        // machine's vmm maps every recorded region, the module cannot have let
+        // one go, and a hold or a move that went on without it would leave a
+        // point or an arrival with a hole in its memory. The work fails, said,
+        // for as long as the listing leaves one out.
+        let waiting: Vec<String> = machine
             .regions
             .iter()
-            .map(|region| region.name.clone())
+            .filter(|region| !listed.contains_key(&region.name))
+            .map(|region| region.name.0.clone())
             .collect();
-        misses.retain(|(whose, region), _| whose != id || recorded.contains(region));
-        let mut waiting: Vec<String> = Vec::new();
-        machine.regions.retain(|region| {
-            let key = (id.clone(), region.name.clone());
-            if listed.contains_key(&region.name) {
-                misses.remove(&key);
-                return true;
-            }
-            let (times, since) = misses.entry(key.clone()).or_insert((0, Instant::now()));
-            *times += 1;
-            if *times >= UNLISTED_TIMES && since.elapsed() >= UNLISTED_FOR {
-                let times = *times;
-                tracing::warn!(%id, region = %region.name, times, "a region recorded for the machine has not been listed by the host module {times} times over {} s: it is taken as gone and dropped from the record", UNLISTED_FOR.as_secs());
-                misses.remove(&key);
-                return false;
-            }
-            waiting.push(region.name.0.clone());
-            true
-        });
         if !waiting.is_empty() {
             tracing::warn!(%id, regions = %waiting.join(", "), "the host module did not list these regions of the machine: nothing of them is acted on until it does");
             bail!("the host module does not yet say all of the machine's memory is its own");

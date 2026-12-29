@@ -534,11 +534,11 @@ async fn a_stop_whose_listing_fails_removes_none_of_its_regions_until_it_answers
     took_after_the_module_named_another_machine_s_region(Took::StopListingFails).await;
 }
 
-/// A hold waits on a recorded region the listing leaves out, but not for
-/// good: left out three times over UNLISTED_FOR, the region is taken as gone
-/// and dropped from the record, and the capture is taken without it.
+/// A capture of a running machine whose recorded region the listing leaves
+/// out, however long, is refused: never taken without that region, which
+/// the machine's vmm maps, and which a point without it would lack.
 #[tokio::test]
-async fn a_capture_waits_on_a_region_never_listed_only_so_long() {
+async fn a_capture_of_a_region_never_listed_is_refused_never_taken_without_it() {
     took_after_the_module_named_another_machine_s_region(Took::CaptureRegionNeverListed).await;
 }
 
@@ -722,26 +722,27 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
             },
         )
         .await;
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while local
+        // Past the three listings the bound once counted, whatever the
+        // passes' backoff.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(
+            local
                 .state()
                 .points
                 .get(&PointId::from("p1"))
-                .is_none_or(|point| point.taken.is_none())
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the capture is taken once the region is taken as gone");
+                .is_none_or(|point| point.taken.is_none()),
+            "no point is taken without the region the listing leaves out"
+        );
         let held: serde_json::Value =
             serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
                 .unwrap();
         assert!(
-            held["m"]["regions"].as_array().is_none_or(|regions| regions
-                .iter()
-                .all(|region| region["name"] != recorded_name.0)),
-            "the region never listed is dropped from the record: {held}"
+            held["m"]["regions"]
+                .as_array()
+                .is_some_and(|regions| regions
+                    .iter()
+                    .any(|region| region["name"] == recorded_name.0)),
+            "the region stays recorded: {held}"
         );
         second.stop.cancel();
         second.working.await.unwrap().unwrap();
