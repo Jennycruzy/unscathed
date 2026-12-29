@@ -148,8 +148,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 Ok(())
             }
-            Some(Placement::On { on: Some(on), .. }) => anyhow::bail!(
+            Some(Placement::On { on: Some(on), .. }) if on != node => anyhow::bail!(
                 "its move to {to} was agreed before it could be called off: it is on {on} now, and it is not started here"
+            ),
+            Some(Placement::On { on: Some(_), .. }) => anyhow::bail!(
+                "its disks are let go here for its move to {to}, which the cluster has not called off yet: it starts here once it has"
             ),
             Some(Placement::On { on: None, .. }) => {
                 anyhow::bail!("the cluster has it on no worker now: it is not started here")
