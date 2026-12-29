@@ -3823,8 +3823,11 @@ pub(super) fn copy_newest(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         let Some(copy) = held.copy.as_ref() else {
             return;
         };
-        // One the log has a newer checkpoint than: nothing to copy.
-        if copy.end != held.at {
+        // One the log has a newer checkpoint than: nothing to copy. On a
+        // store that keeps slot writes apart nothing waits on the copy (what
+        // is given back there lies below the newest slot), and its turns
+        // are kept for checkpoints of their own.
+        if copy.end != held.at || shared.pools.checkpoints_apart().is_some() {
             held.copy = None;
             return;
         }
@@ -4878,15 +4881,23 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     }
     let candidates: Vec<u32> = {
         let held = layer.checkpoints();
-        // Only once both slots hold a checkpoint, and only below where the
-        // older one begins, named by neither: an open that finds the newer
-        // slot not whole replays from the other, and finds every segment
-        // that replay reads.
-        let [Some(one), Some(other)] = &held.refs else {
-            return;
+        // On a store that keeps no time between slot writes: only once both
+        // slots hold a checkpoint, and only below where the older one begins,
+        // named by neither, so that an open that finds the newer slot not
+        // whole replays from the other and finds every segment that replay
+        // reads. On a store that keeps slot writes apart, the older slot
+        // trails by that time, and holding what lies between would hold the
+        // log over its bound: below the newest slot there, named by it.
+        let spaced = shared.pools.checkpoints_apart().is_some();
+        let slots: Vec<&Refs> = match (&held.refs, spaced) {
+            ([Some(one), Some(other)], false) => vec![one, other],
+            (refs, true) => match refs.iter().flatten().max_by_key(|refs| refs.at) {
+                Some(newest) => vec![newest],
+                None => return,
+            },
+            (_, false) => return,
         };
-        let slots = [one, other];
-        let older = one.at.min(other.at);
+        let older = slots.iter().map(|slot| slot.at).min().unwrap_or(0);
         let before = layer.store.ordinal(older);
         let before = layer
             .kept_from(before)
