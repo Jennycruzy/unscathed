@@ -2126,6 +2126,16 @@ impl Engine {
             .store(untold, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Holds, while `held`, every copy of the newest checkpoint into the
+    /// other slot, as a refused or failed write of it leaves it: for a test
+    /// of what the older slot's replay then finds.
+    #[cfg(feature = "testing")]
+    pub fn hold_copies(&self, held: bool) {
+        self.shared
+            .copies_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     /// Holds every checkpoint's own turn while `held`, for a test that runs
     /// one when it chooses with [`Engine::checkpoint_turn`].
     #[cfg(feature = "testing")]

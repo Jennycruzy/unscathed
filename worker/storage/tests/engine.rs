@@ -12206,6 +12206,19 @@ fn checkpointed(engine: &Engine, volume: &VolumeName) {
 /// memory, appending and not, and on the file pool.
 #[test]
 fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
+    older_slot_replays_whole(false);
+}
+
+/// As above, the newest checkpoint never copied into the other slot (that
+/// write refused or failed, as at a full pool), so the older slot stays a
+/// checkpoint behind the newer when what it freed is given back: the open
+/// from the older slot still finds every segment its replay reads.
+#[test]
+fn the_older_slot_a_checkpoint_behind_replays_whole_after_a_give_back() {
+    older_slot_replays_whole(true);
+}
+
+fn older_slot_replays_whole(copies_held: bool) {
     const WRITE: usize = 120 * 1024;
     for pool in ["file", "plain", "appending"] {
         let (place, objects) = match pool {
@@ -12228,6 +12241,7 @@ fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
             .put("v", size, &[], Some("v-0"), Some("worker-0"));
         let mut model = Model::new(size);
         let engine = place.worker("worker-0");
+        engine.hold_copies(copies_held);
         engine.hold_checkpoints(true);
         let disk = engine.warm(&volume).expect("warm");
         // Two writes fill a segment of 256 KiB; four, past a checkpoint's

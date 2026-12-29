@@ -3812,6 +3812,13 @@ pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: 
 /// no new place. Asked at every checkpoint turn and while the push waits for
 /// a segment.
 pub(super) fn copy_newest(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    #[cfg(feature = "testing")]
+    if shared
+        .copies_held
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     {
         let log = layer.log();
         if log.phase != Phase::Live || log.dropped || log.released {
