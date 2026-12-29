@@ -527,6 +527,13 @@ async fn a_capture_whose_listing_fails_at_its_hold_freezes_nothing() {
     took_after_the_module_named_another_machine_s_region(Took::CaptureListingFails).await;
 }
 
+/// A stop whose listing fails removes none of the machine's regions: whose
+/// they are cannot be told; once the module lists them, they go.
+#[tokio::test]
+async fn a_stop_whose_listing_fails_removes_none_of_its_regions_until_it_answers() {
+    took_after_the_module_named_another_machine_s_region(Took::StopListingFails).await;
+}
+
 /// What is asked of m after the restart: each takes a point of its memory.
 #[derive(Debug, Clone, Copy)]
 enum Took {
@@ -534,6 +541,7 @@ enum Took {
     Hibernation,
     Move,
     CaptureListingFails,
+    StopListingFails,
 }
 
 async fn took_after_the_module_named_another_machine_s_region(took: Took) {
@@ -657,9 +665,10 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
     };
     let theirs = MemoryLayerName::from("other.5");
     let under_theirs = MemoryLayerName::from("other-base");
-    {
-        // Loaded anew: m's region is made again under a fresh name, and the
-        // name recorded for it is another machine's region now.
+    // Loaded anew: m's region is made again under a fresh name, and the name
+    // recorded for it is another machine's region now. A stop's case keeps
+    // m's region under its name: what it shows is the listing's failure.
+    if !matches!(took, Took::StopListingFails) {
         let mut module = memory.0.lock().unwrap();
         let mine = module.regions.remove(&recorded_name).expect("m's region");
         module.regions.insert(RegionName::from("region-9"), mine);
@@ -686,6 +695,48 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         &memory,
         &processes,
     );
+    if let Took::StopListingFails = took {
+        memory.0.lock().unwrap().listing = Listing::Fails;
+        want(
+            &local,
+            Want::Want {
+                machine: "m".into(),
+                phase: Phase::Stopped,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            memory
+                .0
+                .lock()
+                .unwrap()
+                .regions
+                .contains_key(&recorded_name),
+            "none of m's regions is removed while the listing fails"
+        );
+        memory.0.lock().unwrap().listing = Listing::Lists;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while memory
+                .0
+                .lock()
+                .unwrap()
+                .regions
+                .contains_key(&recorded_name)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("once the module answers, m's region is removed");
+        second.stop.cancel();
+        second.working.await.unwrap().unwrap();
+        stop.cancel();
+        let _ = serving.await;
+        let _ = peer_serving.await;
+        answering.abort();
+        return;
+    }
     if let Took::CaptureListingFails = took {
         memory.0.lock().unwrap().listing = Listing::Fails;
         let frozen_before = memory.0.lock().unwrap().regions.clone();
@@ -720,7 +771,7 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         return;
     }
     match took {
-        Took::Capture | Took::CaptureListingFails => {
+        Took::Capture | Took::CaptureListingFails | Took::StopListingFails => {
             want(
                 &local,
                 Want::Capture {
@@ -754,7 +805,9 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         loop {
             let state = local.state();
             let point = match took {
-                Took::Capture | Took::CaptureListingFails => Some(PointId::from("p1")),
+                Took::Capture | Took::CaptureListingFails | Took::StopListingFails => {
+                    Some(PointId::from("p1"))
+                }
                 Took::Hibernation | Took::Move => {
                     state.machines[&MachineId::from("m")].from.clone()
                 }

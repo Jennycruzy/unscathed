@@ -669,6 +669,87 @@ async fn a_next_attempt_removes_nothing_of_another_machine_s_region_its_left_ove
     left_over_named_another_s(true).await;
 }
 
+/// As above with the other machine's region not mapped yet, as one being
+/// received or just made is: the next attempt removes nothing of it.
+#[tokio::test]
+async fn a_next_attempt_removes_nothing_of_another_machine_s_region_not_mapped_yet() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.remove(&region.name);
+        module.mapped.remove(&region.name);
+        module.regions.insert(
+            region.name.clone(),
+            (Vec::new(), MemoryLayerName::from("mch_x.18ed0001")),
+        );
+    }
+    alone
+        .worker
+        .shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect("not held up by another machine's region");
+    assert!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "the other machine's region is not removed"
+    );
+    assert!(alone.kept(&id).is_empty(), "the entry goes");
+}
+
+/// A listing that fails removes nothing of a region left over: whose it is
+/// cannot be told, and it is tried again at a later sweep.
+#[tokio::test]
+async fn a_left_over_is_not_removed_while_the_listing_fails() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    alone.memory.0.lock().unwrap().listing = super::Listing::Fails;
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "nothing is removed while the listing fails"
+    );
+    assert!(
+        !alone.kept(&id).is_empty(),
+        "the entry stays, to be tried again"
+    );
+    alone.memory.0.lock().unwrap().listing = super::Listing::Lists;
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        !alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&region.name),
+        "once the module lists it as the one kept, it is removed"
+    );
+}
+
 async fn left_over_named_another_s(by_next_attempt: bool) {
     let alone = Alone::start();
     let id = MachineId::from("mch_p");

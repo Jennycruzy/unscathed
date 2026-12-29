@@ -147,6 +147,14 @@ impl Forgets {
 /// next sweep tries them again.
 const REFUSED: &str = "their forget was refused or failed, and is tried again";
 
+/// Whose a region a left-over entry names is, as the host module lists it.
+enum Listed {
+    Its,
+    Another,
+    Not,
+    Unknown(String),
+}
+
 /// What became of one region left over when it was asked to go: removed,
 /// its layers given up or kept for its machine; still mapped; or not removed.
 enum Removal {
@@ -478,10 +486,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // with the entry's own layer, or in the machine's memory: after the
         // module was loaded anew, the name may be another machine's region,
         // which is never removed for this entry. Then the region kept is gone.
-        if self.named_for_another(id, left) {
-            tracing::warn!(%id, region = %left.region, "a region left over is not the host module's any more, and its name is another region's now: that region is not removed; the layers the entry stood for are given up or kept");
-            self.give_up_or_keep(id, left);
-            return Removal::Removed;
+        match self.listed_as(id, left) {
+            Listed::Another => {
+                tracing::warn!(%id, region = %left.region, "a region left over is not the host module's any more, and its name is another region's now: that region is not removed; the layers the entry stood for are given up or kept");
+                self.give_up_or_keep(id, left);
+                return Removal::Removed;
+            }
+            Listed::Unknown(why) => {
+                tracing::warn!(%id, region = %left.region, "a region left over is not removed while the host module does not say whose it is: tried again later: {why}");
+                return Removal::Kept;
+            }
+            Listed::Its | Listed::Not => {}
         }
         let bytes = self.parts.memory.held(&left.own).ok();
         match self.remove_counted(&left.region) {
@@ -503,20 +518,26 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Whether the host module lists the region `left` names as another
-    /// region than the one kept: with an own layer not the entry's, in a
-    /// memory not machine `id`'s. A module that cannot list, or a name it
-    /// does not list, says no: a name not listed is removed as missing.
-    fn named_for_another(&self, id: &MachineId, left: &LeftOver) -> bool {
-        let Ok(Some(listed)) = self.parts.memory.regions() else {
-            return false;
+    /// Whose the region `left` names is, as the host module lists it now:
+    /// another region than the one kept (an own layer not the entry's, in a
+    /// memory not machine `id`'s), the one kept, or none; unknown while the
+    /// module cannot list or its listing fails, when nothing is removed.
+    fn listed_as(&self, id: &MachineId, left: &LeftOver) -> Listed {
+        let listed = match self.parts.memory.regions() {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return Listed::Unknown(String::from("it cannot list its regions")),
+            Err(error) => return Listed::Unknown(format!("{error:#}")),
         };
         let memory = super::memory_name(id);
-        listed.iter().any(|listed| {
-            listed.name == left.region
-                && listed.own != left.own
-                && listed.memory.as_deref() != Some(memory.as_str())
-        })
+        match listed.iter().find(|listed| listed.name == left.region) {
+            None => Listed::Not,
+            Some(listed)
+                if listed.own != left.own && listed.memory.as_deref() != Some(memory.as_str()) =>
+            {
+                Listed::Another
+            }
+            Some(_) => Listed::Its,
+        }
     }
 
     /// Takes `entry` of machine `id` out of the file, once what it stood for
