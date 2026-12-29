@@ -2126,10 +2126,13 @@ impl Vm {
         // each page put back costs the machine's first write to it a flush
         // of its processors' TLBs through the host's own hypervisor, more
         // than the read it saves (refill::puts_back_after_a_save).
-        if let Some(refill) = &self.refill
-            && refill::puts_back_after_a_save()
-        {
-            refill.due();
+        // A start's pass the capture's hold cut is not taken up after it
+        // there either: it would put back after the capture all the same.
+        if let Some(refill) = &self.refill {
+            match refill::puts_back_after_a_save() {
+                true => refill.due(),
+                false => refill.not_due(),
+            }
         }
         // A state taken while the machine is held still carries its clocks as
         // they were at the hold, not as they ran on since: so a machine paused

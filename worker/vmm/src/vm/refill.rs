@@ -195,6 +195,14 @@ impl Refill {
         self.shared.changed.notify_all();
     }
 
+    /// Nothing is put back until the refill is due again: a pass the hold
+    /// cut (a start's, before its first capture) is not taken up after it.
+    pub fn not_due(&self) {
+        let mut state = self.shared.state();
+        state.due = false;
+        state.epoch += 1;
+    }
+
     /// Holds the refill: returns once no call of it is under way, cutting
     /// the one under way short (it is kicked as a processor is). Nothing is
     /// put back again until [`Refill::run`].
