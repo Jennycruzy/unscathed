@@ -141,6 +141,7 @@ int virtax_file_page(struct file *file, u64 index, struct page *page);
 int virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole);
 bool virtax_fail_look(void);
 struct file *virtax_file_open_away(const char *path, u64 *size);
+bool virtax_file_in_memory(struct file *file);
 int virtax_file_write_at(struct file *file, u64 index, struct page *page);
 int virtax_file_read_at(struct file *file, u64 index, struct page *page);
 int virtax_file_write_run(struct file *file, u64 first, struct page **pages, u32 count);

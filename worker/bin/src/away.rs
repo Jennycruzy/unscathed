@@ -382,7 +382,7 @@ pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
             Some(&HostFile::from(put_away.file.clone())),
             Some(Bytes(keep)),
         )
-        .map_err(|error| anyhow::anyhow!("the host module does not put memory away: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("the host module does not put memory away: {error}"))??;
     tracing::info!(
         file = %put_away.file.display(),
         keep,
