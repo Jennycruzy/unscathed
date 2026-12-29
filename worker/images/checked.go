@@ -140,11 +140,13 @@ func (r *checkedReader) Close() (err error) {
 	return nil
 }
 
-// extracted is the files of `img` as one tar, as merged gives them,
+// extracted is the files of `img` as one tar, as merged gives them (a
+// file a layer above hides is kept, past what is held in memory, in
+// `scratch`, on the worker's disk),
 // with each layer checked against its config's diff id, and its layers'
 // unpacking ended past `most` bytes in all (none when 0). What is wrong is
 // known only once the tar has been read to its end: see ended.
-func extracted(img v1.Image, most int64) (io.ReadCloser, *checks, error) {
+func extracted(img v1.Image, most int64, scratch string) (io.ReadCloser, *checks, error) {
 	file, err := img.ConfigFile()
 	if err != nil {
 		return nil, nil, err
@@ -165,7 +167,7 @@ func extracted(img v1.Image, most int64) (io.ReadCloser, *checks, error) {
 		}
 		checked[at] = &checkedLayer{Layer: layer, at: at, diffID: diffIDs[at], checks: found}
 	}
-	return merged(&checkedImage{Image: img, layers: checked}), found, nil
+	return merged(&checkedImage{Image: img, layers: checked}, scratch), found, nil
 }
 
 // ended reads `from`, a tar that has been read up to its end, to the end of

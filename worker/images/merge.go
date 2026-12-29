@@ -32,15 +32,15 @@ const (
 // kept as their layer has them (owner, mode, times, links) and written as
 // PAX, a file that replaces a directory hiding what was below in it, and the
 // tar ended before a failure to read a layer is told on the stream.
-func merged(img v1.Image) io.ReadCloser {
+func merged(img v1.Image, scratch string) io.ReadCloser {
 	r, w := io.Pipe()
 	go func() {
-		w.CloseWithError(merge(img, w))
+		w.CloseWithError(merge(img, w, scratch))
 	}()
 	return r
 }
 
-func merge(img v1.Image, w io.Writer) error {
+func merge(img v1.Image, w io.Writer, scratch string) error {
 	out := tar.NewWriter(w)
 	defer out.Close()
 	layers, err := img.Layers()
@@ -61,7 +61,7 @@ func merge(img v1.Image, w io.Writer) error {
 		// What this layer makes opaque hides only the layers below it: kept
 		// aside until the whole layer is read.
 		opaquedHere := map[string]bool{}
-		hidden := &hiddenFiles{byName: map[string]*hiddenFile{}}
+		hidden := &hiddenFiles{byName: map[string]*hiddenFile{}, scratch: scratch}
 		defer hidden.forget()
 		files := tar.NewReader(from)
 		for {
@@ -199,7 +199,9 @@ func isFile(header *tar.Header) bool {
 // A file of the layer being read whose name a layer above took: kept until
 // the layer ends, in case a hard link of the layer names it under a name
 // that stays. Its bytes are in memory while small, else in a file of its own
-// under the system's temporary directory, removed when the layer is read.
+// in the scratch directory the worker gives, on its disk: removed from it at
+// once (nothing is left there, whatever becomes of the conversion), and
+// closed when the layer is read.
 type hiddenFile struct {
 	header    tar.Header
 	small     []byte
@@ -214,6 +216,7 @@ var hiddenInMemory int64 = 16 << 20
 type hiddenFiles struct {
 	byName   map[string]*hiddenFile
 	inMemory int64
+	scratch  string
 }
 
 func (h *hiddenFiles) keep(header *tar.Header, from io.Reader) error {
@@ -227,7 +230,10 @@ func (h *hiddenFiles) keep(header *tar.Header, from io.Reader) error {
 		kept.small = b.Bytes()
 		h.inMemory += header.Size
 	default:
-		big, err := os.CreateTemp("", "virtax-hidden-*")
+		if h.scratch == "" {
+			return oursf("a file a layer above hides is too big to keep in memory, and no scratch directory is given")
+		}
+		big, err := os.CreateTemp(h.scratch, "virtax-hidden-*")
 		if err != nil {
 			return fmt.Errorf("keeping a file a layer above hides: %w", err)
 		}

@@ -31,6 +31,7 @@ unsafe extern "C" {
         password: *const c_char,
         reach: *const c_char,
         architecture: *const c_char,
+        scratch: *const c_char,
         stall_millis: u64,
         most_unpacked: u64,
         write: Write,
@@ -46,6 +47,7 @@ unsafe extern "C" {
         password: *const c_char,
         reach: *const c_char,
         architecture: *const c_char,
+        scratch: *const c_char,
         stall_millis: u64,
         write: Write,
         context: *mut c_void,
@@ -262,12 +264,14 @@ pub(crate) enum Unpacked {
     AtMost(u64),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn from_image(
     image: &str,
     digest: &str,
     credentials: Option<&Credentials>,
     reach: &str,
     architecture: Architecture,
+    scratch: &std::path::Path,
     bounds: Bounds,
     sink: &mut dyn Sink,
 ) -> Outcome {
@@ -278,13 +282,23 @@ pub(crate) fn from_image(
         Unpacked::AtMost(most) => most.max(1),
     };
     let (username, password) = secret(credentials);
-    let [image, digest, username, password, reach, architecture] = match words([
+    let scratch = scratch.to_string_lossy();
+    let [
+        image,
+        digest,
+        username,
+        password,
+        reach,
+        architecture,
+        scratch,
+    ] = match words([
         ("the image's name", image),
         ("the image's digest", digest),
         ("the registry's user name", username),
         ("the registry's password", password),
         ("the reach", reach),
         ("the architecture", architecture.oci()),
+        ("the scratch directory", &scratch),
     ]) {
         Ok(words) => words,
         Err(reason) => return Outcome::Unusable(reason),
@@ -300,6 +314,7 @@ pub(crate) fn from_image(
                 password.as_ptr(),
                 reach.as_ptr(),
                 architecture.as_ptr(),
+                scratch.as_ptr(),
                 millis(stall),
                 most,
                 write,
@@ -312,23 +327,35 @@ pub(crate) fn from_image(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn files(
     image: &str,
     digest: &str,
     credentials: Option<&Credentials>,
     reach: &str,
     architecture: Architecture,
+    scratch: &std::path::Path,
     stall: std::time::Duration,
     sink: &mut dyn Sink,
 ) -> Outcome {
     let (username, password) = secret(credentials);
-    let [image, digest, username, password, reach, architecture] = match words([
+    let scratch = scratch.to_string_lossy();
+    let [
+        image,
+        digest,
+        username,
+        password,
+        reach,
+        architecture,
+        scratch,
+    ] = match words([
         ("the image's name", image),
         ("the image's digest", digest),
         ("the registry's user name", username),
         ("the registry's password", password),
         ("the reach", reach),
         ("the architecture", architecture.oci()),
+        ("the scratch directory", &scratch),
     ]) {
         Ok(words) => words,
         Err(reason) => return Outcome::Unusable(reason),
@@ -344,6 +371,7 @@ pub(crate) fn files(
                 password.as_ptr(),
                 reach.as_ptr(),
                 architecture.as_ptr(),
+                scratch.as_ptr(),
                 millis(stall),
                 write,
                 context,

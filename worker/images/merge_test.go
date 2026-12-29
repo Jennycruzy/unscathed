@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func files(t *testing.T, layers ...v1.Layer) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	from, found, err := extracted(img, 0)
+	from, found, err := extracted(img, 0, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +176,7 @@ func TestWithNoOpaqueDirectoryTheTarIsMutateExtractsByteForByte(t *testing.T) {
 	}
 	images = append(images, crafted)
 	for at, img := range images {
-		ours, err := io.ReadAll(merged(img))
+		ours, err := io.ReadAll(merged(img, t.TempDir()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -250,4 +251,43 @@ func TestAHiddenFilePastTheMemoryBoundKeepsItsContentToo(t *testing.T) {
 		entry{name: "bin/b", link: "bin/a"})
 	above := layerOf(t, entry{name: "bin/.wh.a"})
 	same(t, files(t, below, above), map[string]string{"bin": "/", "bin/b": "a tool of many bytes"})
+}
+
+// A conversion that fails half way, past a big hidden file kept in the
+// scratch directory, leaves nothing there: a kept file is removed from it
+// the moment it is made.
+func TestAConversionThatFailsHalfWayLeavesNothingInTheScratchDirectory(t *testing.T) {
+	was := hiddenInMemory
+	hiddenInMemory = 4
+	defer func() { hiddenInMemory = was }()
+	broken, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("this is no tar")), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	below := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "a tool of many bytes"},
+		entry{name: "bin/b", link: "bin/a"})
+	above := layerOf(t, entry{name: "bin/.wh.a"})
+	img, err := mutate.AppendLayers(empty.Image, broken, below, above)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	from, _, err := extracted(img, 0, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(from)
+	from.Close()
+	if err == nil {
+		t.Fatal("a layer that is no tar fails the conversion")
+	}
+	left, err := os.ReadDir(scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("the scratch directory keeps %d entries after the failure", len(left))
+	}
 }
