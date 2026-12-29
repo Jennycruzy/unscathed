@@ -358,18 +358,48 @@ pub fn refuse_an_older_module(abi: Option<u32>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a worker says at its start of a keep that leaves the host too
+/// little ([`too_little_left`]), its memory counted as the kernel's MemTotal,
+/// in the installer's words and figures: what the host needs rounded up, the
+/// keep it may have rounded down. None for a keep that leaves enough.
+pub fn too_little_said(put_away: &PutAway, memory: u64) -> Option<String> {
+    let keep = put_away.keep?.0;
+    let (_, least) = too_little_left(put_away, memory)?;
+    Some(format!(
+        "[own] put_away.keep is {} on a host with {} of memory, which leaves the host less than the {} it needs for itself (2 GiB, or a sixteenth of its memory where that is more): give it a keep of at most {}, or leave keep unset; the worker starts all the same",
+        in_gib(keep, Round::Near),
+        in_gib(memory, Round::Near),
+        in_gib(least, Round::Up),
+        in_gib(memory.saturating_sub(least), Round::Down)
+    ))
+}
+
+/// Which way a figure in GiB is taken to a tenth.
+#[derive(Debug, Clone, Copy)]
+enum Round {
+    Near,
+    Up,
+    Down,
+}
+
+/// `bytes` in GiB to a tenth, as the installer says them: "6.3 GiB", and
+/// "96 GiB" for a whole number.
+fn in_gib(bytes: u64, round: Round) -> String {
+    let (scaled, gib) = (u128::from(bytes) * 10, u128::from(GIB));
+    let tenths = match round {
+        Round::Near => (scaled + gib / 2) / gib,
+        Round::Up => scaled.div_ceil(gib),
+        Round::Down => scaled / gib,
+    };
+    match tenths % 10 {
+        0 => format!("{} GiB", tenths / 10),
+        tenth => format!("{}.{tenth} GiB", tenths / 10),
+    }
+}
+
 pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
-    if let Some((left, least)) = too_little_left(put_away, memory) {
-        tracing::warn!(
-            keep = put_away.keep.map(|keep| keep.0),
-            memory,
-            left,
-            least,
-            "[own] put_away's keep leaves the host {} GiB of its {} GiB, less than the {} GiB it should keep for itself (the larger of 2 GiB and a sixteenth of its memory): the host's kernel may end a vmm, or more, once the module holds that much; the worker starts all the same",
-            crate::fits::gib(left),
-            crate::fits::gib(memory),
-            crate::fits::gib(least)
-        );
+    if let Some(said) = too_little_said(put_away, memory) {
+        tracing::warn!("{said}");
     }
     refuse_in_memory(&put_away.file)?;
     refuse_an_older_module(
@@ -539,6 +569,22 @@ mod tests {
             too_little_left(&put_away(None), 4 * GIB),
             None,
             "reckoned, not set"
+        );
+    }
+
+    /// The worker says it in the installer's words and figures.
+    #[test]
+    fn a_keep_that_leaves_too_little_is_said_as_the_installer_says_it() {
+        let put_away = PutAway {
+            file: "/var/lib/virtax/put-away".into(),
+            size: Size(8 * GIB),
+            keep: Some(Size(96 * GIB)),
+        };
+        assert_eq!(
+            too_little_said(&put_away, 100 * GIB).as_deref(),
+            Some(
+                "[own] put_away.keep is 96 GiB on a host with 100 GiB of memory, which leaves the host less than the 6.3 GiB it needs for itself (2 GiB, or a sixteenth of its memory where that is more): give it a keep of at most 93.7 GiB, or leave keep unset; the worker starts all the same"
+            )
         );
     }
 
