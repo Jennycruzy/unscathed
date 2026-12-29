@@ -32,6 +32,12 @@ pub struct Settings {
     /// machines send what is for a port the ingress node has on the host's
     /// public address into that node's namespace, as a caller from outside.
     pub single_node: Option<std::path::PathBuf>,
+    /// Where the last owner of each address this worker saw is kept, so that
+    /// a change of owner while the program was not running is seen at its
+    /// next start, as one while it runs is: the host kernel's tracking of
+    /// the old owner's connections outlives the program. None keeps them in
+    /// memory alone.
+    pub owners: Option<std::path::PathBuf>,
 }
 
 /// This host as one of a fabric's tunnel endpoints: the address the fabric

@@ -105,6 +105,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -292,6 +293,7 @@ fn a_single_node_refuses_a_range_whose_answers_leave_from_the_worker() {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: Some(PathBuf::from("/nowhere/single-node")),
+        owners: None,
     });
     assert!(
         matches!(opened, Err(Error::AnsweredFromOnASingleNode)),
@@ -321,6 +323,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             largest_segments: Vec::new(),
             endpoint: None,
             single_node: None,
+            owners: None,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -6363,5 +6366,48 @@ ip -n {m} route replace default via 10.64.0.1",
             "while the host tracks it, a new listener at the address hears the outside"
         );
         assert!(!forgotten, "once forgotten, it hears nothing more");
+    });
+}
+
+/// The last owner of each address outlives the program: a change of owner
+/// while it was not running is seen at its next start, and the host's
+/// tracking of the old owner's connections goes with it then, as within one
+/// run.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_another_machine_has_after_a_restart_takes_the_hosts_tracking_with_it() {
+    if cannot_track() {
+        return;
+    }
+    let kept = tempfile::tempdir().expect("a directory");
+    let owners = kept.path().join("owners");
+    isolated("tracking-restart", |settings| {
+        let settings = Settings {
+            owners: Some(owners.clone()),
+            ..settings
+        };
+        let address = Ipv4Addr::new(10, 0, 5, 7);
+        let lo = system::index("lo").expect("lo");
+        Netlink::open()
+            .expect("a netlink socket")
+            .add_address(lo, address)
+            .expect("the machine's address here");
+        {
+            let mut network = Network::open(settings.clone()).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            tracked_from(address, Ipv4Addr::LOCALHOST);
+            assert!(tracks(address), "machine-a's connection is tracked");
+        }
+        // The program started again: machine-b has the address now.
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !tracks(address),
+            "machine-a's tracking goes once machine-b has its address, across the restart"
+        );
     });
 }

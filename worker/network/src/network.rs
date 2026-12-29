@@ -353,6 +353,60 @@ pub struct FoundTap {
 /// over `before`: those that no longer have a net in the routes, and those
 /// whose net now belongs to another machine. An owner nobody named is
 /// never taken for a change.
+/// The last owner of each address, as a program before kept them at `path`:
+/// none when nothing was kept (a first start), and what of it reads when part
+/// does not.
+fn owners_kept(path: &std::path::Path) -> HashMap<Ipv4Addr, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (address, owner) = line.split_once(' ')?;
+            Some((address.parse().ok()?, owner.to_owned()))
+        })
+        .filter(|(_, owner): &(Ipv4Addr, String)| !owner.is_empty())
+        .collect()
+}
+
+/// Keeps `owners` at `path` whole: written aside, then put in its place.
+fn keep_owners(path: &std::path::Path, owners: &HashMap<Ipv4Addr, String>) -> std::io::Result<()> {
+    let mut lines: Vec<String> = owners
+        .iter()
+        .map(|(address, owner)| format!("{address} {owner}\n"))
+        .collect();
+    lines.sort();
+    let aside = path.with_extension("new");
+    std::fs::write(&aside, lines.concat())?;
+    std::fs::rename(&aside, path)
+}
+
+#[cfg(test)]
+mod owners_kept_tests {
+    use super::*;
+
+    /// What a program keeps of the last owners is read back whole at the
+    /// next start; a file not there, or a line that does not read, gives
+    /// what of it reads.
+    #[test]
+    fn the_last_owners_kept_are_read_back_at_the_next_start() {
+        let kept = tempfile::tempdir().expect("a directory");
+        let path = kept.path().join("owners");
+        assert!(owners_kept(&path).is_empty(), "a first start");
+        let owners = HashMap::from([
+            (Ipv4Addr::new(10, 64, 0, 6), String::from("machine-a")),
+            (Ipv4Addr::new(10, 64, 0, 7), String::from("machine-b")),
+        ]);
+        keep_owners(&path, &owners).expect("kept");
+        assert_eq!(owners_kept(&path), owners);
+        std::fs::write(&path, "10.64.0.6 machine-a\nnot a line\n10.64.0.9 \n").expect("written");
+        assert_eq!(
+            owners_kept(&path),
+            HashMap::from([(Ipv4Addr::new(10, 64, 0, 6), String::from("machine-a"))])
+        );
+    }
+}
+
 pub(crate) fn no_longer_theirs(
     before: &HashMap<Ipv4Addr, String>,
     routes: &[NetRoute],
@@ -478,6 +532,11 @@ impl Network {
             "the host's own addresses are kept from the machines before any program is attached"
         );
         let watch = Watch::start(Arc::clone(&nodes), changes);
+        let last_owners = settings
+            .owners
+            .as_deref()
+            .map(owners_kept)
+            .unwrap_or_default();
         let mut network = Self {
             _held: held,
             ebpf,
@@ -493,7 +552,7 @@ impl Network {
             names_swept: false,
             settings,
             owners: HashMap::new(),
-            last_owners: HashMap::new(),
+            last_owners,
             tracking_to_forget: BTreeSet::new(),
             tracking_swept: false,
             to_forget: Arc::default(),
@@ -1734,8 +1793,18 @@ impl Network {
                 info!(addresses = ?anew, gone, "the own openings of machines whose addresses another machine has now are forgotten");
             }
         }
+        let mut changed = false;
         for (address, owner) in &self.owners {
-            self.last_owners.insert(*address, owner.clone());
+            if self.last_owners.get(address) != Some(owner) {
+                self.last_owners.insert(*address, owner.clone());
+                changed = true;
+            }
+        }
+        if changed
+            && let Some(path) = &self.settings.owners
+            && let Err(error) = keep_owners(path, &self.last_owners)
+        {
+            warn!(path = %path.display(), error = %error, "the last owner of each address is not kept for the next start: a change of owner while the program is not running would not be seen then");
         }
         bring(&mut self.ebpf, names::EGRESS, &egresses, entries::always)?;
         bring(&mut self.ebpf, names::HOSTS, &hosts, entries::always)?;

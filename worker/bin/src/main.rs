@@ -821,6 +821,7 @@ fn network(
         largest_segments: Vec::new(),
         endpoint: endpoint.map(fabric_endpoint).transpose()?,
         single_node: flags.single_node_pins.clone(),
+        owners: Some(flags.held.with_file_name("owners")),
     })?)
 }
 

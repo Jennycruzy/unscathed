@@ -181,6 +181,7 @@ pub fn settings(
         largest_segments: segments,
         endpoint: None,
         single_node: None,
+        owners: None,
     })
 }
 

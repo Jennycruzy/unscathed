@@ -200,6 +200,7 @@ fn worker_settings(names: &Names) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: Some(names.host_pins.clone()),
+        owners: None,
     }
 }
 
@@ -220,6 +221,7 @@ fn ingress_settings(names: &Names) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
     }
 }
 

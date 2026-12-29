@@ -129,6 +129,7 @@ fn worker_settings(pins: PathBuf) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
     }
 }
 

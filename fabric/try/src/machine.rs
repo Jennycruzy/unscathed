@@ -173,6 +173,7 @@ fn main() -> anyhow::Result<()> {
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
         single_node: None,
+        owners: None,
         endpoint: Some(Endpoint {
             address: args.endpoint,
             router: virtax_fabric_maps::router_address(args.endpoint.octets()),
