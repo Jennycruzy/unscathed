@@ -925,7 +925,11 @@ impl Network {
             mtu: self.settings.mtu,
             servers: u8::try_from(self.settings.name_servers.len())
                 .map_err(|_| Error::NameServers(self.settings.name_servers.len()))?,
-            flags: 0,
+            flags: if self.settings.single_node_ingress {
+                maps::flags::SINGLE_NODE
+            } else {
+                0
+            },
             name_servers,
         };
         let failed = |source| Error::Map {
@@ -2141,6 +2145,44 @@ impl Network {
                 }),
         );
         Ok(Connections { public, outside })
+    }
+
+    /// Whether the routes last applied still give a public port to `flow`'s
+    /// machine at its port and transport: a public flow kept from before is
+    /// that machine's only while so. None applied yet gives none.
+    pub fn publishes(&self, flow: &crate::Flow) -> bool {
+        self.published.as_ref().is_some_and(|published| {
+            published.contains(&maps::Published {
+                machine: flow.machine.octets(),
+                machine_port: flow.machine_port.to_be_bytes(),
+                protocol: entries::protocol(flow.transport),
+                _pad: 0,
+            })
+        })
+    }
+
+    /// Whether the routes last applied still have the public port `public`
+    /// point at `flow`'s machine at its port and transport: a kept public
+    /// flow's answers leave under that port only while so. None known yet
+    /// gives none.
+    pub fn points(&self, flow: &crate::Flow, public: std::net::SocketAddrV4) -> bool {
+        self.pointed.as_ref().is_some_and(|pointed| {
+            pointed.contains(&maps::Pointed {
+                machine: flow.machine.octets(),
+                public: public.ip().octets(),
+                machine_port: flow.machine_port.to_be_bytes(),
+                public_port: public.port().to_be_bytes(),
+                protocol: entries::protocol(flow.transport),
+                _pad: [0; 3],
+            })
+        })
+    }
+
+    /// The machine whose address `address` is, as the routes last applied
+    /// say: once it is, nothing the forgetting of an address that left its
+    /// machine does takes what is carried for it.
+    pub fn owner_of(&self, address: Ipv4Addr) -> Option<&str> {
+        self.owners.get(&address).map(String::as_str)
     }
 
     pub fn carry(&mut self, connections: &Connections, left_behind: Duration) -> Result<(), Error> {

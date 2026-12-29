@@ -429,6 +429,7 @@ fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        single_node_ingress: false,
     })
     .expect("the network opens");
     Arc::new(Mutex::new(network))
