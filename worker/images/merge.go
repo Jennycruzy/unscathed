@@ -62,6 +62,9 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 		// aside until the whole layer is read.
 		opaquedHere := map[string]bool{}
 		hidden := &hiddenFiles{byName: map[string]*hiddenFile{}, scratch: scratch}
+		// The names this layer took: a second entry of one is no other
+		// name's content.
+		takenHere := map[string]bool{}
 		defer hidden.forget()
 		files := tar.NewReader(from)
 		for {
@@ -105,8 +108,10 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 			if above || under(taken, name) || within(opaqued, name) {
 				// A file hidden by a layer above may still be this layer's
 				// content of another name of it, a hard link that stays:
-				// kept until the layer is read.
-				if !removed && isFile(header) {
+				// kept until the layer is read. Not one this layer gave
+				// twice: the name keeps its first entry, and a link to it
+				// is a link to that.
+				if !removed && isFile(header) && !takenHere[name] {
 					if err := hidden.keep(header, files); err != nil {
 						return err
 					}
@@ -114,6 +119,7 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 				continue
 			}
 			taken[name] = removed || header.Typeflag != tar.TypeDir
+			takenHere[name] = true
 			if removed {
 				continue
 			}
@@ -220,6 +226,11 @@ type hiddenFiles struct {
 }
 
 func (h *hiddenFiles) keep(header *tar.Header, from io.Reader) error {
+	// The first entry of a name is the one kept, as the first is the one a
+	// merge writes.
+	if h.byName[header.Name] != nil {
+		return nil
+	}
 	kept := &hiddenFile{header: *header}
 	switch {
 	case header.Size <= hiddenInMemory-h.inMemory:
@@ -243,9 +254,6 @@ func (h *hiddenFiles) keep(header *tar.Header, from io.Reader) error {
 			return err
 		}
 		kept.big = big
-	}
-	if earlier := h.byName[header.Name]; earlier != nil && earlier.big != nil {
-		earlier.big.Close()
 	}
 	h.byName[header.Name] = kept
 	return nil

@@ -309,3 +309,14 @@ func TestAServicesFilesPastTheirMostAreRefusedSayingSo(t *testing.T) {
 		t.Errorf("an image past its most is refused saying so: %v", err)
 	}
 }
+
+// A name a layer gives twice (an appended tar) keeps its first entry, and a
+// link of that layer to the name is a link to that one, so the two agree;
+// and so do they when a layer above hides the name.
+func TestANameGivenTwiceInALayerAndALinkToItAgree(t *testing.T) {
+	twice := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "first"},
+		entry{name: "bin/a", text: "second"}, entry{name: "bin/b", link: "bin/a"})
+	same(t, files(t, twice), map[string]string{"bin": "/", "bin/a": "first", "bin/b": "-> bin/a"})
+	above := layerOf(t, entry{name: "bin/.wh.a"})
+	same(t, files(t, twice, above), map[string]string{"bin": "/", "bin/b": "first"})
+}
