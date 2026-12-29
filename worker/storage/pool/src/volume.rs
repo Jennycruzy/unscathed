@@ -319,6 +319,10 @@ pub(crate) struct Shared {
     /// a send that the target does not take holds it.
     #[cfg(test)]
     pub drain_held: AtomicBool,
+    /// Run once, by a test, in a drain that passed a Flush over, between its
+    /// placing and its putting that Flush back.
+    #[cfg(test)]
+    pub before_put_back: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     refusing_said: AtomicBool,
     log_refused: AtomicBool,
 }
@@ -396,6 +400,8 @@ impl Shared {
             drains: Wake::default(),
             #[cfg(test)]
             drain_held: AtomicBool::new(false),
+            #[cfg(test)]
+            before_put_back: Mutex::new(None),
             paths,
             refusing_said: AtomicBool::new(false),
             log_refused: AtomicBool::new(false),
@@ -502,9 +508,34 @@ impl Shared {
                 }
             }
         }
-        let mut backlog = lock(&self.backlog);
-        for (class, command) in passed.into_iter().rev() {
-            backlog.push_front(class, command);
+        if passed.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let pause = lock(&self.before_put_back).take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        // Back first in the backlog while the volume is open. Closing, they
+        // are failed as Closed: a close sets `closing` before its own drain
+        // takes this lock, so it either finds them there or they are failed
+        // here, and none is left unanswered.
+        let closed: Vec<Command> = {
+            let mut backlog = lock(&self.backlog);
+            match self.is_closing() {
+                true => passed.into_iter().map(|(_, command)| command).collect(),
+                false => {
+                    for (class, command) in passed.into_iter().rev() {
+                        backlog.push_front(class, command);
+                    }
+                    Vec::new()
+                }
+            }
+        };
+        for command in closed {
+            self.fail(command, PoolError::Closed);
         }
     }
 

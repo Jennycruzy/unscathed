@@ -797,3 +797,36 @@ fn a_command_without_an_answer_is_given_up_while_placing_is_held() {
         .expect("given up after the timeout, not held by the placing")
         .expect("the second try answers");
 }
+
+/// A flush passed over, its controller's path silent, while the volume is
+/// closed under the drain that holds it: it is answered as Closed, at once,
+/// never left waiting.
+#[test]
+fn a_flush_passed_over_while_the_volume_closes_is_answered_closed() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    for at in 0..8u64 {
+        v.write(at << 20, &pattern(at + 1, 4096)).expect("writes");
+    }
+    lock(&f.state.silent_paths).insert(0);
+    assert!(v.kill_connection(0) && v.kill_connection(1));
+    let (passed, held) = mpsc::channel();
+    v.before_put_back(Box::new(move || {
+        let _ = passed.send(());
+        thread::sleep(Duration::from_millis(300));
+    }));
+    let flusher = v.clone();
+    let (done, flushed) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(flusher.flush());
+    });
+    held.recv_timeout(Duration::from_secs(5))
+        .expect("the flush is passed over");
+    v.close_for_a_test();
+    let answer = flushed.recv_timeout(Duration::from_secs(1));
+    lock(&f.state.silent_paths).clear();
+    assert!(
+        matches!(answer, Ok(Err(PoolError::Closed))),
+        "answered as Closed within a second: {answer:?}"
+    );
+}

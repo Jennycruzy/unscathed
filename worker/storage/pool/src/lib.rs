@@ -395,6 +395,19 @@ impl PoolVolume {
             .store(held, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Runs `pause` once, for a test, in a drain that passed a Flush over,
+    /// before it is put back.
+    #[cfg(test)]
+    fn before_put_back(&self, pause: Box<dyn FnOnce() + Send>) {
+        *crate::command::lock(&self.shared().before_put_back) = Some(pause);
+    }
+
+    /// Closes the volume, for a test, as its last handle going does.
+    #[cfg(test)]
+    fn close_for_a_test(&self) {
+        self.shared().close();
+    }
+
     #[cfg(test)]
     fn connections_up(&self) -> usize {
         self.shared().lanes_up()
