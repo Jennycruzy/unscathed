@@ -227,6 +227,12 @@ pub struct Network {
     /// of the first's own openings, their count or its refusal; one that
     /// comes back as the same machine's (a wake) keeps them.
     last_owners: HashMap<Ipv4Addr, String>,
+    /// The addresses whose host's connection tracking is still to be
+    /// forgotten: their nets are not written until it is.
+    tracking_to_forget: BTreeSet<Ipv4Addr>,
+    /// Whether the host's tracking of the machines this program does not
+    /// name has been swept once, as the maps' own connections are.
+    tracking_swept: bool,
     /// The addresses that left their machine, whose connections are still to
     /// be forgotten: walked by the worker outside the network's lock.
     to_forget: Arc<Mutex<Marks>>,
@@ -476,6 +482,8 @@ impl Network {
             settings,
             owners: HashMap::new(),
             last_owners: HashMap::new(),
+            tracking_to_forget: BTreeSet::new(),
+            tracking_swept: false,
             to_forget: Arc::default(),
             swept: false,
             may_sweep: false,
@@ -1630,6 +1638,7 @@ impl Network {
             .chain(routes.services.iter().copied())
             .map(|address| (address.octets(), 1))
             .collect();
+        self.forget_the_hosts_tracking(&routes.nets, &mut nets);
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
         let own: Vec<NetRoute> = routes
             .nets
@@ -1963,6 +1972,68 @@ impl Network {
     /// be forgotten, as a set the caller takes without the network's lock.
     pub fn to_forget(&self) -> Arc<Mutex<Marks>> {
         Arc::clone(&self.to_forget)
+    }
+
+    /// Before the nets are written: the host kernel's tracking of each address
+    /// another machine has now (than the one this worker saw last) is
+    /// forgotten, so that nothing the outside still sends to the old owner,
+    /// and nothing the new one sends in a connection the old one opened,
+    /// passes once the new owner's net is there. A move and a hibernation
+    /// keep it: the address stays its machine's. Once after the program
+    /// starts, as the maps' own connections are swept, the tracking of every
+    /// address of the machines' block no net names is forgotten too. An
+    /// address whose tracking cannot be forgotten has its net left out of
+    /// `nets`, said loudly, and is tried again at the next pass.
+    fn forget_the_hosts_tracking(
+        &mut self,
+        routes: &[NetRoute],
+        nets: &mut HashMap<Address, maps::Net>,
+    ) {
+        let owned: HashMap<Ipv4Addr, &str> = routes
+            .iter()
+            .filter(|net| net.scope == Scope::Cluster && !net.owner.is_empty())
+            .map(|net| (net.address, net.owner.as_str()))
+            .collect();
+        for (address, owner) in &owned {
+            if self
+                .last_owners
+                .get(address)
+                .is_some_and(|last| last != owner)
+            {
+                self.tracking_to_forget.insert(*address);
+            }
+        }
+        let sweep = self.may_sweep && !self.tracking_swept;
+        if self.tracking_to_forget.is_empty() && !sweep {
+            return;
+        }
+        let block = self.settings.addresses;
+        let gateway = self.settings.gateway;
+        let to_forget = &self.tracking_to_forget;
+        let forgotten = crate::conntrack::forget(|address| {
+            to_forget.contains(&address)
+                || (sweep
+                    && block.contains(address)
+                    && address != gateway
+                    && !owned.contains_key(&address))
+        });
+        match forgotten {
+            Ok(forgotten) => {
+                if forgotten > 0 || !self.tracking_to_forget.is_empty() {
+                    info!(addresses = ?self.tracking_to_forget, swept = sweep, forgotten, "the host's tracking of the connections of addresses another machine has now is forgotten");
+                }
+                self.tracking_to_forget.clear();
+                if sweep {
+                    self.tracking_swept = true;
+                }
+            }
+            Err(error) => {
+                for address in &self.tracking_to_forget {
+                    nets.remove(&address.octets());
+                }
+                error!(error = %error, addresses = ?self.tracking_to_forget, "the host's tracking of the connections of addresses another machine has now cannot be forgotten: their nets are not written, so nothing reaches their new machines, and it is tried again at the next pass");
+            }
+        }
     }
 
     /// Forgets one connection the programs keep, `key` of the map `map`,

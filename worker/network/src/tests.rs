@@ -6152,3 +6152,216 @@ fn a_copy_arriving_from_a_point_takes_no_connection_from_the_machine_it_was_capt
         );
     });
 }
+
+/// Makes this namespace's kernel track the connections it opens, as the
+/// masquerade to the outside has it do on a worker's host, and opens one
+/// from `from`:5555 to `to`:7000 over UDP.
+fn tracked_from(from: Ipv4Addr, to: Ipv4Addr) {
+    sh("nft -f - <<'EOF'
+table ip vx-tracking {
+	chain out {
+		type filter hook output priority 0; policy accept;
+		ct state new counter
+	}
+}
+EOF");
+    let socket = std::net::UdpSocket::bind((from, 5555)).expect("bound at the address");
+    socket.send_to(b"once", (to, 7000)).expect("sent");
+}
+
+/// Whether the host's kernel cannot be asked of its tracking over netlink,
+/// said as the test's skip: a kernel without nf_conntrack_netlink refuses
+/// every such request.
+fn cannot_track() -> bool {
+    let cannot = !crate::conntrack::answers();
+    if cannot {
+        eprintln!(
+            "skipped: the kernel answers no connection tracking over netlink (nf_conntrack_netlink is not there)"
+        );
+    }
+    cannot
+}
+
+/// Whether the host's kernel tracks a connection of `address`.
+fn tracks(address: Ipv4Addr) -> bool {
+    crate::conntrack::tracked()
+        .expect("the host's tracking reads")
+        .iter()
+        .any(|(source, destination)| *source == address || *destination == address)
+}
+
+fn owned_by(owner: &str, address: Ipv4Addr) -> Routes {
+    Routes {
+        nets: vec![NetRoute {
+            scope: crate::Scope::Cluster,
+            owner: owner.to_owned(),
+            name: String::from("eth0"),
+            address,
+            network: NetworkId::new("network-a"),
+            place: Place::On { worker: OTHER },
+            egress: Egress::Everything,
+            at: Position(5),
+        }],
+        hosts: vec![HostRoute {
+            address: OTHER,
+            underlay: OTHER,
+            kind: HostKind::Worker,
+        }],
+        ..routes_with_no_nets()
+    }
+}
+
+fn routes_with_no_nets() -> Routes {
+    Routes {
+        nets: Vec::new(),
+        hosts: vec![HostRoute {
+            address: OTHER,
+            underlay: OTHER,
+            kind: HostKind::Worker,
+        }],
+        services: Vec::new(),
+        nodes: Vec::new(),
+        replies: Vec::new(),
+        public: Vec::new(),
+        ..Routes::default()
+    }
+}
+
+/// When an address another machine has now, the host's own tracking of the
+/// old one's connections goes with it, before the new owner's net is
+/// written: nothing the outside still sends to the old owner reaches the new
+/// one. A machine that leaves the routes and comes back the same machine (a
+/// hibernation, a move) keeps it, and so does another address.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_another_machine_has_now_takes_the_hosts_tracking_of_its_connections_with_it() {
+    if cannot_track() {
+        return;
+    }
+    isolated("tracking-owner", |settings| {
+        let address = Ipv4Addr::new(10, 0, 5, 6);
+        let lo = system::index("lo").expect("lo");
+        Netlink::open()
+            .expect("a netlink socket")
+            .add_address(lo, address)
+            .expect("the machine's address here");
+        let mut network = Network::open(settings).expect("the network opens");
+        tracked_from(address, Ipv4Addr::LOCALHOST);
+        tracked_from(THIS, Ipv4Addr::LOCALHOST);
+        assert!(tracks(address), "the machine's connection is tracked");
+        network
+            .apply(&owned_by("machine-a", address))
+            .expect("applied");
+        assert!(tracks(address), "its own machine keeps it");
+        network.apply(&routes_with_no_nets()).expect("applied");
+        network
+            .apply(&owned_by("machine-a", address))
+            .expect("applied");
+        assert!(
+            tracks(address),
+            "a machine that left the routes and came back keeps it"
+        );
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !tracks(address),
+            "another machine has the address: the old one's tracking is gone"
+        );
+        assert!(tracks(THIS), "another address keeps its own");
+    });
+}
+
+/// What the outside still sends to an address whose tracking is gone comes
+/// to nothing there: a machine listening at the address from then on, as a
+/// new owner would, receives none of it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn once_the_hosts_tracking_of_an_address_is_forgotten_the_outside_s_answers_reach_it_no_more() {
+    if Named::cannot_be_made() || cannot_track() {
+        return;
+    }
+    let out = Named::new("vx-track-o");
+    let host = Named::new("vx-track-w");
+    let machine = Named::new("vx-track-m");
+    let card = Outside {
+        card: "card".parse().expect("a card's name"),
+        source_ports: None,
+        public: Vec::new(),
+        public_ports: Vec::new(),
+        kept_for_boot: kept_for_boot(),
+    };
+    sh(&format!(
+        "ip -n {h} link add card type veth peer name cable netns {o}
+ip -n {h} link add mach type veth peer name eth0 netns {m}
+ip netns exec {h} sysctl -qw net.ipv4.ip_forward=1
+ip -n {h} addr add 198.51.100.1/24 dev card
+ip -n {h} link set card up
+ip -n {h} addr add 10.64.0.1/24 dev mach
+ip -n {h} link set mach up
+ip -n {o} addr replace 198.51.100.2/24 dev cable
+ip -n {o} link set cable up
+ip -n {m} addr replace 10.64.0.6/24 dev eth0
+ip -n {m} link set eth0 up
+ip -n {m} route replace default via 10.64.0.1",
+        h = host.0,
+        o = out.0,
+        m = machine.0
+    ));
+    let machine_address = Ipv4Addr::new(10, 64, 0, 6);
+    host.within(|| {
+        crate::outside::keep(&card).expect("the worker's table");
+        crate::outside::translate([machine_address]).expect("the machine's net");
+    });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let outside = out.within(|| std::net::UdpSocket::bind((CALLER, 7000)).expect("bound"));
+        let stop = &stop;
+        scope.spawn(move || {
+            let mut buffer = [0_u8; 16];
+            outside
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("a timeout");
+            let Ok((_, caller)) = outside.recv_from(&mut buffer) else {
+                return;
+            };
+            let began = std::time::Instant::now();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                && began.elapsed() < Duration::from_secs(30)
+            {
+                let _ = outside.send_to(b"answer", caller);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let heard = |forget: bool| {
+            machine.within(|| {
+                let first = std::net::UdpSocket::bind((machine_address, 5555)).expect("bound");
+                first.send_to(b"once", (CALLER, 7000)).expect("sent");
+                first
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("a timeout");
+                let mut buffer = [0_u8; 16];
+                first.recv(&mut buffer).expect("the outside answers it");
+                drop(first);
+                if forget {
+                    host.within(|| {
+                        crate::conntrack::forget(|address| address == machine_address)
+                            .expect("forgotten")
+                    });
+                }
+                let next = std::net::UdpSocket::bind((machine_address, 5555)).expect("bound again");
+                next.set_read_timeout(Some(Duration::from_secs(1)))
+                    .expect("a timeout");
+                next.recv(&mut buffer).is_ok()
+            })
+        };
+        let kept = heard(false);
+        let forgotten = heard(true);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            kept,
+            "while the host tracks it, a new listener at the address hears the outside"
+        );
+        assert!(!forgotten, "once forgotten, it hears nothing more");
+    });
+}
