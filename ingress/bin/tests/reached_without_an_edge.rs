@@ -129,12 +129,14 @@ fn worker_settings(pins: PathBuf) -> Settings {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
         single_node_ingress: false,
     }
 }
 
 fn worker_routes() -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![NetRoute {
             scope: Scope::Cluster,
             address: MACHINE,

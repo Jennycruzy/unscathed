@@ -182,6 +182,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        owners: None,
         single_node_ingress: false,
     })
 }
@@ -232,6 +233,7 @@ fn egress(leave: &Leave) -> anyhow::Result<Egress> {
 
 fn routes(host: &Host) -> anyhow::Result<Routes> {
     Ok(Routes {
+        held: Vec::new(),
         nets: host
             .nets
             .iter()
