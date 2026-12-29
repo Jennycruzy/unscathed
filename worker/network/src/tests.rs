@@ -6542,6 +6542,23 @@ fn a_change_of_owner_whose_forget_failed_is_seen_again_after_a_restart() {
             "the change is seen again: machine-b's net stays out until the forget goes through"
         );
         crate::conntrack::REFUSED.set(false);
+        // Where the kernel answers, the next pass forgets, writes the net, and
+        // only then keeps the new owner in the file.
+        if crate::conntrack::answers() {
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                written(&mut network),
+                "the forget went through: machine-b's net"
+            );
+            assert!(
+                std::fs::read_to_string(&owners)
+                    .expect("the file")
+                    .contains(&format!("{address} machine-b")),
+                "the file names machine-b now"
+            );
+        }
     });
 }
 
