@@ -242,6 +242,15 @@ pub fn fourteenth_number(rules: u32) -> bool {
     rules >= FOURTEENTH
 }
 
+/// The fifteenth rules: placement counts the memory a point captured of a
+/// hibernated machine carries under the machine made from it.
+pub const FIFTEENTH: u32 = 15;
+
+/// Whether `state` applies changes by the fifteenth rules or newer.
+pub fn fifteenth(state: &crate::state::State) -> bool {
+    crate::rules_of(state) >= FIFTEENTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {
