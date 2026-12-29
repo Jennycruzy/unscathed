@@ -155,3 +155,60 @@ fn a_control_node_whose_build_the_raise_forgot_has_it_again_once_it_says_it() {
     assert_eq!(kept(&state, "ctl-1").as_deref(), Some("b15"));
     assert_eq!(said(&state, "ctl-1").map(|said| said.to), Some(15));
 }
+
+/// The ids of `names`, as the cluster's raft membership has them.
+fn membership(names: &[&str]) -> std::collections::BTreeSet<u64> {
+    names
+        .iter()
+        .map(|name| crate::raft::id(&crate::NodeName::from(String::from(*name))))
+        .collect()
+}
+
+/// A control node that runs, and so is in the cluster's raft membership,
+/// but that the raising leader's configuration does not name yet (one file
+/// given it before another): the leader names it all the same, so the raise
+/// to the fifteenth rules counts its build and keeps it; only the build
+/// left behind, of a name in no membership, is forgotten.
+#[test]
+fn a_control_node_in_the_membership_that_the_leader_s_configuration_lacks_keeps_its_build() {
+    let mut state = left_behind_at_the_fourteenth();
+    let controls = crate::rules::controls_at_the_raise(
+        &state,
+        &[String::from("ctl-0")],
+        &membership(&["ctl-0", "ctl-1", "w1"]),
+    );
+    assert_eq!(controls, [String::from("ctl-0"), String::from("ctl-1")]);
+    let named: Vec<&str> = controls.iter().map(String::as_str).collect();
+    assert!(matches!(
+        apply(&mut state, raise(15, &named)),
+        Outcome::Done(_)
+    ));
+    assert_eq!(kept(&state, "ctl-1").as_deref(), Some("b15"));
+    assert_eq!(said(&state, "ctl-1").map(|said| said.to), Some(15));
+    assert_eq!(
+        kept(&state, "ing-1"),
+        None,
+        "the build left behind is forgotten"
+    );
+}
+
+/// Such a control node of a build that applies no newer rules holds the
+/// raise to the fifteenth back, as a configured one does: the leader waits
+/// for it rather than raise past a node that cannot follow.
+#[test]
+fn a_control_node_in_the_membership_of_an_old_build_holds_the_raise_to_the_fifteenth_back() {
+    let mut state = left_behind_at_the_fourteenth();
+    apply(&mut state, built("ctl-1", "b14", 14));
+    let controls = crate::rules::controls_at_the_raise(
+        &state,
+        &[String::from("ctl-0")],
+        &membership(&["ctl-0", "ctl-1"]),
+    );
+    assert_eq!(
+        crate::rules::raise(&state, &controls).map(|raise| raise.waits_for),
+        Some(vec![crate::rules::Waiting {
+            node: String::from("ctl-1"),
+            applies: Some(proto::Applies { from: 5, to: 14 }),
+        }])
+    );
+}

@@ -303,6 +303,27 @@ fn left(state: &State, controls: &[String], node: &String) -> bool {
     state.table::<Members>().get(node).is_none() && !controls.contains(node)
 }
 
+/// The control nodes a leader judges and names a raise by: those its
+/// configuration names, `configured`, and every node whose build the record
+/// keeps as a control node's and that is in the cluster's raft membership,
+/// `in_membership` (the nodes' ids, [`crate::raft::id`]). A control node one
+/// configuration names before another's does, and which runs, is so never
+/// taken for a build left behind: its build is counted, and kept.
+pub fn controls_at_the_raise(
+    state: &State,
+    configured: &[String],
+    in_membership: &std::collections::BTreeSet<u64>,
+) -> Vec<String> {
+    let mut controls = configured.to_vec();
+    for known in state.table::<ControlBuilds>().in_order() {
+        let id = crate::raft::id(&crate::NodeName::from(known.node.clone()));
+        if in_membership.contains(&id) && !controls.contains(&known.node) {
+            controls.push(known.node.clone());
+        }
+    }
+    controls
+}
+
 /// The builds the record keeps of names that are neither members nor one of
 /// `controls`, the control nodes a leader's configuration names: by name,
 /// with the build. The raise to the fifteenth rules does not count them, and
