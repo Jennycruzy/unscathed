@@ -26,6 +26,17 @@ worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
 *) echo "no host id is known for $host" >&2; exit 2 ;;
 esac
 
+# What reaches the pool comes from the environment, and goes on to the
+# worker: none of a pool is named here. A run without it says what to set and
+# does nothing.
+for name in VIRTAX_TRY_POOL_ADDR VIRTAX_TRY_POOL_SUBSYSTEM VIRTAX_TRY_POOL_HOST_NQN; do
+    if [ -z "${!name:-}" ]; then
+        echo "set VIRTAX_TRY_POOL_ADDR (the pool's first address), VIRTAX_TRY_POOL_SUBSYSTEM and VIRTAX_TRY_POOL_HOST_NQN: $name is not set" >&2
+        exit 2
+    fi
+done
+pool="VIRTAX_TRY_POOL_ADDR='$VIRTAX_TRY_POOL_ADDR' VIRTAX_TRY_POOL_SUBSYSTEM='$VIRTAX_TRY_POOL_SUBSYSTEM' VIRTAX_TRY_POOL_HOST_NQN='$VIRTAX_TRY_POOL_HOST_NQN'"
+
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
 test=$(cargo test --release --package virtax-storage --test engine --no-run --message-format=json |
@@ -60,7 +71,7 @@ since=\$(date '+%Y-%m-%d %H:%M:%S')
 insmod $work/virtax_host.ko
 echo "virtax-try: loaded: \$(grep '^virtax_host ' /proc/modules)"
 cd $work
-VIRTAX_ENGINE_HOST_ID=$host_id VIRTAX_ENGINE_LOCAL=$work/local VIRTAX_ENGINE_OVER_THE_LIMIT=$over_the_limit \
+$pool VIRTAX_ENGINE_HOST_ID=$host_id VIRTAX_ENGINE_LOCAL=$work/local VIRTAX_ENGINE_OVER_THE_LIMIT=$over_the_limit \
     VIRTAX_ENGINE_CONNECTIONS=\${VIRTAX_ENGINE_CONNECTIONS:-8} \
     ./virtax-engine-try --ignored --nocapture --exact bring_on_the_pool
 echo "virtax-try: done"

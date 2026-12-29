@@ -23,9 +23,6 @@ use clap::{Parser, Subcommand};
 use controller::{Controller, Identity};
 use device::{Device, Options};
 
-const SUBNQN: &str = "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block";
-const HOSTNQN: &str = "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB";
-
 /// The only volumes this tool reads, by the names the storage servers give
 /// them: any other name is refused, and any other namespace is identified
 /// once, to compare its NGUID, and never read.
@@ -43,14 +40,20 @@ worker that reaches the pool, then `segments`, `map`, `where` and `read` work on
 anywhere, without the pool."
 )]
 struct Cli {
-    #[arg(long, default_value = "10.248.213.180")]
-    addr: Ipv4Addr,
+    #[arg(
+        long,
+        help = "the pool's first address; else VIRTAX_TRY_POOL_ADDR (for dump, headers and identify)"
+    )]
+    addr: Option<Ipv4Addr>,
     #[arg(long, default_value_t = 4420)]
     port: u16,
-    #[arg(long, default_value = SUBNQN)]
-    subnqn: String,
-    #[arg(long, default_value = HOSTNQN)]
-    hostnqn: String,
+    #[arg(
+        long,
+        help = "the pool's subsystem NQN; else VIRTAX_TRY_POOL_SUBSYSTEM"
+    )]
+    subnqn: Option<String>,
+    #[arg(long, help = "this worker's host NQN; else VIRTAX_TRY_POOL_HOST_NQN")]
+    hostnqn: Option<String>,
     #[arg(
         long,
         help = "the host id of the worker this runs on, as its storage server's configuration says"
@@ -188,9 +191,38 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+/// `given`, else the variable `name`, else a failure that says how to give
+/// it: nothing of a pool is known to this tool without being told.
+fn given_or(given: Option<&str>, flag: &str, name: &str) -> Result<String> {
+    match given {
+        Some(given) => Ok(given.to_owned()),
+        None => std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .with_context(|| {
+                format!("give {flag} or set {name}: this tool knows no pool of its own")
+            }),
+    }
+}
+
 impl Cli {
-    fn target(&self) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(self.addr, self.port))
+    fn addr(&self) -> Result<Ipv4Addr> {
+        let addr = self.addr.map(|addr| addr.to_string());
+        let addr = given_or(addr.as_deref(), "--addr", "VIRTAX_TRY_POOL_ADDR")?;
+        addr.parse()
+            .with_context(|| format!("{addr} is no IPv4 address for --addr"))
+    }
+
+    fn subnqn(&self) -> Result<String> {
+        given_or(
+            self.subnqn.as_deref(),
+            "--subnqn",
+            "VIRTAX_TRY_POOL_SUBSYSTEM",
+        )
+    }
+
+    fn target(&self) -> Result<SocketAddr> {
+        Ok(SocketAddr::V4(SocketAddrV4::new(self.addr()?, self.port)))
     }
 
     fn identity(&self) -> Result<Identity> {
@@ -199,7 +231,11 @@ impl Cli {
             .as_deref()
             .context("--hostid is needed to reach the pool")?;
         Ok(Identity {
-            hostnqn: self.hostnqn.clone(),
+            hostnqn: given_or(
+                self.hostnqn.as_deref(),
+                "--hostnqn",
+                "VIRTAX_TRY_POOL_HOST_NQN",
+            )?,
             hostid: uuid(hostid)?,
         })
     }
@@ -225,10 +261,11 @@ fn ana_state(code: u8) -> &'static str {
 
 fn identify(cli: &Cli, paths: u8) -> Result<()> {
     let identity = cli.identity()?;
+    let (first, subnqn) = (cli.addr()?, cli.subnqn()?);
     for i in 0..paths {
-        let addr = Ipv4Addr::from(u32::from(cli.addr) + u32::from(i));
+        let addr = Ipv4Addr::from(u32::from(first) + u32::from(i));
         let target = SocketAddr::V4(SocketAddrV4::new(addr, cli.port));
-        let mut c = match Controller::connect(target, &cli.subnqn, &identity, cli.kato_ms) {
+        let mut c = match Controller::connect(target, &subnqn, &identity, cli.kato_ms) {
             Ok(c) => c,
             Err(e) => {
                 println!("path {target}: no controller: {e}");
@@ -361,8 +398,8 @@ fn dump(cli: &Cli, places: &Path, out: &Path, segment: u64) -> Result<()> {
                 .find(|(name, _)| name == pool)
                 .context("a pool this tool reads")?;
             let d = Device::open(&Options {
-                addr: cli.target(),
-                subnqn: cli.subnqn.clone(),
+                addr: cli.target()?,
+                subnqn: cli.subnqn()?,
                 identity: cli.identity()?,
                 nguid: uuid(nguid)?,
                 depth: cli.depth,
@@ -424,8 +461,8 @@ fn headers(cli: &Cli, out: &Path, segment: u64) -> Result<()> {
     )?;
     for (pool, nguid) in POOLS {
         let mut d = Device::open(&Options {
-            addr: cli.target(),
-            subnqn: cli.subnqn.clone(),
+            addr: cli.target()?,
+            subnqn: cli.subnqn()?,
             identity: cli.identity()?,
             nguid: uuid(nguid)?,
             depth: cli.depth,

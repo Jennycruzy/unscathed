@@ -8,8 +8,22 @@ kept=/var/tmp/virtax-stand-in.record.json
 keep_record=""
 started=()
 loaded=""
-host_nqn=nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB
-subsystem=nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block
+# What reaches the pool comes from the environment: none of a pool is named
+# here. A run without it says what to set and does nothing.
+for name in VIRTAX_TRY_POOL_ADDR VIRTAX_TRY_POOL_SUBSYSTEM VIRTAX_TRY_POOL_HOST_NQN; do
+    if [ -z "${!name:-}" ]; then
+        echo "set VIRTAX_TRY_POOL_ADDR (the pool's first address), VIRTAX_TRY_POOL_SUBSYSTEM and VIRTAX_TRY_POOL_HOST_NQN: $name is not set" >&2
+        exit 2
+    fi
+done
+pool_first=${VIRTAX_TRY_POOL_ADDR%.*}
+pool_last=${VIRTAX_TRY_POOL_ADDR##*.}
+if ! [[ "$pool_last" =~ ^[0-9]+$ ]] || [ "$pool_last" -gt 240 ]; then
+    echo "VIRTAX_TRY_POOL_ADDR is not an IPv4 address with 15 more after it" >&2
+    exit 2
+fi
+host_nqn=$VIRTAX_TRY_POOL_HOST_NQN
+subsystem=$VIRTAX_TRY_POOL_SUBSYSTEM
 storage_1=ce523a37-6d45-4c82-8c87-26be7a23ffe0
 storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
 storage_1_size=${VIRTAX_DEMO_STORAGE_1_SIZE:-1099511627776}
@@ -63,8 +77,8 @@ say() {
 
 paths() {
     local list="" last
-    for last in $(seq 180 195); do
-        list+="\"10.248.213.$last:4420\", "
+    for last in $(seq "$pool_last" $((pool_last + 15))); do
+        list+="\"$pool_first.$last:4420\", "
     done
     echo "[${list%, }]"
 }

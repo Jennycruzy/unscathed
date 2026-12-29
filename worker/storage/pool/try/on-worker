@@ -15,6 +15,17 @@ worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
 *) echo "no host id is known for $host" >&2; exit 1 ;;
 esac
 
+# What reaches the pool comes from the environment, and goes on to the
+# worker: none of a pool is named here. A run without it says what to set and
+# does nothing.
+for name in VIRTAX_TRY_POOL_ADDR VIRTAX_TRY_POOL_SUBSYSTEM VIRTAX_TRY_POOL_HOST_NQN; do
+    if [ -z "${!name:-}" ]; then
+        echo "set VIRTAX_TRY_POOL_ADDR (the pool's first address), VIRTAX_TRY_POOL_SUBSYSTEM and VIRTAX_TRY_POOL_HOST_NQN: $name is not set" >&2
+        exit 2
+    fi
+done
+pool="VIRTAX_TRY_POOL_ADDR='$VIRTAX_TRY_POOL_ADDR' VIRTAX_TRY_POOL_SUBSYSTEM='$VIRTAX_TRY_POOL_SUBSYSTEM' VIRTAX_TRY_POOL_HOST_NQN='$VIRTAX_TRY_POOL_HOST_NQN'"
+
 cd "$repository"
 cargo build --release --package virtax-pool-try
 test=$(cargo test --release --package virtax-pool --lib --no-run --message-format=json |
@@ -30,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 cd $work
 export VIRTAX_LOG=\${VIRTAX_LOG:-info}
-VIRTAX_POOL_HOST_ID=$host_id ./"\$1" --ignored --nocapture --test-threads 1 on_pool
+$pool VIRTAX_POOL_HOST_ID=$host_id ./"\$1" --ignored --nocapture --test-threads 1 on_pool
 ./virtax-pool-try --host-id $host_id identify --only 1
 for connections in \$(test "$bench" = 1 && echo 1 4 8); do
     depth=\$((connections * 64))
