@@ -2077,6 +2077,22 @@ impl LayerStore {
                 .contains(&self.ordinal(at))
     }
 
+    /// Whether `len` bytes from `at`, of the copy's own log, lie in a part
+    /// whose sync failed: what of them the pool has, and only that, can be
+    /// trusted.
+    pub(super) fn failed_in(&self, at: u64, len: u64) -> bool {
+        if len == 0 || at < self.local_from() || !self.sync_failed() {
+            return false;
+        }
+        let (first, last) = (self.ordinal(at), self.ordinal(at + len - 1));
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .range(first..=last)
+            .next()
+            .is_some()
+    }
+
     /// Reads `into` from the pool's place of the log at `at`, kept nowhere.
     fn read_pooled(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
         let place = self

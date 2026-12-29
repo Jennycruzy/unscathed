@@ -917,6 +917,36 @@ impl Layer {
         }
     }
 
+    /// What the push has put of the log for a machine's read of `len` bytes
+    /// from `at` (as [`Self::pushed_where_failed`]), once it has put them,
+    /// where they lie in a part of the copy whose sync failed: such a part
+    /// is read from the pool alone, so the read waits for the push, at most
+    /// `within`. Why not, when the layer is lost meanwhile (the push found
+    /// the part no longer as written) or the wait ran out.
+    pub fn pushed_for_read(&self, at: u64, len: u64, within: Duration) -> Result<u64, NotPushed> {
+        if !self.store.failed_in(at, len) {
+            return Ok(self.pushed_where_failed());
+        }
+        let until = Instant::now() + within;
+        let mut log = self.log();
+        loop {
+            if let Some(why) = self.lost() {
+                return Err(NotPushed::Lost(why.to_owned()));
+            }
+            if log.pushed >= at + len {
+                return Ok(log.pushed);
+            }
+            let now = Instant::now();
+            if now >= until || log.dropped {
+                return Err(NotPushed::Waited(within));
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
     /// Held while a read goes from the map to the log, so that no segment it
     /// was sent to is given back under it.
     pub fn reading(&self) -> RwLockReadGuard<'_, ()> {
@@ -3765,6 +3795,20 @@ fn end_failed_tail(layer: &Layer, log: &mut Log, segment: u64) -> bool {
         .push(tail);
     log.end = (u64::from(tail) + 1) * segment + BLOCK_U64;
     true
+}
+
+/// How long a machine's read of a part whose sync failed waits for the push
+/// to put it in the pool: within a guest's own block timeout.
+pub const FAILED_READ_WAITS: Duration = Duration::from_secs(10);
+
+/// Why a machine's read of a part whose sync failed is not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotPushed {
+    /// The layer can go on here no more: the push found the part no longer
+    /// as written.
+    Lost(String),
+    /// The push did not put it in the pool within this.
+    Waited(Duration),
 }
 
 /// The parts of `layer`'s copy that failed a sync and that the push has not

@@ -306,7 +306,24 @@ impl Disk {
                     len,
                     place,
                 } => {
-                    let pushed = layer.pushed_where_failed();
+                    let pushed = layer
+                        .pushed_for_read(place, len as u64, super::layer::FAILED_READ_WAITS)
+                        .map_err(|not| match not {
+                            super::layer::NotPushed::Lost(why) => DiskError::Corrupt(format!(
+                                "volume {} is served here no longer: {why}",
+                                self.volume
+                            )),
+                            super::layer::NotPushed::Waited(within) => DiskError::Io {
+                                what: format!("reading volume {}", self.volume),
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!(
+                                        "a part of this worker's copy whose sync failed was not in the pool within {} s",
+                                        within.as_secs()
+                                    ),
+                                ),
+                            },
+                        })?;
                     match counts {
                         Some(counts) => {
                             let size = layer.store.chunk_size();
