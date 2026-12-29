@@ -2523,6 +2523,171 @@ fn a_volume_whose_slot_is_held_when_its_layer_is_lost_is_still_said_served_no_lo
     let _ = engine.stop();
 }
 
+/// A part whose sync failed, its push read from the copy and held at the
+/// pool; then the copy's pages handed back as they were before (here every
+/// byte of the part's file made zero). A machine's read of the part's write
+/// the pool does not have yet waits for the push, and is read from the pool
+/// once it has it: what the machine wrote, never the copy's zeros.
+#[test]
+fn a_read_of_a_failed_part_the_pool_lacks_waits_for_the_push_and_reads_as_written() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        second,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let part = place.dir.path().join("worker-0/layers/v-0/0");
+    {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .expect("the failed part");
+        let len = file.metadata().expect("its size").len();
+        file.write_all_at(&vec![0; len as usize], 0)
+            .expect("its pages handed back as zeros");
+    }
+    let reading = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            let mut read = vec![0; MIB as usize];
+            disk.read(MIB, &mut read).map(|()| read)
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !reading.is_finished(),
+        "the read waits for the push to put what the pool lacks"
+    );
+    held.let_go();
+    let read = reading
+        .join()
+        .expect("joins")
+        .expect("read once the pool has it");
+    assert!(
+        read == second[MIB as usize..2 * MIB as usize],
+        "what the machine wrote, from the pool"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A read of what the push reads from the part only after the failed sync
+/// lost its pages (the third write, whose push comes after the second's):
+/// the push finds it no longer as written, and the read is refused, the
+/// volume served here no longer, never answered with the copy's bytes.
+#[test]
+fn a_read_of_a_failed_part_the_push_finds_torn_is_refused() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    reclaims(&root, true);
+    let FailedPart {
+        engine, disk, held, ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let reading = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            let mut read = vec![0; MIB as usize];
+            disk.read(2 * MIB, &mut read)
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    held.let_go();
+    let read = reading.join().expect("joins");
+    reclaims(&root, false);
+    assert!(
+        matches!(read, Err(DiskError::Corrupt(_))),
+        "the read is refused, saying why: {read:?}"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// The same read while the pool takes none of the push's writes for longer
+/// than a read waits: the read fails with the wait, never answered from the
+/// copy.
+#[test]
+fn a_read_of_a_failed_part_the_push_does_not_put_within_the_bound_fails() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine, disk, held, ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let since = Instant::now();
+    let mut read = vec![0; MIB as usize];
+    let read = disk.read(MIB, &mut read);
+    assert!(
+        matches!(&read, Err(DiskError::Io { source, .. }) if source.kind() == std::io::ErrorKind::TimedOut),
+        "the read fails with the wait: {read:?}"
+    );
+    assert!(
+        since.elapsed() >= Duration::from_secs(9),
+        "after the bound: {:?}",
+        since.elapsed()
+    );
+    held.let_go();
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A read of a failed part waits for the push holding none of the layer's
+/// read guards: a let-go that takes them for writing meanwhile (the room
+/// keeper's, as the push's give-back does) goes on at once, a read of a part
+/// the pool has is answered meanwhile in well under a second, and the
+/// waiting read is answered with what the machine wrote once the pool has it.
+#[test]
+fn a_read_waiting_for_the_push_holds_up_neither_a_let_go_nor_another_read() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        first,
+        second,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let waiting = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            let mut read = vec![0; MIB as usize];
+            disk.read(MIB, &mut read).map(|()| read)
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(!waiting.is_finished(), "the read waits for the push");
+    let letting_go = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.make_room(u64::MAX))
+    };
+    thread::sleep(Duration::from_millis(200));
+    let since = Instant::now();
+    let mut healthy = vec![0; 4096];
+    disk.read(0, &mut healthy)
+        .expect("a read of what the pool has");
+    assert!(
+        since.elapsed() < Duration::from_secs(1),
+        "answered while the other read waits: {:?}",
+        since.elapsed()
+    );
+    assert!(healthy == first[..4096], "as written");
+    let _ = letting_go.join().expect("joins");
+    held.let_go();
+    let read = waiting
+        .join()
+        .expect("joins")
+        .expect("read once the pool has it");
+    assert!(
+        read == second[MIB as usize..2 * MIB as usize],
+        "what the machine wrote, from the pool"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
 /// As a_failed_part_that_no_longer_reads_as_written_is_never_put_in_the_pool,
 /// then the volume dropped for its machine's removal: its live layer can be
 /// frozen nowhere, so it is given up as it is, and the drop is told at once.
