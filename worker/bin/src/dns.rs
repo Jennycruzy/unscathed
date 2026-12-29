@@ -23,6 +23,10 @@ use crate::cluster::Cluster;
 pub const PORT: u16 = 53;
 const TTL: u32 = 5;
 const UPSTREAM: Duration = Duration::from_secs(2);
+/// The longest a machine's question is searched for among the name servers,
+/// under the patience of the commonest clients (glibc asks again at 5 s;
+/// musl gives the whole lookup 5 s): what is kept by then is passed back.
+const SEARCH: Duration = Duration::from_secs(4);
 const PLAIN_UDP: u16 = 512;
 const MOST_UDP: u16 = 1232;
 const LARGEST: usize = 65_535;
@@ -394,10 +398,17 @@ async fn forward(
     // The first answer that says its server cannot answer the question, kept
     // for the machine should no later server answer it.
     let mut cannot = None;
+    let deadline = tokio::time::Instant::now() + SEARCH;
     for server in upstream {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            tracing::debug!(%server, "the search's time ran out before this name server was asked");
+            break;
+        }
+        let wait = UPSTREAM.min(left);
         let asked = match transport {
-            Transport::Udp => tokio::time::timeout(UPSTREAM, over_udp(question, id, *server)).await,
-            Transport::Tcp => tokio::time::timeout(UPSTREAM, over_tcp(question, id, *server)).await,
+            Transport::Udp => tokio::time::timeout(wait, over_udp(question, id, *server)).await,
+            Transport::Tcp => tokio::time::timeout(wait, over_tcp(question, id, *server)).await,
         };
         match asked {
             Ok(Ok(answer)) => {
@@ -1511,6 +1522,61 @@ mod tests {
                 (at, serving)
             }
         }
+    }
+
+    /// A name server on loopback that says SERVFAIL to every question over
+    /// UDP, `after` it was asked.
+    async fn failing_late(after: Duration) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = socket.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let mut buffer = vec![0; LARGEST];
+            loop {
+                let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                let answer = said(&buffer[..length], ResponseCode::ServFail);
+                let socket = std::sync::Arc::clone(&socket);
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let _ = socket.send_to(&answer, from).await;
+                });
+            }
+        });
+        (at, serving)
+    }
+
+    /// The whole search ends within its time, however slowly each name
+    /// server says it cannot answer: the machine hears the first's word
+    /// before its own client gives up, and its place is freed.
+    #[tokio::test]
+    async fn the_whole_search_ends_within_its_time_however_slow_each_server_is() {
+        let mut servers = Vec::new();
+        let mut serving = Vec::new();
+        for _ in 0..3 {
+            let (at, serves) = failing_late(Duration::from_millis(1500)).await;
+            servers.push(at);
+            serving.push(serves);
+        }
+        let began = std::time::Instant::now();
+        let reply = forward(
+            &question("example.com.", RecordType::A),
+            &servers,
+            Transport::Udp,
+        )
+        .await
+        .unwrap();
+        let took = began.elapsed();
+        for serves in serving {
+            serves.abort();
+        }
+        assert!(
+            took < SEARCH + Duration::from_millis(300),
+            "three answers of 1.5 s each, cut at the search's {SEARCH:?}: {took:?}"
+        );
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::ServFail,
+            "the first's word, kept"
+        );
     }
 
     /// What `forward` passes back from name servers saying `codes` in turn.
