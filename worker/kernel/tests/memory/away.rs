@@ -12,6 +12,9 @@ use crate::common::{
 use crate::mapping::{Address, Mapping};
 
 const MIB: u64 = 1 << 20;
+/// The least keep the module takes (two pages): under the away thread's
+/// margin of 2,048 pages, it puts every page away as a keep of nothing would.
+const LEAST_KEEP: u64 = 2 * PAGE;
 
 fn word_of(tag: u64, index: u64, word: u64) -> u64 {
     (tag << 48) ^ (index << 12) ^ word
@@ -2341,7 +2344,7 @@ fn the_put_away_file_is_let_go_of_only_once_no_read_of_it_is_on_its_way() {
     }
     let region = freeze(&control, &region);
     let frozen = frozen_layer(&region);
-    let away = put_away(&control, &file, 1);
+    let away = put_away(&control, &file, LEAST_KEEP);
     let deadline = Instant::now() + Duration::from_secs(20);
     while held(&control).put_away.0 < PAGES * PAGE && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -3355,7 +3358,7 @@ fn pages_written_back_stay_put_away_while_the_hosts_cache_still_holds_them() {
     }
     let region = freeze(&control, &region);
     let frozen = frozen_layer(&region);
-    let away = put_away(&control, &file, 1);
+    let away = put_away(&control, &file, LEAST_KEEP);
     let reached = waited(&control, Asked::PutAway(PAGES * PAGE));
     // Every page back before anything is judged: nothing put away is left.
     ordered(&control, Some(&file.host()), Some(Bytes(u64::MAX)))
@@ -3678,7 +3681,7 @@ fn a_page_brought_back_by_another_machine_while_one_looks_for_it_is_found() {
     let machines: Vec<_> = (0..2)
         .map(|nth| mapped(&control, PAGES, &layers, &format!("looked-{run}-{nth}")))
         .collect();
-    let away = put_away(&control, &file, 0);
+    let away = put_away(&control, &file, LEAST_KEEP);
     settled(&control, Asked::PutAway(2 * PAGES * PAGE));
     ordered(&control, Some(&file.host()), Some(Bytes(256 * MIB)))
         .expect("the test machine can do this");
