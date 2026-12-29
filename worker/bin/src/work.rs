@@ -256,6 +256,14 @@ const VIEW_SAID_AFTER: Duration = Duration::from_secs(30);
 /// made shorter, when the worker's configuration does not say.
 const LONGEST: usize = 8;
 
+/// The regions of a machine's run before that a start gave up, by name, and
+/// every layer they had, under them and as their own.
+#[derive(Debug, Default)]
+struct RegionsBefore {
+    regions: BTreeSet<RegionName>,
+    layers: BTreeSet<MemoryLayerName>,
+}
+
 /// How long a machine whose layers could not be merged is left before the
 /// merge is tried again.
 const MERGE_AGAIN: Duration = Duration::from_secs(60);
@@ -676,7 +684,10 @@ impl Held {
             return false;
         }
         let listed = match memory.regions() {
-            Ok(Some(listed)) => listed.into_iter().collect::<BTreeMap<_, _>>(),
+            Ok(Some(listed)) => listed
+                .into_iter()
+                .map(|listed| (listed.name.clone(), listed))
+                .collect::<BTreeMap<_, _>>(),
             Ok(None) => {
                 tracing::warn!(
                     "the host module cannot list its regions: the regions held are taken up as recorded and marked unsure, so that the next move of each machine sends its whole memory; a move through its rounds could otherwise miss pages a hold cut before it was kept left in a layer the record does not name"
@@ -692,14 +703,30 @@ impl Held {
         };
         let mut changed = false;
         for (id, machine) in &mut self.0 {
+            // A region is this machine's only while the module has it with an
+            // own layer made for this machine: the one recorded, or one a
+            // freeze of it made since. The module names regions afresh when
+            // it is loaded anew, so a name recorded before may be another
+            // machine's now; such a region is dropped from the record, and
+            // nothing of this machine freezes, reads or removes it.
+            // One the module does not list at all is gone: it runs before any
+            // pass, so nothing makes or removes a region while it lists, and a
+            // module loaded anew lists none of what was recorded before.
+            machine.regions.retain(|region| match listed.get(&region.name) {
+                None => {
+                    tracing::warn!(%id, region = %region.name, "a region recorded for the machine is not the host module's, as after the module was loaded anew: it is dropped from the record");
+                    changed = true;
+                    false
+                }
+                Some(own) if !its_own(id, region, own) => {
+                    tracing::warn!(%id, region = %region.name, "a region recorded for the machine is another machine's now, as after the host module was loaded anew: it is dropped from the record, and nothing of it is frozen, read or removed for this machine");
+                    changed = true;
+                    false
+                }
+                Some(_) => true,
+            });
             for region in &mut machine.regions {
-                let Some(own) = listed.get(&region.name) else {
-                    // The listing goes page by page and may miss a region made
-                    // or removed meanwhile: one it did not name is unsure.
-                    if !std::mem::replace(&mut region.unsure, true) {
-                        tracing::warn!(%id, region = %region.name, "a region held here is not among those the host module listed: it is taken up as recorded and marked unsure, so that its next move sends the whole of it");
-                        changed = true;
-                    }
+                let Some(own) = listed.get(&region.name).map(|listed| &listed.own) else {
                     continue;
                 };
                 if *own == region.own {
@@ -1218,6 +1245,9 @@ struct Shared<C, P> {
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
+    /// Each region left over that the last listing did not name: one the
+    /// next listing leaves out too is taken as gone, never removed by name.
+    left_unlisted: Mutex<BTreeSet<(MachineId, RegionName)>>,
     receiving: tokio::sync::Mutex<BTreeMap<MachineId, Receiving>>,
     /// When this worker's view showed each machine whose last came straight
     /// as moved here, and when it then ran here, and how: until its run is
@@ -3615,6 +3645,16 @@ pub(crate) fn cannot_run_there(status: &tonic::Status) -> Option<String> {
     .map(|refused| refused.why)
 }
 
+/// Whether the region the host module lists as `listed` is the one this
+/// worker recorded as `region` for machine `id`: its own layer is the one
+/// recorded, or it lies in the machine's memory (a freeze cut before it was
+/// recorded leaves the module a fresh own layer in that memory). A region the
+/// module made for another machine lies in that machine's memory, under an
+/// own layer of that machine's.
+fn its_own(id: &MachineId, region: &HeldRegion, listed: &crate::memory::Listed) -> bool {
+    listed.own == region.own || listed.memory.as_deref() == Some(memory_name(id).as_str())
+}
+
 fn fresh(of: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3986,6 +4026,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
                 merge_failed: Mutex::default(),
+                left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
                 unsettled: Mutex::new(arriving.clone()),
@@ -11630,7 +11671,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect();
             self.bring(Some(id), &layers).await?;
         }
-        match self.make(id, wanted, &regions, keeping) {
+        let before = self.give_up_regions_before(id).await?;
+        let made = self.make(id, wanted, &regions, keeping);
+        self.give_up_layers_before(before).await;
+        match made {
             Ok(held) => Ok(held),
             Err(error) => {
                 durable::Window::ends(window);
@@ -11719,29 +11763,149 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// Drops from the record the regions held for `id` that the host module
-    /// no longer has, as after the host started again: a later move would
-    /// otherwise read their layers, which are gone with them. A module that
-    /// cannot list its regions leaves the record as it is.
+    /// no longer has, as after the host started again, or has since made for
+    /// another machine: asked before the machine's regions are made, while no
+    /// vmm of it maps any. A module whose listing fails leaves the record as
+    /// it is; the work that freezes, reads or removes its regions then asks
+    /// again ([`Self::its_regions_listed`]).
     fn drop_regions_gone(&self, id: &MachineId) {
-        let listed: BTreeSet<RegionName> = match self.parts.memory.regions() {
-            Ok(Some(listed)) => listed.into_iter().map(|(name, _)| name).collect(),
+        let listed = match self.parts.memory.regions() {
+            Ok(Some(listed)) => listed,
             Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
                 return;
             }
         };
+        let listed: BTreeMap<RegionName, crate::memory::Listed> = listed
+            .into_iter()
+            .map(|listed| (listed.name.clone(), listed))
+            .collect();
         let mut held = lock(&self.held);
         let Some(machine) = held.0.get_mut(id) else {
             return;
         };
-        machine.regions.retain(|region| {
-            let there = listed.contains(&region.name);
-            if !there {
+        machine.regions.retain(|region| match listed.get(&region.name) {
+            None => {
                 tracing::warn!(%id, region = %region.name, "a region held for the machine is no longer the host module's, as after the host started again: it is dropped from the record");
+                false
             }
-            there
+            Some(own) if !its_own(id, region, own) => {
+                tracing::warn!(%id, region = %region.name, "a region recorded for the machine is another machine's now, as after the host module was loaded anew: it is dropped from the record, and nothing of it is removed for this machine");
+                false
+            }
+            Some(_) => true,
         });
+    }
+
+    /// Asked right before a region of `id` is frozen, read or removed: fails
+    /// unless the host module lists every region the record holds for the
+    /// machine as the machine's, so that nothing unconfirmed is acted on. A
+    /// region listed as another machine's is dropped from the record first
+    /// (it never was this machine's since the module was loaded anew); one
+    /// not listed fails it, and the work waits for a later listing: a
+    /// listing goes page by page and may miss a region while another one is
+    /// removed, so it is never dropped for that. A listing that fails fails
+    /// it too; a module of ABI 1, which cannot list, leaves it as before.
+    fn its_regions_listed(&self, id: &MachineId) -> anyhow::Result<()> {
+        // A module of ABI 1 cannot list (none was released): as before.
+        let Some(listed) = self.parts.memory.regions()? else {
+            return Ok(());
+        };
+        let listed: BTreeMap<RegionName, crate::memory::Listed> = listed
+            .into_iter()
+            .map(|listed| (listed.name.clone(), listed))
+            .collect();
+        let mut held = lock(&self.held);
+        let Some(machine) = held.0.get_mut(id) else {
+            return Ok(());
+        };
+        machine.regions.retain(|region| {
+            let theirs = listed
+                .get(&region.name)
+                .is_some_and(|listed| !its_own(id, region, listed));
+            if theirs {
+                tracing::warn!(%id, region = %region.name, "a region recorded for the machine is another machine's now, as after the host module was loaded anew: it is dropped from the record, and nothing of it is frozen, read or removed for this machine");
+            }
+            !theirs
+        });
+        // A region the listing leaves out is never dropped here: while the
+        // machine's vmm maps every recorded region, the module cannot have let
+        // one go, and a hold or a move that went on without it would leave a
+        // point or an arrival with a hole in its memory. The work fails, said,
+        // for as long as the listing leaves one out.
+        let waiting: Vec<String> = machine
+            .regions
+            .iter()
+            .filter(|region| !listed.contains_key(&region.name))
+            .map(|region| region.name.0.clone())
+            .collect();
+        if !waiting.is_empty() {
+            tracing::warn!(%id, regions = %waiting.join(", "), "the host module did not list these regions of the machine: nothing of them is acted on until it does");
+            bail!("the host module does not yet say all of the machine's memory is its own");
+        }
+        Ok(())
+    }
+
+    /// Gives up the regions still recorded for `id` as a start makes its
+    /// regions anew: a run that ended unseen (its vmm gone while this
+    /// worker's program was stopped) left them in the host module, listed as
+    /// the machine's, and a start would otherwise make the new ones beside
+    /// them at the same place, holding their memory for nothing and naming
+    /// them in every later point. Each is removed only as the module lists it
+    /// as the machine's ([`Self::drop_regions_gone`] runs first); one a vmm
+    /// still maps fails the start, to be tried again.
+    async fn give_up_regions_before(&self, id: &MachineId) -> anyhow::Result<RegionsBefore> {
+        self.drop_regions_gone(id);
+        let before = lock(&self.held)
+            .0
+            .get(id)
+            .map(|held| held.regions.clone())
+            .unwrap_or_default();
+        let mut removed = RegionsBefore::default();
+        if before.is_empty() {
+            return Ok(removed);
+        }
+        self.its_regions_listed(id).context(
+            "the regions of its run before are not given up while the host module does not say they are the machine's",
+        )?;
+        for region in &before {
+            match self.remove_region(&region.name).await? {
+                Outcome::InUse => bail!(
+                    "a region of its run before, {}, is still in use: the start is tried again",
+                    region.name
+                ),
+                outcome => {
+                    tracing::warn!(%id, region = %region.name, ?outcome, "a region of the machine's run before, which ended unseen, is given up before its regions are made anew");
+                }
+            }
+            if let Some(held) = lock(&self.held).0.get_mut(id) {
+                held.regions.retain(|kept| kept.name != region.name);
+            }
+            removed.regions.insert(region.name.clone());
+            removed.layers.extend(
+                region
+                    .under
+                    .iter()
+                    .chain(std::iter::once(&region.own))
+                    .cloned(),
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Gives up the layers of the run before's regions that nothing lies on
+    /// any more: once the new regions are made (or their make failed), so
+    /// that what they lie on, the layers just brought included, is spared, as
+    /// `give_up_machine` does after its removals.
+    async fn give_up_layers_before(&self, before: RegionsBefore) {
+        if before.regions.is_empty() {
+            return;
+        }
+        self.off_the_runtime(move |shared| {
+            let _ = shared.give_up_layers_with(&before.regions, &before.layers, None, true);
+        })
+        .await;
     }
 
     fn make(
@@ -12101,6 +12265,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect(),
             _ => found.disks.clone(),
         };
+        // Listed again right before the freeze: a region the record holds is
+        // frozen only while the module has it as this machine's.
+        self.its_regions_listed(id).context(
+            "the host module does not say its regions are the machine's, so nothing of it is frozen",
+        )?;
         let held = lock(&self.held)
             .0
             .get(id)
@@ -13527,6 +13696,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(peer) = self.parts.cluster.peer(to) else {
             return Ok(Rounds::none());
         };
+        self.its_regions_listed(id).context(
+            "the host module does not say its regions are the machine's, so none is read",
+        )?;
         let mut peers = self.move_clients(peer.clone(), to);
         self.keep_move_peer(id, peers.clone());
         let memory = self.parts.memory.clone();
@@ -14175,6 +14347,28 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // What init refused while it ran is no longer why it waits: its
         // telling went with it, and it is told again when it next runs.
         waiting::over(id, waiting::Source::Begin);
+        // Its regions are removed only as ones the module lists as the
+        // machine's. While it cannot say, they go to what is left over here,
+        // whose sweep removes each once the module lists it as the one kept.
+        if lock(&self.held)
+            .0
+            .get(id)
+            .is_some_and(|held| !held.regions.is_empty())
+            && let Err(error) = self.its_regions_listed(id)
+        {
+            let regions = lock(&self.held)
+                .0
+                .get(id)
+                .map(|held| held.regions.clone())
+                .unwrap_or_default();
+            tracing::warn!(%id, regions = regions.len(), "the host module does not say the machine's regions are its own, so none is removed now: they are kept as left over, and removed once it does: {error:#}");
+            for region in &regions {
+                self.shared.leave_over(id, region, durable::Keeping::Synced);
+            }
+            if let Some(entry) = lock(&self.held).0.get_mut(id) {
+                entry.regions.clear();
+            }
+        }
         let found = lock(&self.held).0.get(id).cloned();
         let Some(held) = found else {
             return Ok(());
