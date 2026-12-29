@@ -148,6 +148,14 @@ fn refuse_in_memory(file: &Path) -> anyhow::Result<()> {
 /// it, a journal transaction at each write's end, which slows putting memory
 /// away a lot.
 pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
+    prepared_saying(file, size, |why| {
+        tracing::info!(file = %file.display(), size, why = why.said(), "{}", writing_said(why));
+    })
+}
+
+/// As [`prepared`], with `say` told why the file is made anew, before it
+/// is: the file locked, nothing of it changed yet.
+fn prepared_saying(file: &Path, size: u64, say: impl FnOnce(Remade)) -> anyhow::Result<Prepared> {
     refuse_in_memory(file)?;
     let why = match std::fs::metadata(file) {
         Err(_) => Remade::Missing,
@@ -158,13 +166,56 @@ pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
             None => Remade::Unknown,
         },
     };
+    // Locked before it is said, and while it is made and written: a
+    // worker that ends meanwhile lets go of its lock with its last
+    // descriptor, so that a lock held is a worker writing the file.
+    let _writing = writing(file)?;
+    say(why);
     let started = std::time::Instant::now();
     made(file, size)?;
-    written(file, size)?;
+    written(file, size, why)?;
     Ok(Prepared::Made {
         why,
         took: started.elapsed(),
     })
+}
+
+/// What a worker says before it makes and writes its file to put memory
+/// away in, and why it does: before it begins, as it does not begin until
+/// the file is written whole.
+pub fn writing_said(why: Remade) -> String {
+    format!(
+        "the file to put memory away in is made and written once with zeros before the worker begins, as {}; the worker holds a lock on it (flock) while it writes it, and says how far it is every 10 seconds",
+        why.said()
+    )
+}
+
+/// The file to put memory away in, at `file`, opened and locked (flock,
+/// exclusive) for its making and writing: made empty when there is none,
+/// and left as it is otherwise, for `made` to make anew. The lock goes with
+/// the descriptor, when the file is written or the worker ends, however it
+/// ends: from outside, a lock held on the file is a worker writing it.
+fn writing(file: &Path) -> anyhow::Result<std::fs::File> {
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file)
+        .with_context(|| format!("the file to put memory away in, {}", file.display()))?;
+    // SAFETY: flock takes an open descriptor, and touches nothing else.
+    if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "the file to put memory away in, {}, cannot be locked for its writing",
+                file.display()
+            )
+        });
+    }
+    Ok(opened)
 }
 
 /// A file's extents as FS_IOC_FIEMAP asks for and answers them.
@@ -293,7 +344,7 @@ struct Page([u8; 4096]);
 /// Writes every byte of `file`, `size` long, once with zeros, past the page
 /// cache where the file system allows it, so as not to crowd out machines'
 /// memory, saying how far it is every 10 seconds.
-fn written(file: &Path, size: u64) -> anyhow::Result<()> {
+fn written(file: &Path, size: u64, why: Remade) -> anyhow::Result<()> {
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
     let direct = OpenOptions::new()
         .write(true)
@@ -322,7 +373,7 @@ fn written(file: &Path, size: u64) -> anyhow::Result<()> {
         at += length as u64;
         if told.elapsed() >= std::time::Duration::from_secs(10) {
             told = std::time::Instant::now();
-            tracing::info!(file = %file.display(), written = at, size, took_s = started.elapsed().as_secs(), "the file to put memory away in is being written once");
+            tracing::info!(file = %file.display(), written = at, size, took_s = started.elapsed().as_secs(), why = why.said(), "the file to put memory away in is being written once, as {}", why.said());
         }
     }
     if whole < size {
@@ -816,6 +867,93 @@ mod abi_tests {
             anew.iter().all(|byte| *byte == 0),
             "a file of another size is made anew"
         );
+    }
+
+    /// Prepares `file` of `size` bytes, made anew for `why`: the worker
+    /// says that it writes it, and why, before it begins, the file as it
+    /// was and locked against an installer that looks from outside; and
+    /// once it is written no lock is left on it.
+    fn says_why_before_it_writes(file: &Path, size: u64, why: Remade) {
+        let before = std::fs::metadata(file).ok().map(|found| found.len());
+        let mut said = None;
+        match prepared_saying(file, size, |told| {
+            let length = std::fs::metadata(file).ok().map(|found| found.len());
+            let free = std::fs::File::open(file).is_ok_and(|opened| {
+                // SAFETY: flock takes an open descriptor, and touches nothing else.
+                unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+            });
+            said = Some((writing_said(told), length, !free));
+        })
+        .expect("prepared")
+        {
+            Prepared::Made { why: made, .. } => assert_eq!(made, why),
+            Prepared::Kept => panic!("made anew for {why:?}"),
+        }
+        let (line, length, locked) = said.expect("the worker says it writes the file");
+        for words in [
+            "the file to put memory away in is made and written once with zeros before the worker begins",
+            &format!("as {};", why.said()),
+            "holds a lock on it (flock) while it writes it",
+        ] {
+            assert!(line.contains(words), "it says {words:?}: {line}");
+        }
+        assert_eq!(
+            length,
+            before.or(Some(0)),
+            "said before anything of the file is written"
+        );
+        assert!(locked, "locked when it is said, as seen from outside");
+        let opened = std::fs::File::open(file).expect("the file is there");
+        // SAFETY: flock takes an open descriptor, and touches nothing else.
+        let free = unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
+        assert!(free, "no lock is left once the file is written");
+    }
+
+    /// A worker says that it writes its file to put memory away in, and
+    /// why, before it begins: for a file missing, of another size, and one
+    /// whose room was only taken (fallocate), not written yet, or one its
+    /// file system does not say of.
+    #[test]
+    fn a_worker_says_why_it_writes_its_put_away_file_before_it_begins() {
+        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("a directory on the build's disk");
+        let file = directory.path().join("away/memory");
+        let size: u64 = 2 << 20;
+        says_why_before_it_writes(&file, size, Remade::Missing);
+        says_why_before_it_writes(&file, size + 4096, Remade::OtherSize);
+        made(&file, size).expect("a file whose room is only taken, as by fallocate");
+        let why = match all_written(&file, size) {
+            Some(false) => Remade::Unwritten,
+            None => Remade::Unknown,
+            Some(true) => panic!("a file whose room was only taken is not written"),
+        };
+        says_why_before_it_writes(&file, size, why);
+    }
+
+    /// What a worker says before it writes its file names each of the four
+    /// reasons it writes it for, the one a file system that does not say
+    /// of its extents included, which no test here can make.
+    #[test]
+    fn what_a_worker_says_before_it_writes_its_put_away_file_names_its_reason() {
+        for (why, words) in [
+            (Remade::Missing, "as no file was at its path;"),
+            (
+                Remade::OtherSize,
+                "as the file at its path was of another size;",
+            ),
+            (
+                Remade::Unwritten,
+                "as the file at its path had extents not written yet;",
+            ),
+            (
+                Remade::Unknown,
+                "as the file system does not say whether its extents are written;",
+            ),
+        ] {
+            let said = writing_said(why);
+            assert!(said.contains(words), "{why:?}: {said}");
+            assert!(said.starts_with("the file to put memory away in is made and written once with zeros before the worker begins"), "{said}");
+        }
     }
 
     /// Punches a hole of `length` bytes at `at` into `file`, its size kept;
