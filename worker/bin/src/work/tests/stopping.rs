@@ -1100,11 +1100,14 @@ async fn a_disk_let_go_here_of_a_machine_whose_vmm_ended_is_given_up_before_its_
 }
 
 /// While the record still has the machine moving to another worker, a disk
-/// let go here for that move is not given up and the machine does not start:
-/// a copy of its switch may still be agreed. Once the move is called off, the
-/// disk is given up and the machine starts.
+/// let go here for that move is not given up until the cluster has agreed
+/// that the move is called off: a copy of its switch may still be on its way,
+/// and the call-off agreed first refuses it. This worker asks for the call-off
+/// itself, so a move that nothing else calls off does not keep the machine
+/// down for good: once it is agreed, the disk is given up and the machine
+/// starts here.
 #[tokio::test]
-async fn a_disk_let_go_for_a_move_not_called_off_is_kept_and_the_start_waits() {
+async fn a_disk_let_go_for_a_move_not_called_off_is_given_up_once_this_worker_calls_the_move_off() {
     let machine = "let-go-moving";
     let mut worker = Restartable::new().await;
     worker.create_on(machine, eth0("10.64.0.9")).await;
@@ -1130,36 +1133,19 @@ async fn a_disk_let_go_for_a_move_not_called_off_is_kept_and_the_start_waits() {
         .released_on_connect
         .push(format!("{machine}.root"));
     worker.start();
-    for n in 0..4 {
-        worker.nudge(&format!("{machine}-nudge-{n}")).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    assert_eq!(
-        given_up_disks(&worker, machine),
-        0,
-        "nothing is given up while the move is not called off"
-    );
-    assert_ne!(
-        worker.in_vmm(machine),
-        Some(i32::from(machine::Phase::Running)),
-        "nothing runs it here meanwhile"
-    );
-    worker
-        .local
-        .change(|state| {
-            let here = state.machines.get_mut(&MachineId::from(machine)).unwrap();
-            here.moving = None;
-        })
-        .unwrap();
-    worker.nudge(&format!("{machine}-called-off")).await;
-    eventually("the machine runs once its move is called off", || {
+    eventually("the machine runs here once its move is called off", || {
         worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
     })
     .await;
     assert_eq!(
+        worker.local.state().machines[&MachineId::from(machine)].moving,
+        None,
+        "the cluster has the move called off"
+    );
+    assert_eq!(
         given_up_disks(&worker, machine),
         1,
-        "then its disk is given up"
+        "its disk is given up before the start opens it"
     );
     assert_eq!(resumed_disks(&worker, machine), 0);
     worker.end().await;
