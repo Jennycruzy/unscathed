@@ -161,8 +161,9 @@ enum Next {
     About,
     /// It moved to this worker: put there at the switch of a move.
     Moved(String),
-    /// What was asked of it was called off.
-    CalledOff(Failure),
+    /// What was asked of it was called off: which of its operations, and
+    /// the failure that says so.
+    CalledOff(Doing, Failure),
 }
 
 /// Whether a read shows the move to `to` landed: the machine on `to` and no longer arriving there, so that the move
@@ -246,14 +247,14 @@ fn undone(machine: &str, from: &NodeName) -> Failure {
     )
 }
 
-fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
+fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> (Doing, Failure) {
     let doing = match off.doing() {
         machine_called_off::Doing::Move => Doing::Move,
         machine_called_off::Doing::Hibernation => Doing::Hibernation,
         machine_called_off::Doing::Start => Doing::Start,
         machine_called_off::Doing::Run => Doing::Run,
     };
-    called_off_as(machine, doing, off.why.clone())
+    (doing, called_off_as(machine, doing, off.why.clone()))
 }
 
 fn called_off_as(machine: &str, doing: Doing, why: String) -> Failure {
@@ -333,8 +334,15 @@ impl Following {
                     seen.switched = true;
                     seen.current = true;
                 }
-                (Next::CalledOff(off), Until::Phase(_)) => return Err(off),
-                (Next::CalledOff(_), Until::Moved { .. }) => seen.current = true,
+                // Only a call-off of what the wait is for ends it, as a read
+                // judges it; one of another operation of the machine makes
+                // the wait read the machine again.
+                (Next::CalledOff(doing, off), Until::Phase(_))
+                    if until.called_off_by() == Some(doing) =>
+                {
+                    return Err(off);
+                }
+                (Next::CalledOff(..), _) => seen.current = true,
                 _ => {}
             }
         }
@@ -362,7 +370,8 @@ impl Following {
             }
             match &event.what {
                 Some(What::MachineCalledOff(off)) if off.machine == self.machine => {
-                    return Next::CalledOff(called_off(&self.machine, off));
+                    let (doing, off) = called_off(&self.machine, off);
+                    return Next::CalledOff(doing, off);
                 }
                 Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
                     return Next::Moved(moved.to.clone());
