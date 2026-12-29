@@ -1433,6 +1433,21 @@ async fn a_machine_started_again_after_its_vmm_ended_unseen_keeps_no_region_of_t
     crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
         .await
         .expect("the vmm ends");
+    // The run before's region lies on a frozen layer of its own that nothing
+    // else holds: as a freeze of it leaves it.
+    let frozen = MemoryLayerName::from("ended-unseen-regions.f0");
+    {
+        let mut module = worker.memory.0.lock().unwrap();
+        module.layers.insert(frozen.clone());
+        if let Some((under, _)) = module.regions.get_mut(&before[0]) {
+            under.push(frozen.clone());
+        }
+    }
+    let path = worker.directory.path().join("held.json");
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    held[machine]["regions"][0]["under"] = serde_json::json!([frozen.0.clone()]);
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
     worker.start();
     eventually("the machine runs in a vmm of its own again", || {
         held_at(&worker, machine).is_some_and(|at| at != socket)
@@ -1460,6 +1475,10 @@ async fn a_machine_started_again_after_its_vmm_ended_unseen_keeps_no_region_of_t
         held[machine]["regions"].as_array().map(Vec::len),
         Some(1),
         "the record names the new region alone: {held}"
+    );
+    assert!(
+        !worker.memory.0.lock().unwrap().layers.contains(&frozen),
+        "the run before's layer that nothing lies on is given up"
     );
     worker.end().await;
 }
