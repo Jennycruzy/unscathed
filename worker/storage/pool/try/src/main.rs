@@ -8,9 +8,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use virtax_pool::{Config, PoolVolume, Target};
 
-const SUBSYSTEM: &str = "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block";
-const HOST_NQN: &str = "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB";
-
 #[derive(Parser)]
 #[command(
     about = "Identify a pool's target and measure a pool volume with virtax's own NVMe over TCP client"
@@ -24,8 +21,12 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct TargetArgs {
-    #[arg(long, global = true, default_value = "10.248.213.180")]
-    addr: Ipv4Addr,
+    #[arg(
+        long,
+        global = true,
+        help = "the first path of the target; or give each with --path"
+    )]
+    addr: Option<Ipv4Addr>,
     #[arg(long, global = true, default_value_t = 4420)]
     port: u16,
     #[arg(
@@ -38,13 +39,17 @@ struct TargetArgs {
     #[arg(
         long = "path",
         global = true,
-        help = "a path of the target as ADDRESS:PORT, once for each; in place of --addr, --port and --paths"
+        help = "a path of the target as ADDRESS:PORT, once for each; with it --addr, --port and --paths are not read"
     )]
     path: Vec<SocketAddr>,
-    #[arg(long, global = true, default_value = SUBSYSTEM)]
-    subsystem: String,
-    #[arg(long, global = true, default_value = HOST_NQN)]
-    host_nqn: String,
+    #[arg(long, global = true, help = "the target's subsystem NQN")]
+    subsystem: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        help = "the NQN this host is known to the target by"
+    )]
+    host_nqn: Option<String>,
     #[arg(long, global = true)]
     host_id: Option<String>,
     #[arg(long, global = true, default_value_t = 10, help = "seconds")]
@@ -131,7 +136,7 @@ enum Command {
         seconds: f64,
         #[arg(
             long,
-            help = "write as well: the whole area is written first, with bytes that do not compress, then measured. Without it only reads are made, and an area never written reads faster than one that holds data"
+            help = "write as well: the whole area is written first, with bytes that do not compress; then, for each depth, a random and a sequential write run, one write-and-flush run, and the reads. The area is left as zeros at the end, also when a run fails. Without it only reads are made, and an area never written reads faster than one that holds data"
         )]
         write: bool,
         #[arg(
@@ -192,17 +197,23 @@ fn kib(b: Option<u64>) -> String {
 
 impl TargetArgs {
     fn target(&self) -> Result<Target> {
-        let base = u32::from(self.addr);
         let host_id = self.host_id.as_deref().context("--host-id is required")?;
-        let counted = (0..u32::from(self.paths))
-            .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(base + i), self.port)));
+        let paths = match (self.path.is_empty(), self.addr) {
+            (false, _) => self.path.clone(),
+            (true, Some(addr)) => (0..u32::from(self.paths))
+                .map(|i| {
+                    SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::from(u32::from(addr) + i),
+                        self.port,
+                    ))
+                })
+                .collect(),
+            (true, None) => bail!("--addr or --path is required"),
+        };
         Ok(Target {
-            paths: match self.path.is_empty() {
-                true => counted.collect(),
-                false => self.path.clone(),
-            },
-            subsystem: self.subsystem.clone(),
-            host_nqn: self.host_nqn.clone(),
+            paths,
+            subsystem: self.subsystem.clone().context("--subsystem is required")?,
+            host_nqn: self.host_nqn.clone().context("--host-nqn is required")?,
             host_id: uuid(host_id)?,
         })
     }
@@ -278,8 +289,9 @@ impl Measured {
     /// microseconds.
     fn at(&self, p: f64) -> f64 {
         let last = self.latencies.len().saturating_sub(1);
+        let rank = (self.latencies.len() as f64 * p).ceil() as usize;
         self.latencies
-            .get(((self.latencies.len() as f64 * p) as usize).min(last))
+            .get(rank.saturating_sub(1).min(last))
             .map_or(0.0, |d| d.as_secs_f64() * 1e6)
     }
 
@@ -340,6 +352,9 @@ fn bench(volume: &PoolVolume, b: &Bench) -> Result<()> {
 }
 
 fn measure(volume: &PoolVolume, b: &Bench) -> Result<Measured> {
+    if b.bs == 0 {
+        bail!("an I/O of no bytes");
+    }
     let slots = b.area_len / b.bs;
     if slots == 0 {
         bail!("the area is smaller than one I/O");
@@ -507,6 +522,20 @@ fn latency(volume: &PoolVolume, asked: &Asked<'_>) -> Result<()> {
     {
         bail!("the area reaches past the end of the volume");
     }
+    let block = u64::from(volume.block());
+    for (name, bytes) in [("--small", asked.small), ("--large", asked.large)] {
+        if bytes == 0 || !bytes.is_multiple_of(block) {
+            bail!("{name} is whole blocks of {block} bytes, and at least one");
+        }
+    }
+    if asked.large > asked.area_len
+        || !asked.area_len.is_multiple_of(asked.large)
+        || !asked.large.is_multiple_of(asked.small)
+    {
+        bail!(
+            "the area is a whole number of --large, and --large a whole number of --small: every byte a run writes is then written first and left as zeros at the end"
+        );
+    }
     println!(
         "the area: {} MiB from byte {} (the volume holds {} GiB)",
         asked.area_len >> 20,
@@ -528,26 +557,32 @@ fn latency(volume: &PoolVolume, asked: &Asked<'_>) -> Result<()> {
             },
         )
     };
-    if asked.write {
-        fill(volume, asked.area, asked.area_len, asked.large)?;
+    let reads = || -> Result<()> {
+        for &depth in asked.depths {
+            run(Op::Read, Pattern::Random, asked.small, depth)?;
+            run(Op::Read, Pattern::Sequential, asked.large, depth)?;
+        }
+        Ok(())
+    };
+    if !asked.write {
+        println!(
+            "reads only: an area that was never written reads faster than one that holds data"
+        );
+        return reads();
+    }
+    let measured = fill(volume, asked.area, asked.area_len, asked.large).and_then(|()| {
         for &depth in asked.depths {
             run(Op::Write, Pattern::Random, asked.small, depth)?;
             run(Op::Write, Pattern::Sequential, asked.large, depth)?;
         }
         run(Op::WriteFlush, Pattern::Random, asked.small, 1)?;
-    } else {
-        println!(
-            "reads only: an area that was never written reads faster than one that holds data"
-        );
+        reads()
+    });
+    let cleared = clear(volume, asked.area, asked.area_len, asked.large);
+    if let (Err(_), Err(error)) = (&measured, &cleared) {
+        eprintln!("the area was not left as zeros: {error:#}");
     }
-    for &depth in asked.depths {
-        run(Op::Read, Pattern::Random, asked.small, depth)?;
-        run(Op::Read, Pattern::Sequential, asked.large, depth)?;
-    }
-    if asked.write {
-        clear(volume, asked.area, asked.area_len, asked.large)?;
-    }
-    Ok(())
+    measured.and(cleared)
 }
 
 /// Leaves the area as zeros, as a volume's unwritten part reads: by the
