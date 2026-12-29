@@ -195,6 +195,7 @@ async fn an_ingress_node_serves_every_host_zone_and_certificate_in_the_order_of_
             Arc::clone(node.cluster.repository()),
             Some(kek),
             Vec::new(),
+            None,
             stop.clone(),
         );
         tokio::time::timeout(PATIENCE, async {

@@ -77,8 +77,23 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         ),
         None => {
             let cluster = Cluster::start(node, common, &own.keep.join("ingress")).await?;
-            let learned =
-                cluster::learn(Arc::clone(cluster.repository()), kek, ranges, stop.clone());
+            // The machines' calls a public port's or a host's from is judged
+            // by: on several nodes under their workers' addresses.
+            let machines = addresses
+                .as_str()
+                .parse::<addresses::AddressBlock>()
+                .ok()
+                .map(|block| cluster::Machines {
+                    block,
+                    single_node: flags.single_node_pins.is_some(),
+                });
+            let learned = cluster::learn(
+                Arc::clone(cluster.repository()),
+                kek,
+                ranges,
+                machines,
+                stop.clone(),
+            );
             (cluster, learned)
         }
     };

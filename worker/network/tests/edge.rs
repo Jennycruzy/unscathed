@@ -51,6 +51,15 @@ const CALLERS: Block = Block {
     mask: [255, 255, 255, 0],
 };
 
+/// A machine of the cluster, at an address of the machines' block the
+/// config gives (10.192.0.0/10), and a port whose from is that address alone.
+const A_MACHINE: Address = [10, 192, 0, 9];
+const MACHINES_PORT: u16 = 2424;
+const THE_MACHINE: Block = Block {
+    address: A_MACHINE,
+    mask: [255, 255, 255, 255],
+};
+
 const UNTOUCHED: Trace = Trace {
     action: u32::MAX,
     ifindex: u32::MAX,
@@ -77,7 +86,7 @@ impl Program {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Transport {
     Tcp,
     Udp { checksummed: bool },
@@ -239,6 +248,18 @@ impl Kernel {
             (GUARDED_PORT, protocol::UDP, MACHINE, Some(&[CALLERS][..])),
             (OPEN_PORT, protocol::TCP, MACHINE, None),
             (CLOSED_PORT, protocol::TCP, MACHINE, Some(&[][..])),
+            (
+                MACHINES_PORT,
+                protocol::TCP,
+                MACHINE,
+                Some(&[THE_MACHINE][..]),
+            ),
+            (
+                MACHINES_PORT,
+                protocol::UDP,
+                MACHINE,
+                Some(&[THE_MACHINE][..]),
+            ),
             (LOCAL_PORT, protocol::TCP, LOCAL_MACHINE, None),
             (SAME_TARGET_PORT, protocol::TCP, MACHINE, None),
         ] {
@@ -568,6 +589,25 @@ fn a_port_with_no_from_is_open_to_everyone() {
         destination: (MACHINE, MACHINE_PORT),
     };
     assert_carries(&run.packet, Transport::Tcp, &ends);
+}
+
+/// An entry of from inside the machines' block lets in a machine's call that
+/// a worker handed across, its frame the machine's own, and no packet from
+/// outside bearing that address: a frame from any other sender is no
+/// machine's.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_entry_inside_the_machines_block_lets_in_a_machine_alone() {
+    let mut kernel = Kernel::new();
+    for transport in [Transport::Tcp, Transport::Udp { checksummed: true }] {
+        let mut called = inward(transport, A_MACHINE, MACHINES_PORT);
+        let run = kernel.at_the_edge(&called);
+        assert_eq!(run.action, DROPPED, "from outside, {transport:?}");
+        assert_eq!(run.trace.reason, reason::BLOCKED);
+        called[6..12].copy_from_slice(&hardware(A_MACHINE));
+        let run = kernel.at_the_edge(&called);
+        assert_wrapped_to_the_worker(&run);
+    }
 }
 
 #[test]
