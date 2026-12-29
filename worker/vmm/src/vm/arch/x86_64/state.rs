@@ -16,12 +16,20 @@ const TSC: u32 = 0x10;
 const TSC_DEADLINE: u32 = 0x6e0;
 /// AMD's TSC ratio, whose reset value is 1.0 in its fixed point.
 const TSC_RATIO: u32 = 0xc000_0104;
+const PAT: u32 = 0x277;
+const SMBASE: u32 = 0x9e;
+const KVM_POLL_CONTROL: u32 = 0x4b56_4d05;
 
-/// What MSR `index` holds on a processor made anew: 0 for all but AMD's TSC
-/// ratio, among those one host's KVM lists and another's may not.
+/// What MSR `index` holds on a processor KVM makes anew, the same on every
+/// host: 0 for all but these. An MSR whose value on a new processor is the
+/// host's own (its counters, its microcode, its clock) has none here: 0
+/// stands for it, so that only a state holding 0 leaves it out.
 fn reset_value(index: u32) -> u64 {
     match index {
         TSC_RATIO => 1 << 32,
+        PAT => 0x0007_0406_0007_0406,
+        SMBASE => 0x3_0000,
+        KVM_POLL_CONTROL => 1,
         _ => 0,
     }
 }
@@ -1785,11 +1793,57 @@ mod tests {
         );
     }
 
+    /// The MSRs a processor KVM makes anew holds a value of its host's in:
+    /// what another host's new processor holds is not known, so a state
+    /// leaves them out only at 0.
+    const THE_HOST_S: [u32; 11] = [
+        TSC,
+        0x8b,        // the microcode's revision
+        0x10a,       // the processor's capabilities
+        0xce,        // the platform's information
+        0x1a0,       // the processor's enabled features
+        0x38f,       // Intel's counters, enabled
+        0xc000_0301, // AMD's counters, enabled
+        0x4000_0010, // Hyper-V's: the TSC's frequency
+        0x4000_0020, // Hyper-V's: the reference TSC's frequency
+        0x4000_0022, // Hyper-V's: the frequencies, again
+        0x4000_0023, // Hyper-V's: the APIC's frequency
+    ];
+
+    /// Keeps the table of reset values honest: every MSR a processor KVM
+    /// makes anew here holds what the table says, or is one whose value is
+    /// its host's. An MSR a newer KVM lists, at another value, fails here
+    /// until it is put in one or the other.
     #[test]
-    fn an_msr_s_reset_value_is_0_but_for_amd_s_tsc_ratio() {
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_every_msr_of_a_new_processor_holds_its_reset_value_or_its_host_s() {
+        let kvm = Kvm::new().expect("KVM");
+        let host = Host::new(&kvm).expect("the host");
+        let vm = kvm.create_vm().expect("a VM");
+        super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+            .expect("its interrupt controllers");
+        let vcpu = vm.create_vcpu(0).expect("processor 0");
+        vcpu.set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .expect("KVM takes it");
+        let unlike: Vec<String> = read_msrs(&vcpu, &host.msrs)
+            .expect("its MSRs read")
+            .into_iter()
+            .filter(|msr| msr.data != reset_value(msr.index) && !THE_HOST_S.contains(&msr.index))
+            .map(|msr| format!("{:#x} holds {:#x}", msr.index, msr.data))
+            .collect();
+        assert!(
+            unlike.is_empty(),
+            "not as the table says: {}",
+            unlike.join(", ")
+        );
+    }
+
+    #[test]
+    fn an_msr_s_reset_value_is_0_but_for_those_a_new_processor_sets() {
         assert_eq!(reset_value(0x3a), 0);
         assert_eq!(reset_value(0x48), 0);
         assert_eq!(reset_value(TSC_RATIO), 1 << 32);
+        assert_eq!(reset_value(PAT), 0x0007_0406_0007_0406);
     }
 
     #[test]
