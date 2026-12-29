@@ -752,16 +752,24 @@ pub fn synced(directory: &OwnedFd) -> io::Result<()> {
 /// Whether `entry` is a name init stages `name` under: `.<name>.virtax-<n>`,
 /// for the process number `n` of the init that wrote it.
 fn staged_for(entry: &[u8], name: &[u8]) -> bool {
-    // Staged under the name itself, or, a name too long for that, under its
-    // digest (crate::machine::staged_name): both are cleared for any name, so
-    // a copy an older build staged under the name is found too.
-    let digest = crate::machine::staged_digest(name);
-    [name, digest.as_bytes()].into_iter().any(|stem| {
+    // Staged under the name itself, or under its digest only where the name
+    // itself could not be, for that entry's process number
+    // (crate::machine::staged_name): the clearing is as narrow as the
+    // staging.
+    let number = |stem: &[u8]| {
         entry
             .strip_prefix(b".")
             .and_then(|rest| rest.strip_prefix(stem))
             .and_then(|rest| rest.strip_prefix(b".virtax-"))
-            .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+            .filter(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+            .map(<[u8]>::len)
+    };
+    if number(name).is_some() {
+        return true;
+    }
+    let digest = crate::machine::staged_digest(name);
+    number(digest.as_bytes()).is_some_and(|digits| {
+        1 + name.len() + b".virtax-".len() + digits > crate::machine::NAME_MAX
     })
 }
 
@@ -781,6 +789,9 @@ fn clear_staged(directory: &OwnedFd, names: &BTreeSet<Vec<u8>>) -> io::Result<bo
         .iter()
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_bytes().to_vec())
+        // A told file is never a staged copy: a name told in the directory,
+        // or on record from a telling before, is left whatever it looks like.
+        .filter(|entry| !names.contains(entry))
         .filter(|entry| names.iter().any(|name| staged_for(entry, name)))
         .collect();
     let mut cleared = false;

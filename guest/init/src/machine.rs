@@ -889,7 +889,7 @@ impl Drop for Staged {
 }
 
 /// The longest name a Linux file system takes, in bytes.
-const NAME_MAX: usize = 255;
+pub(crate) const NAME_MAX: usize = 255;
 
 /// The name `name` is staged under by init of process `pid`, beside it:
 /// `.<name>.virtax-<pid>`, or, where that is longer than a name may be,

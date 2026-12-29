@@ -1085,3 +1085,36 @@ fn a_name_longer_than_a_file_system_takes_is_refused_with_nothing_left() {
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(names(&etc), Vec::<String>::new());
 }
+
+/// A short name is never staged under its digest, so a machine's own file of
+/// that form beside it is no staged copy, and stays: the clearing is as
+/// narrow as the staging.
+#[test]
+fn a_file_named_as_a_short_name_s_digest_is_no_staged_copy_and_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let etc = at(root.path(), "/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    let theirs = format!(".{}.virtax-1", crate::machine::staged_digest(b"x"));
+    std::fs::write(etc.join(&theirs), b"THEIRS").unwrap();
+    tell(root.path(), &[file("/etc/x", b"TOLD")], &[]).unwrap();
+    let mut want = vec![theirs.clone(), String::from("x")];
+    want.sort();
+    assert_eq!(names(&etc), want);
+    assert_eq!(std::fs::read(etc.join(&theirs)).unwrap(), b"THEIRS");
+}
+
+/// A told file is never a staged copy: one whose name is a staged form of
+/// another told name in its directory is put in place and stays, at this
+/// telling and the next.
+#[test]
+fn a_told_file_named_as_another_s_staged_copy_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let etc = at(root.path(), "/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    let told = [file("/etc/x", b"X"), file("/etc/.x.virtax-1", b"ALSO")];
+    tell(root.path(), &told, &[]).unwrap();
+    assert_eq!(names(&etc), [".x.virtax-1", "x"]);
+    tell(root.path(), &told, &told).unwrap();
+    assert_eq!(names(&etc), [".x.virtax-1", "x"], "and at the next telling");
+    assert_eq!(std::fs::read(etc.join(".x.virtax-1")).unwrap(), b"ALSO");
+}
