@@ -204,3 +204,109 @@ fn no_keep_or_no_memory_said_is_not_judged() {
     assert!(keep_judged(None, Some(4 * GIB)).is_empty());
     assert!(keep_judged(Some("96GiB"), None).is_empty());
 }
+
+/// What preflight refuses of the cluster's worker with `put_away.keep` set to
+/// `keep` (none when None) on a host with `memory`, of pages of 4 KiB.
+fn keep_refused(keep: Option<&str>, memory: Option<u64>) -> Vec<String> {
+    let put_away = match keep {
+        Some(keep) => format!(
+            "put_away = {{ file = \"/var/lib/virtax/put-away\", size = \"64GiB\", keep = \"{keep}\" }}\n"
+        ),
+        None => "put_away = { file = \"/var/lib/virtax/put-away\", size = \"64GiB\" }\n".to_owned(),
+    };
+    let file = format!(
+        r#"
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.0/24"]
+
+[[control]]
+name = "ctl-0"
+ssh = "c"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "root@w"
+at = "10.0.0.2"
+outside = "eth0"
+{put_away}
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "64GiB"
+
+[[ingress]]
+name = "ingress-0"
+ssh = "i"
+at = "10.0.0.3"
+addresses = ["203.0.113.10"]
+"#
+    );
+    let spec = ClusterSpec::parse(&file).expect("a cluster file");
+    let memory: BTreeMap<String, u64> = memory
+        .map(|said| ("worker-0".to_owned(), said))
+        .into_iter()
+        .collect();
+    let pages = BTreeMap::from([("worker-0".to_owned(), 4096)]);
+    crate::up::keep_refused(&spec, &memory, &pages)
+}
+
+#[test]
+fn a_host_of_two_gib_with_put_away_and_no_keep_is_refused_with_its_memory_and_the_keep_it_leaves() {
+    assert_eq!(
+        keep_refused(None, Some(2 * GIB)),
+        [
+            "worker 'worker-0' (root@w) has put_away and no keep on a host with 2 GiB of memory, which leaves its machines a keep of 0 B (the host's memory less 2 GiB, or a sixteenth of it where that is more): that is under two of the host's pages (8 KiB), which one touch of a machine may take, so every touch would wait for room that never comes; give the host more memory, or take put_away off this worker"
+        ]
+    );
+    assert_eq!(
+        keep_refused(None, Some(1946 * MIB)).len(),
+        1,
+        "as the kernel counts 2 GiB"
+    );
+    assert!(
+        keep_refused(None, Some(4 * GIB)).is_empty(),
+        "2 GiB left to its machines"
+    );
+    assert!(
+        keep_refused(None, None).is_empty(),
+        "a host that says no memory is not judged"
+    );
+}
+
+#[test]
+fn a_keep_under_two_pages_is_refused_and_one_of_two_pages_or_more_goes_on() {
+    assert_eq!(
+        keep_refused(Some("4KiB"), Some(16 * GIB)),
+        [
+            "worker 'worker-0' (root@w) has put_away.keep 4 KiB on a host with 16 GiB of memory: that is under two of the host's pages (8 KiB), which one touch of a machine may take, so every touch would wait for room that never comes; give it a keep of at least 8 KiB"
+        ]
+    );
+    assert_eq!(
+        keep_refused(Some("4KiB"), None).len(),
+        1,
+        "a keep set so is refused whatever the host says"
+    );
+    assert!(keep_refused(Some("8KiB"), Some(16 * GIB)).is_empty());
+    assert!(keep_refused(Some("8GiB"), Some(16 * GIB)).is_empty());
+}
+
+/// The refusal is among the preflight's, before its refusals stop the run:
+/// `run` takes the preflight before any host is changed.
+#[test]
+fn a_keep_under_two_pages_is_among_the_refusals_that_stop_the_run_before_any_host_is_changed() {
+    let up = include_str!("up.rs");
+    let preflight = &up[up.find("async fn preflight(").expect("preflight")..];
+    let refused = preflight
+        .find("failed.extend(keep_refused(")
+        .expect("the preflight refuses such a keep");
+    let stops = preflight
+        .find("preflight_refusal(failed)")
+        .expect("the preflight's refusals stop the run");
+    assert!(refused < stops);
+    assert!(
+        preflight.contains("getconf PAGESIZE") || up.contains("getconf PAGESIZE"),
+        "the host says its pages"
+    );
+}
