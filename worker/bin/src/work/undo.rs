@@ -109,7 +109,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Change::Stayed {
                     machine: id.clone(),
                     why: format!(
-                        "its move to {to} was cut short with no vmm of it left here: it is called off, and it starts here"
+                        "its move to {to} was cut short when its worker {} restarted: it is called off, and the machine starts again on {}",
+                        self.node(),
+                        self.node()
                     ),
                     doing: Doing::Move,
                     point: None,
@@ -127,13 +129,36 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     && moving.as_ref().is_none_or(|moving| *moving == node) =>
             {
                 tracing::info!(%id, %to, "a move cut short with no vmm of it left here is called off: the machine starts here");
+                // The worker it was going to forgets what came of it at once,
+                // not at its next pass.
+                if let Some(mut peer) = self.parts.cluster.peer(to) {
+                    let (id, to, from) = (id.clone(), to.clone(), node.clone());
+                    tokio::spawn(async move {
+                        let forgotten = peer
+                            .forget(crate::proto::ForgetRequest {
+                                machine: id.0.clone(),
+                                from: from.0,
+                                ..Default::default()
+                            })
+                            .await;
+                        if let Err(status) = forgotten {
+                            tracing::warn!(%id, %to, "the worker its move was going to did not forget it: {}", status.message());
+                        }
+                    });
+                }
                 Ok(())
             }
-            Some(Placement::On { on, .. }) if on.as_ref() != Some(&node) => anyhow::bail!(
-                "its move to {to} was agreed before it could be called off: it is not started here"
+            Some(Placement::On { on: Some(on), .. }) => anyhow::bail!(
+                "its move to {to} was agreed before it could be called off: it is on {on} now, and it is not started here"
             ),
-            _ => anyhow::bail!(
-                "its disks are let go here for its move to {to}, which the cluster has not called off yet: it starts here once it has"
+            Some(Placement::On { on: None, .. }) => {
+                anyhow::bail!("the cluster has it on no worker now: it is not started here")
+            }
+            Some(Placement::Gone) => {
+                anyhow::bail!("the cluster no longer has it: it is not started here")
+            }
+            None => anyhow::bail!(
+                "its disks are let go here for its move to {to}, and this worker does not know yet whether the cluster called the move off: it starts here once it has"
             ),
         }
     }
