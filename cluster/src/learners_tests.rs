@@ -107,3 +107,35 @@ fn two_members_with_one_raft_id_leave_that_learner_as_it_is() {
         }
     );
 }
+
+/// The leader's state can lag its membership, which is the newest entry
+/// appended: a learner put in after its member's Join, read with a state
+/// that has not applied that Join, is no learner to take out. So nothing is
+/// set while the applied position is below the membership's own; once it is
+/// there, the learner that is no member goes.
+#[test]
+fn a_learner_whose_join_the_state_read_has_not_applied_is_not_touched() {
+    let state = state::State::default();
+    let membership = membership(&[("w-joined", "10.0.1.1")]);
+    assert!(
+        super::learners_settled(&state, 9, &membership, Some(10)).is_none(),
+        "the state read is below the membership: nothing is set"
+    );
+    assert_eq!(
+        super::learners_settled(&state, 10, &membership, Some(10))
+            .expect("the state read holds all the membership came after")
+            .out,
+        BTreeSet::from([id("w-joined")])
+    );
+}
+
+/// A member with no address (an older build's row, or a join that gave
+/// none) moves no learner to "" nor puts one in there.
+#[test]
+fn a_member_with_no_address_moves_and_puts_in_no_learner() {
+    let mut state = state::State::default();
+    worker(&mut state, "w-live", "");
+    worker(&mut state, "w-new", "");
+    let learners = learners_wanted(&state, &membership(&[("w-live", "10.0.1.1")]));
+    assert!(learners.is_empty(), "{learners:?}");
+}

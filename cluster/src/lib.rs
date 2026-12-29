@@ -204,6 +204,21 @@ pub fn learners_wanted(
     })
 }
 
+/// [`learners_wanted`] when the state read, applied up to `applied`, holds
+/// all that came before `membership`, the entry at `membership_at`: none
+/// while it is below. The membership is the newest entry appended, not the
+/// newest applied, and a learner is put in only after its member's Join is
+/// applied: a state below the membership may lack the Join of a learner it
+/// has, and would take that live learner for no member.
+pub fn learners_settled(
+    state: &state::State,
+    applied: u64,
+    membership: &openraft::Membership<u64, BasicNode>,
+    membership_at: Option<u64>,
+) -> Option<Learners> {
+    (Some(applied) >= membership_at).then(|| learners_wanted(state, membership))
+}
+
 /// [`learners_wanted`], with `id_of` the raft id of a node's name.
 fn learners_wanted_by(
     state: &state::State,
@@ -212,6 +227,7 @@ fn learners_wanted_by(
 ) -> Learners {
     let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
     let mut by_id: BTreeMap<u64, Vec<(String, BasicNode)>> = BTreeMap::new();
+    let mut unaddressed = std::collections::BTreeSet::new();
     for member in state.table::<state::Members>().in_order() {
         let Some(kind) = member.node.as_ref().and_then(|node| node.kind.as_ref()) else {
             continue;
@@ -220,6 +236,13 @@ fn learners_wanted_by(
             proto::learner::Kind::Ingress(proto::Ingress { name, at })
             | proto::learner::Kind::Worker(proto::Worker { name, at }) => (name, at),
         };
+        // A member with no address (an older build's row, or a join that
+        // gave none) is a member: its learner is not taken out, and none is
+        // moved or put in at "".
+        if at.is_empty() {
+            unaddressed.insert(id_of(name));
+            continue;
+        }
         by_id
             .entry(id_of(name))
             .or_default()
@@ -228,7 +251,7 @@ fn learners_wanted_by(
     let mut learners = Learners::default();
     let mut wanted: BTreeMap<u64, BasicNode> = BTreeMap::new();
     for (id, named) in by_id {
-        if voters.contains(&id) {
+        if voters.contains(&id) || unaddressed.contains(&id) {
             continue;
         }
         match <[(String, BasicNode); 1]>::try_from(named) {
@@ -243,7 +266,7 @@ fn learners_wanted_by(
         }
     }
     for (id, node) in membership.nodes() {
-        if voters.contains(id) || learners.shared.contains_key(id) {
+        if voters.contains(id) || learners.shared.contains_key(id) || unaddressed.contains(id) {
             continue;
         }
         match wanted.get(id) {
@@ -276,9 +299,7 @@ fn keep_learners(raft: &Raft, repository: Arc<Repository>) -> LearnersGuard {
     let raft = raft.clone();
     let task = tokio::spawn(async move {
         let mut every = tokio::time::interval(LEARNERS_EVERY);
-        // The term this node last led in, and its last log index when it
-        // took the lead then; the ids last said to be shared.
-        let mut led: Option<(u64, Option<u64>)> = None;
+        // The ids last said to be shared.
         let mut shared: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -286,36 +307,25 @@ fn keep_learners(raft: &Raft, repository: Arc<Repository>) -> LearnersGuard {
             if !raft.is_leader() {
                 continue;
             }
-            let membership = raft
-                .metrics()
-                .borrow_watched()
-                .membership_config
-                .membership()
-                .clone();
-            // A node that has just taken the lead may not have applied yet
-            // all that was committed when it took it: a member whose join
-            // is among that would be taken for none. It looks once it has.
-            let (term, last_log, applied) = {
+            let (membership, membership_at) = {
                 let metrics = raft.metrics();
                 let metrics = metrics.borrow_watched();
                 (
-                    metrics.current_term,
-                    metrics.last_log_index,
-                    metrics.last_applied.as_ref().map(|applied| applied.index),
+                    metrics.membership_config.membership().clone(),
+                    metrics
+                        .membership_config
+                        .log_id()
+                        .as_ref()
+                        .map(|at| at.index),
                 )
             };
-            let since = match led {
-                Some((led_term, since)) if led_term == term => since,
-                _ => {
-                    led = Some((term, last_log));
-                    last_log
-                }
-            };
-            if applied < since {
+            // The membership is the newest entry appended; the state read
+            // must hold all that came before it (learners_settled).
+            let (applied, state) = repository.agreed();
+            let Some(learners) = learners_settled(&state, applied.0, &membership, membership_at)
+            else {
                 continue;
-            }
-            let (_, state) = repository.agreed();
-            let learners = learners_wanted(&state, &membership);
+            };
             if learners.shared != shared {
                 for (id, names) in &learners.shared {
                     tracing::warn!(
