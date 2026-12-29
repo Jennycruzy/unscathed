@@ -1103,6 +1103,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         || super::cannot_run_there(&status).is_some() =>
                 {
                     tracing::warn!(%id, %to, "the worker the machine moved to does not run it ({}): the machine is asked back", status.message());
+                    if let Some(why) = super::cannot_run_there(&status) {
+                        self.never_runs_on(to, &why);
+                    }
                     let back = self.ask_back(id, to).await;
                     asked_back |= back.asked();
                     back_tries += 1;

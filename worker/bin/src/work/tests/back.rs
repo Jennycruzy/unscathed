@@ -752,3 +752,31 @@ async fn a_machine_whose_move_is_undone_is_pointed_back_at_its_own_device() {
         "and only ever at its own device {own}: {pointed:?}"
     );
 }
+
+/// A worker that said it can never run the machine is not asked again in
+/// that run of it: a second move to it, as a drain that picks it again asks,
+/// is called off at once, holds the machine still not once more and asks the
+/// worker nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_to_a_worker_that_said_it_can_never_run_the_machine_is_called_off_at_once() {
+    let name = "prepared-never-runs-cannot-open-back-twice";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    let (pauses_before, expects_before, took) = handed.twice.expect("moved twice");
+    assert_eq!(handed.pauses, pauses_before, "not held still again");
+    assert_eq!(
+        handed.expected.len(),
+        expects_before,
+        "worker-1 is asked nothing again"
+    );
+    assert!(
+        took < Duration::from_secs(2),
+        "called off at once: {took:?}"
+    );
+    let [.., last] = handed.stayed.as_slice() else {
+        panic!("the moves end, each saying why: {:?}", handed.stayed);
+    };
+    assert!(
+        last.contains("worker-1 can never run the machine, as it said before in this run of it"),
+        "{last}"
+    );
+}

@@ -755,6 +755,11 @@ struct Running {
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
+    /// The workers that said they can never run the machine as it runs now
+    /// (CannotRunHere at a move's Expect or its switch), with why: a move to
+    /// one of them is called off before anything is held. Forgotten with the
+    /// run: at the machine's next start, and at this worker's own.
+    never_runs_on: BTreeMap<NodeName, String>,
     /// Whether the vmm may hold a run of the machine that the cluster no
     /// longer has: found at this worker's start, or resumed here since it
     /// was made. A start or a wake whose resume has not gone through holds
@@ -2587,6 +2592,7 @@ fn found_running(
         ends: None,
         told_begin: Arc::default(),
         replaced: Arc::default(),
+        never_runs_on: BTreeMap::new(),
     }
 }
 
@@ -9329,6 +9335,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     running.ends = None;
                     running.given = Given::default();
                     running.altered = alter::Altered::default();
+                    running.never_runs_on.clear();
                 }
             }
             Ok(_) => {
@@ -11843,6 +11850,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             ends: None,
             told_begin: Arc::default(),
             replaced: Arc::default(),
+            never_runs_on: BTreeMap::new(),
         })
     }
 
@@ -11982,6 +11990,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ends: None,
                 told_begin: Arc::default(),
                 replaced: Arc::default(),
+                never_runs_on: BTreeMap::new(),
             }),
             Err(error) => {
                 socket.end().await?;
@@ -13014,6 +13023,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Keeps that `to` can never run the machine in this run of it.
+    fn never_runs_on(&mut self, to: &NodeName, why: &str) {
+        if let Some(running) = self.running.as_mut() {
+            running.never_runs_on.insert(to.clone(), why.to_owned());
+        }
+    }
+
     async fn move_out(
         &mut self,
         id: &MachineId,
@@ -13028,6 +13044,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .as_ref()
             .and_then(|running| alter::change_under_way(&running.has, running.phase, wanted))
         {
+            tracing::warn!(%id, %to, "the move is called off: {why}");
+            self.stay(id, wanted, to, &why, None).await;
+            return Ok(());
+        }
+        // A worker that said it can never run the machine, in this run of it,
+        // is not asked again: a drain that picks it again would hold the
+        // machine still for each try, to be refused each time.
+        if let Some(why) = self
+            .running
+            .as_ref()
+            .and_then(|running| running.never_runs_on.get(to))
+            .cloned()
+        {
+            let why = format!(
+                "{to} can never run the machine, as it said before in this run of it: {why}"
+            );
             tracing::warn!(%id, %to, "the move is called off: {why}");
             self.stay(id, wanted, to, &why, None).await;
             return Ok(());
@@ -13100,7 +13132,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             if let Err(status) = expected {
                 let why = match cannot_run_there(&status) {
-                    Some(why) => format!("{to} can never run the machine: {why}"),
+                    Some(why) => {
+                        self.never_runs_on(to, &why);
+                        format!("{to} can never run the machine: {why}")
+                    }
                     None => format!("{to} does not expect the machine: {}", status.message()),
                 };
                 tracing::warn!(%id, %to, "the move is called off: {why}");
