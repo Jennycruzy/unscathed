@@ -4092,7 +4092,7 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     };
     asked(state, &change.machine, &change.on, &placing);
     let tenth = crate::rules::tenth(state);
-    change_machine(state, &change.machine, |machine| {
+    let answer = change_machine(state, &change.machine, |machine| {
         machine.arriving = None;
         if tenth {
             machine.ended = None;
@@ -4101,7 +4101,13 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
         machine.called_off = None;
         placed(machine, placing);
         wanted(machine)
-    })
+    });
+    // From the fifteenth rules the arrival it ends may have been the last
+    // thing a draining worker waited for: it drains then.
+    if answer.is_ok() && crate::rules::fifteenth(state) {
+        settle_drains(state);
+    }
+    answer
 }
 
 fn asked(state: &mut State, machine: &str, on: &str, placing: &place::Placing) {
@@ -4261,12 +4267,18 @@ fn wake(state: &mut State, change: proto::WakeMachine) -> Applied {
         machine.from.as_deref(),
     )?;
     asked(state, &change.machine, &change.on, &placing);
-    change_machine(state, &change.machine, |machine| {
+    let answer = change_machine(state, &change.machine, |machine| {
         machine.arriving = None;
         machine.set_wanted(Phase::Running);
         placed(machine, placing);
         wanted(machine)
-    })
+    });
+    // From the fifteenth rules the arrival it ends may have been the last
+    // thing a draining worker waited for: it drains then.
+    if answer.is_ok() && crate::rules::fifteenth(state) {
+        settle_drains(state);
+    }
+    answer
 }
 
 fn running(machine: &proto::Placed) -> Result<(), Refusal> {
@@ -4413,6 +4425,11 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
         taken.machine.clone_from(&moved.machine);
     });
     forget_regions(state, &moved.machine);
+    // From the fifteenth rules a machine carried on elsewhere from a point,
+    // with its disks, may leave its draining worker nothing: it drains then.
+    if crate::rules::fifteenth(state) {
+        settle_drains(state);
+    }
     Ok(answer)
 }
 
@@ -4504,6 +4521,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         false => HashSet::new(),
     };
     let times = times_called_off(state, &stayed.machine);
+    let fifteenth = crate::rules::fifteenth(state);
     change_machine(state, &id, |machine| {
         if doing == proto::Doing::Move {
             machine.moving = None;
@@ -4521,6 +4539,12 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             machine.on = None;
             machine.waiting = None;
             machine.gently = None;
+            // From the fifteenth rules a start given up ends the arrival it
+            // was: on no worker, the move can no longer be brought back, and
+            // the worker it came from no longer waits for it.
+            if fifteenth {
+                machine.arriving = None;
+            }
         }
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),

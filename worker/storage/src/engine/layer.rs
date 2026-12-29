@@ -917,6 +917,43 @@ impl Layer {
         }
     }
 
+    /// Where a machine's read of `len` bytes from `at` lies in a part of the
+    /// copy whose sync failed that the pool does not have all of yet: the
+    /// end the push must reach before the read is read from the pool. None
+    /// otherwise, at once and with no lock, unless a sync of the copy failed.
+    pub fn awaits_push(&self, at: u64, len: u64) -> Option<u64> {
+        if !self.store.failed_in(at, len) {
+            return None;
+        }
+        let end = at + len;
+        (self.log().pushed < end).then_some(end)
+    }
+
+    /// Waits until the push has put the log through `end`, or `until`: for a
+    /// machine's read of a part whose sync failed, which waits holding none
+    /// of the layer's read guards (the push's give-back and let-go take them
+    /// for writing). Why not, when the layer is lost meanwhile (the push
+    /// found the part no longer as written), dropped, or the wait ran out.
+    pub fn wait_for_push(&self, end: u64, until: Instant) -> Result<(), NotPushed> {
+        let mut log = self.log();
+        loop {
+            if let Some(why) = self.lost() {
+                return Err(NotPushed::Lost(why.to_owned()));
+            }
+            if log.pushed >= end {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= until || log.dropped {
+                return Err(NotPushed::Waited);
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
     /// Held while a read goes from the map to the log, so that no segment it
     /// was sent to is given back under it.
     pub fn reading(&self) -> RwLockReadGuard<'_, ()> {
@@ -3765,6 +3802,21 @@ fn end_failed_tail(layer: &Layer, log: &mut Log, segment: u64) -> bool {
         .push(tail);
     log.end = (u64::from(tail) + 1) * segment + BLOCK_U64;
     true
+}
+
+/// How long a machine's read of a part whose sync failed waits for the push
+/// to put it in the pool: within a guest's own block timeout.
+pub const FAILED_READ_WAITS: Duration = Duration::from_secs(10);
+
+/// Why a machine's read of a part whose sync failed is not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotPushed {
+    /// The layer can go on here no more: the push found the part no longer
+    /// as written.
+    Lost(String),
+    /// The push did not put it in the pool within [`FAILED_READ_WAITS`], or
+    /// the layer was let go meanwhile.
+    Waited,
 }
 
 /// The parts of `layer`'s copy that failed a sync and that the push has not
