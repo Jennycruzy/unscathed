@@ -226,6 +226,11 @@ async fn moved_after_a_cut_hold(listing: Listing) {
     let held: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
             .unwrap();
+    // A listing that failed as the worker started answers by the move: a
+    // hold freezes nothing the module has not just said is the machine's.
+    if listing == Listing::Fails {
+        memory.0.lock().unwrap().listing = Listing::Lists;
+    }
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
@@ -515,12 +520,20 @@ async fn a_move_after_the_module_named_another_machine_s_region_as_recorded_take
     took_after_the_module_named_another_machine_s_region(Took::Move).await;
 }
 
+/// A hold lists the module's regions again right before it freezes: one
+/// whose listing fails then freezes nothing, and no point of it is taken.
+#[tokio::test]
+async fn a_capture_whose_listing_fails_at_its_hold_freezes_nothing() {
+    took_after_the_module_named_another_machine_s_region(Took::CaptureListingFails).await;
+}
+
 /// What is asked of m after the restart: each takes a point of its memory.
 #[derive(Debug, Clone, Copy)]
 enum Took {
     Capture,
     Hibernation,
     Move,
+    CaptureListingFails,
 }
 
 async fn took_after_the_module_named_another_machine_s_region(took: Took) {
@@ -673,8 +686,41 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         &memory,
         &processes,
     );
+    if let Took::CaptureListingFails = took {
+        memory.0.lock().unwrap().listing = Listing::Fails;
+        let frozen_before = memory.0.lock().unwrap().regions.clone();
+        want(
+            &local,
+            Want::Capture {
+                machine: "m".into(),
+                point: "p1".into(),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            local
+                .state()
+                .points
+                .get(&PointId::from("p1"))
+                .is_none_or(|point| point.taken.is_none()),
+            "no point is taken while the module does not say what its regions are"
+        );
+        assert_eq!(
+            memory.0.lock().unwrap().regions,
+            frozen_before,
+            "nothing is frozen"
+        );
+        second.stop.cancel();
+        second.working.await.unwrap().unwrap();
+        stop.cancel();
+        let _ = serving.await;
+        let _ = peer_serving.await;
+        answering.abort();
+        return;
+    }
     match took {
-        Took::Capture => {
+        Took::Capture | Took::CaptureListingFails => {
             want(
                 &local,
                 Want::Capture {
@@ -708,7 +754,7 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         loop {
             let state = local.state();
             let point = match took {
-                Took::Capture => Some(PointId::from("p1")),
+                Took::Capture | Took::CaptureListingFails => Some(PointId::from("p1")),
                 Took::Hibernation | Took::Move => {
                     state.machines[&MachineId::from("m")].from.clone()
                 }

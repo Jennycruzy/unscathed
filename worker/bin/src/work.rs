@@ -11742,21 +11742,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// otherwise read their layers, which are gone with them. A module that
     /// cannot list its regions leaves the record as it is.
     fn drop_regions_gone(&self, id: &MachineId) {
-        let listed: BTreeMap<RegionName, crate::memory::Listed> = match self.parts.memory.regions()
-        {
-            Ok(Some(listed)) => listed
-                .into_iter()
-                .map(|listed| (listed.name.clone(), listed))
-                .collect(),
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
-                return;
-            }
-        };
+        if let Err(error) = self.regions_verified(id) {
+            tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
+        }
+    }
+
+    /// As [`Self::drop_regions_gone`], failing when the module's listing
+    /// fails: what a hold asks right before it freezes, so that it freezes
+    /// nothing the module has not just said is the machine's. A module that
+    /// cannot list at all (none was released) leaves the record as it is.
+    fn regions_verified(&self, id: &MachineId) -> anyhow::Result<()> {
+        let listed: BTreeMap<RegionName, crate::memory::Listed> =
+            match self.parts.memory.regions()? {
+                Some(listed) => listed
+                    .into_iter()
+                    .map(|listed| (listed.name.clone(), listed))
+                    .collect(),
+                None => return Ok(()),
+            };
         let mut held = lock(&self.held);
         let Some(machine) = held.0.get_mut(id) else {
-            return;
+            return Ok(());
         };
         machine.regions.retain(|region| match listed.get(&region.name) {
             None => {
@@ -11769,6 +11775,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             Some(_) => true,
         });
+        Ok(())
     }
 
     fn make(
@@ -12126,6 +12133,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect(),
             _ => found.disks.clone(),
         };
+        // Listed again right before the freeze: a region the record holds is
+        // frozen only while the module has it as this machine's.
+        self.regions_verified(id).context(
+            "the host module does not say what its regions are, so nothing of the machine is frozen",
+        )?;
         let held = lock(&self.held)
             .0
             .get(id)

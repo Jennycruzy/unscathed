@@ -659,6 +659,17 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
 /// and the entry goes as one whose region is gone.
 #[tokio::test]
 async fn a_left_over_whose_name_is_another_machine_s_region_now_removes_nothing_of_it() {
+    left_over_named_another_s(false).await;
+}
+
+/// As above, before the machine's next attempt: it removes nothing of the
+/// other machine's region and is not held up by it, mapped or not.
+#[tokio::test]
+async fn a_next_attempt_removes_nothing_of_another_machine_s_region_its_left_over_names() {
+    left_over_named_another_s(true).await;
+}
+
+async fn left_over_named_another_s(by_next_attempt: bool) {
     let alone = Alone::start();
     let id = MachineId::from("mch_p");
     let under = alone.brought("mch_p.18ed0001");
@@ -680,7 +691,14 @@ async fn a_left_over_whose_name_is_another_machine_s_region_now_removes_nothing_
             crate::work::memory_name(&MachineId::from("mch_x")),
         );
     }
-    alone.worker.shared.sweep_left_over();
+    match by_next_attempt {
+        true => alone
+            .worker
+            .shared
+            .remove_left_over(&id, durable::Keeping::Synced)
+            .expect("the machine's next attempt is not held up by another machine's region"),
+        false => alone.worker.shared.sweep_left_over(),
+    }
     assert_eq!(
         alone
             .memory
