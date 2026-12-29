@@ -7,6 +7,7 @@ mod dns;
 mod ending;
 mod fits;
 mod gic;
+mod hibernated;
 mod inside;
 mod link;
 #[cfg(test)]

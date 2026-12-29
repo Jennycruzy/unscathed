@@ -2147,6 +2147,27 @@ impl Network {
         Ok(Connections { public, outside })
     }
 
+    /// Whether the routes last applied still give a public port to `flow`'s
+    /// machine at its port and transport: a public flow kept from before is
+    /// that machine's only while so. None applied yet gives none.
+    pub fn publishes(&self, flow: &crate::Flow) -> bool {
+        self.published.as_ref().is_some_and(|published| {
+            published.contains(&maps::Published {
+                machine: flow.machine.octets(),
+                machine_port: flow.machine_port.to_be_bytes(),
+                protocol: entries::protocol(flow.transport),
+                _pad: 0,
+            })
+        })
+    }
+
+    /// The machine whose address `address` is, as the routes last applied
+    /// say: once it is, nothing the forgetting of an address that left its
+    /// machine does takes what is carried for it.
+    pub fn owner_of(&self, address: Ipv4Addr) -> Option<&str> {
+        self.owners.get(&address).map(String::as_str)
+    }
+
     pub fn carry(&mut self, connections: &Connections, left_behind: Duration) -> Result<(), Error> {
         self.carry_for(&[], connections, left_behind).map(drop)
     }
