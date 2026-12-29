@@ -3744,6 +3744,20 @@ async fn fetched_into(
 #[error("this host does not take the machine's {0}")]
 struct RegisterNotTaken(String);
 
+/// Why a start the vmm refused ends at its start, in the vmm's words: it
+/// cannot build the machine on this host, or this host's KVM does not take a
+/// register its state holds.
+fn ended_at_its_start(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<CannotBuild>()
+        .map(|cannot| cannot.0.clone())
+        .or_else(|| {
+            error
+                .downcast_ref::<RegisterNotTaken>()
+                .map(ToString::to_string)
+        })
+}
+
 /// The register a status of the vmm says this host does not take, if any.
 fn not_taken(status: &tonic::Status) -> Option<String> {
     virtax_program::failure_detail::<vmm::NotTaken>(status, "virtax.vmm.NotTaken")
@@ -9953,18 +9967,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // Only a start of a machine the record has not seen run is an
                 // end at its start: one the record says runs (carried on here,
                 // or whose vmm went) fails as any work does, and is backed off.
+                // A register of the state this host's KVM does not take ends
+                // such a start too: no state of the machine runs here as it is.
                 match res {
                     Err(error)
-                        if error.downcast_ref::<CannotBuild>().is_some()
+                        if ended_at_its_start(&error).is_some()
                             && !matches!(wanted.phase, Phase::Running | Phase::Paused) =>
                     {
                         tracing::warn!(%id, "{error:#}");
                         waiting::over(id, waiting::Source::Worker);
-                        self.ended = Some(
-                            error
-                                .downcast_ref::<CannotBuild>()
-                                .map(|cannot| cannot.0.clone()),
-                        );
+                        self.ended = Some(ended_at_its_start(&error));
                     }
                     res => res?,
                 }
