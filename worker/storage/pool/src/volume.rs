@@ -308,6 +308,12 @@ pub(crate) struct Shared {
     sessions: AtomicU64,
     pub paths: Paths,
     path_wakes: Vec<Wake>,
+    /// Holds, for a test, the watch's dropping of connections with an
+    /// overdue command, so that a send's own bound ends one first.
+    #[cfg(test)]
+    pub overdue_held: AtomicBool,
+    #[cfg(test)]
+    pub after_a_failed_send: crate::link::AfterAFailedSend,
     refusing_said: AtomicBool,
     log_refused: AtomicBool,
 }
@@ -380,6 +386,10 @@ impl Shared {
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
             path_wakes: (0..paths.len()).map(|_| Wake::default()).collect(),
+            #[cfg(test)]
+            overdue_held: AtomicBool::new(false),
+            #[cfg(test)]
+            after_a_failed_send: Arc::default(),
             paths,
             refusing_said: AtomicBool::new(false),
             log_refused: AtomicBool::new(false),
@@ -1285,6 +1295,10 @@ impl Shared {
                     continue;
                 }
                 any |= self.paths.serves(link.session.at);
+                #[cfg(test)]
+                if self.overdue_held.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if link.overdue(now) {
                     tracing::warn!(lane = link.lane, path = %link.session.path, "pool command overdue, dropping its connection");
                     link.kill(Fault::Stalled);
