@@ -56,6 +56,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How often a copy found running is compared again while what the
 /// configuration says of it cannot be known yet.
 const RECHECK: Duration = Duration::from_secs(5);
+const LONGEST_RECHECK: Duration = Duration::from_secs(60);
 /// Beside the pid files: what each copy was started with, and the key that
 /// stands a secret's value in for it there.
 const STARTED: &str = ".started";
@@ -493,16 +494,24 @@ impl Hosts {
     }
 
     /// What `service` would be started with now, as far as it can be told
-    /// without changing anything: none of its files are fetched, and its
-    /// command line is left empty when its image is not the one kept.
-    fn wanted(&self, service: &HostService, place: &Place) -> anyhow::Result<Started> {
+    /// without changing anything, and whether its registry answered: none of
+    /// its files are fetched, its command line is left empty when its image
+    /// is not the one kept, and its kept files stand in for what a registry
+    /// that did not give the image would say.
+    fn wanted(&self, service: &HostService, place: &Place) -> anyhow::Result<(Started, Answered)> {
         let kept = kept_digest(place).map(|(digest, _)| digest);
         let said = place.directory.join(SAYS);
-        let image = match self.fetch.resolve(service.image.as_str()) {
-            Ok(digest) => digest,
-            Err(error) => kept.clone().filter(|_| said.is_file()).ok_or_else(|| {
-                error.context(format!("its image {} cannot be had", service.image))
-            })?,
+        let (image, answered) = match self.fetch.resolve(service.image.as_str()) {
+            Ok(digest) => (digest, Answered::Yes),
+            Err(error) => {
+                let answered = Answered::by(&error);
+                (
+                    kept.clone().filter(|_| said.is_file()).ok_or_else(|| {
+                        error.context(format!("its image {} cannot be had", service.image))
+                    })?,
+                    answered,
+                )
+            }
         };
         let argv = if kept.as_deref() == Some(image.as_str()) {
             let says: Says = serde_json::from_slice(&fs::read(&said)?)?;
@@ -511,12 +520,15 @@ impl Hosts {
             Vec::new()
         };
         let (_, variables) = variables(service, &*self.secret, &self.key()?)?;
-        Ok(Started {
-            image,
-            argv,
-            config: hex(&Sha256::digest(config_text(service))),
-            variables,
-        })
+        Ok((
+            Started {
+                image,
+                argv,
+                config: hex(&Sha256::digest(config_text(service))),
+                variables,
+            },
+            answered,
+        ))
     }
 
     /// The copy found running of `service` held against what the
@@ -540,8 +552,13 @@ impl Hosts {
             return Compared::Differs("nothing says what it was started with".to_owned());
         };
         match self.wanted(service, &place) {
-            Ok(now) if now == recorded => Compared::Same,
-            Ok(now) => {
+            // Its registry did not give its image: what it runs is not known
+            // to be what its image is now, and it is held against it until then.
+            Ok((now, answered)) if now == recorded => match answered.held() {
+                Some(why) => Compared::Unknown(why.to_owned()),
+                None => Compared::Same,
+            },
+            Ok((now, _)) => {
                 Compared::Differs(format!("its {} changed", recorded.differs(&now).join(", ")))
             }
             Err(why) => Compared::Unknown(format!("{why:#}")),
@@ -604,42 +621,63 @@ impl Hosts {
             {
                 let since = Instant::now();
                 let mut compared_at = Instant::now();
+                let mut recheck = RECHECK;
+                // Held against its registry on a task of its own: a registry
+                // that holds the try keeps neither the end of the process nor
+                // the stop from being seen.
+                let mut comparing: Option<tokio::task::JoinHandle<Compared>> = None;
                 let ended = loop {
                     if let Some(ended) = process.ended() {
                         break Some(ended);
                     }
-                    if unchecked.is_some() && compared_at.elapsed() >= RECHECK {
-                        compared_at = Instant::now();
+                    if unchecked.is_some()
+                        && comparing.is_none()
+                        && compared_at.elapsed() >= recheck
+                    {
                         let (hosts, service) = (Arc::clone(&self), service.clone());
-                        let pid = process.pid();
-                        let compared =
-                            tokio::task::spawn_blocking(move || hosts.compare(&service)).await;
-                        match compared {
-                            Ok(Compared::Same) => {
-                                tracing::info!(
-                                    service = name,
-                                    pid,
-                                    "the host service found running was started as the configuration says now; it is kept"
-                                );
-                                unchecked = None;
-                            }
-                            Ok(Compared::Differs(what)) => {
-                                tracing::info!(
-                                    service = name,
-                                    pid,
-                                    what,
-                                    "the host service found running differs from the configuration; it is replaced"
-                                );
-                                pause = FIRST_PAUSE;
-                                break None;
-                            }
-                            Ok(Compared::Unknown(why)) => unchecked = Some(why),
-                            Err(error) => tracing::error!(service = name, "{error}"),
-                        }
+                        comparing =
+                            Some(tokio::task::spawn_blocking(move || hosts.compare(&service)));
                     }
-                    tokio::select! {
+                    let compared = tokio::select! {
                         () = stop.cancelled() => return,
-                        () = tokio::time::sleep(WATCH) => {}
+                        () = tokio::time::sleep(WATCH) => None,
+                        compared = async {
+                            match comparing.as_mut() {
+                                Some(handle) => handle.await,
+                                None => std::future::pending().await,
+                            }
+                        } => Some(compared),
+                    };
+                    let Some(compared) = compared else {
+                        continue;
+                    };
+                    comparing = None;
+                    compared_at = Instant::now();
+                    let pid = process.pid();
+                    match compared {
+                        Ok(Compared::Same) => {
+                            tracing::info!(
+                                service = name,
+                                pid,
+                                "the host service found running was started as the configuration says now; it is kept"
+                            );
+                            unchecked = None;
+                        }
+                        Ok(Compared::Differs(what)) => {
+                            tracing::info!(
+                                service = name,
+                                pid,
+                                what,
+                                "the host service found running differs from the configuration; it is replaced"
+                            );
+                            pause = FIRST_PAUSE;
+                            break None;
+                        }
+                        Ok(Compared::Unknown(why)) => {
+                            unchecked = Some(why);
+                            recheck = (recheck * 2).min(LONGEST_RECHECK);
+                        }
+                        Err(error) => tracing::error!(service = name, "{error}"),
                     }
                 };
                 let Some(ended) = ended else {
@@ -720,7 +758,7 @@ impl Hosts {
             (Some((uid, _)), Some(found)) if found.uid != uid => Fresh::Always,
             _ => Fresh::IfChanged,
         };
-        let (image, says, how) =
+        let (image, says, how, answered) =
             keep_files(&place, service, &*self.fetch, &durable::Disk, user, fresh)?;
         let (variables, kept) = variables(service, &*self.secret, &self.key()?)?;
         let text = config_text(service);
@@ -884,8 +922,14 @@ impl Hosts {
         Ok(Running {
             process: Process::Child(child),
             // Run on files from before, it is held against its registry again
-            // and again, and replaced once they can be fetched and made safe.
-            unchecked: (how == FilesKept::Before).then(|| FROM_BEFORE.to_owned()),
+            // and again, and replaced once they can be fetched and made safe;
+            // run on its kept files because its registry did not answer, it is
+            // held against it until it does, and started again once on its
+            // image if that has changed.
+            unchecked: match (how, answered) {
+                (FilesKept::Before, _) => Some(FROM_BEFORE.to_owned()),
+                (FilesKept::Safe, answered) => answered.held().map(str::to_owned),
+            },
         })
     }
 }
@@ -1084,6 +1128,43 @@ enum Fresh {
 /// What is said while a service runs on files a build before kept.
 const FROM_BEFORE: &str = "its files were kept by a build before and not made safe: they are used as they are, and fetched again as soon as its registry answers";
 
+/// Why a copy run on its kept files is held against its registry: the
+/// registry did not answer when it was started or found.
+const UNANSWERED: &str = "its registry did not answer: it runs on its kept files, and is held against its registry until it does";
+
+/// Why a copy run on its kept files is held against its registry: the
+/// registry answered, and refused its image.
+const REFUSED: &str = "its registry refused its image: it runs on its kept files, and is held against its registry until it gives it";
+
+/// Whether a host service's registry gave its image when asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    Yes,
+    No,
+    Refused,
+}
+
+impl Answered {
+    /// What a registry that did not give the image did, by the error's type:
+    /// a refusal (no such image, or not one to be had) is an answer, and
+    /// anything else is none.
+    fn by(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<virtax_images::ImageError>() {
+            Some(virtax_images::ImageError::NoSuchImage { .. }) => Self::Refused,
+            _ => Self::No,
+        }
+    }
+
+    /// Why a copy is held against its registry, when it is.
+    fn held(self) -> Option<&'static str> {
+        match self {
+            Self::Yes => None,
+            Self::No => Some(UNANSWERED),
+            Self::Refused => Some(REFUSED),
+        }
+    }
+}
+
 /// The service's files as its image has them, the image's digest, and how
 /// the files were kept. The files are whole only once made safe: unpacked
 /// aside, synced, renamed into place, and only then are what the image says
@@ -1096,7 +1177,7 @@ fn keep_files(
     steps: &dyn durable::Steps,
     user: Option<(u32, u32)>,
     fresh: Fresh,
-) -> anyhow::Result<(String, Says, FilesKept)> {
+) -> anyhow::Result<(String, Says, FilesKept, Answered)> {
     let digest = fetch
         .resolve(service.image.as_str())
         .with_context(|| format!("its image {} cannot be had", service.image));
@@ -1109,7 +1190,7 @@ fn keep_files(
         (Ok(digest), Some((was, FilesKept::Safe)))
             if *was == digest && fresh == Fresh::IfChanged =>
         {
-            return Ok((digest, kept_says()?, FilesKept::Safe));
+            return Ok((digest, kept_says()?, FilesKept::Safe, Answered::Yes));
         }
         (Ok(digest), _) => digest,
         (Err(error), Some((was, how))) => {
@@ -1121,7 +1202,8 @@ fn keep_files(
                     tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}")
                 }
             }
-            return Ok((was.clone(), kept_says()?, *how));
+            let answered = Answered::by(&error);
+            return Ok((was.clone(), kept_says()?, *how, answered));
         }
         (Err(error), None) => return Err(error),
     };
@@ -1140,11 +1222,12 @@ fn keep_files(
         Err(error) => match &kept {
             Some((was, FilesKept::Before)) => {
                 tracing::warn!(service = %service.name, "{error:#}; {FROM_BEFORE}");
-                return Ok((was.clone(), kept_says()?, FilesKept::Before));
+                return Ok((was.clone(), kept_says()?, FilesKept::Before, Answered::No));
             }
+            // An unpack's error does not tell a refusal from no answer.
             Some((was, FilesKept::Safe)) if fresh == Fresh::Always => {
                 tracing::warn!(service = %service.name, "{error:#}; the files kept before are used, and given to the service's user");
-                return Ok((was.clone(), kept_says()?, FilesKept::Safe));
+                return Ok((was.clone(), kept_says()?, FilesKept::Safe, Answered::No));
             }
             _ => return Err(error),
         },
@@ -1191,7 +1274,7 @@ fn keep_files(
         durable::Keeping::Synced,
     )
     .map_err(|error| anyhow::anyhow!("the digest a build before kept is not removed: {error}"))?;
-    Ok((digest, says, FilesKept::Safe))
+    Ok((digest, says, FilesKept::Safe, Answered::Yes))
 }
 
 fn config_text(service: &HostService) -> String {

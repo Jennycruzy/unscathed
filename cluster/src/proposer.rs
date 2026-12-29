@@ -475,6 +475,7 @@ impl Proposer {
         let raise = Change {
             change: Some(crate::proto::change::Change::RaiseRules(
                 crate::proto::RaiseRules {
+                    controls: Vec::new(),
                     to: self.applies.to,
                     judged: Vec::new(),
                 },
@@ -675,6 +676,15 @@ impl Proposer {
     }
 }
 
+/// What the leader says of a node that says it holds addresses and is no
+/// member by the name it reports as: from the fourteenth rules it holds
+/// none, and at the raise into them what it held is held by none.
+pub const NOT_A_MEMBER: &str = "this node says it holds addresses and is not a member by the name it reports as: join it under that name, or its addresses are held by none from rules 14";
+
+/// How often the leader says again, while it lasts, what [`NOT_A_MEMBER`]
+/// says of a node.
+pub const SAID_AGAIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
 pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
 /// What holds each node up, as it last said, by name.
@@ -694,6 +704,8 @@ pub struct Nodes {
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
+    /// When the leader last said that each node holds nothing as no member.
+    unheld: Mutex<BTreeMap<String, std::time::Instant>>,
     raise_due: crate::RaiseDue,
     raise_answer: crate::RaiseAnswer,
     reports_answer: crate::ReportsAnswer,
@@ -978,6 +990,8 @@ fn figure_moved(recorded: Option<u64>, told: Option<u64>) -> bool {
     }
 }
 
+/// [`capacity_told_at`] below the fourteenth rules.
+#[cfg(test)]
 pub(crate) fn capacity_told(
     member: &crate::proto::Member,
     kept: Option<&crate::proto::WorkerPool>,
@@ -985,6 +999,24 @@ pub(crate) fn capacity_told(
     from: &str,
     usage: &crate::proto::Usage,
 ) -> Option<crate::proto::Capacity> {
+    capacity_told_at(member, kept, sizes, from, usage, false)
+}
+
+/// The capacity a worker's usage tells, when it moved from what `member`
+/// records. From the fourteenth rules, what a worker that puts memory away
+/// lets its machines hold too; below them that is never told, so that a
+/// record that cannot keep it is not told it at every report.
+pub(crate) fn capacity_told_at(
+    member: &crate::proto::Member,
+    kept: Option<&crate::proto::WorkerPool>,
+    sizes: &std::collections::HashMap<String, u64>,
+    from: &str,
+    usage: &crate::proto::Usage,
+    fourteenth: bool,
+) -> Option<crate::proto::Capacity> {
+    let memory_kept = usage
+        .memory_kept
+        .filter(|told| fourteenth && member.memory_kept != Some(*told));
     let sized = (usage.cpus, usage.memory_total) != (0, 0)
         && (member.cpus.unwrap_or(0), member.memory_total.unwrap_or(0))
             != (usage.cpus, usage.memory_total);
@@ -1016,30 +1048,37 @@ pub(crate) fn capacity_told(
             .get(&volume.pool)
             .is_none_or(|size| volume.size > *size)
     });
-    (sized || memory || away || overcommit.is_some() || pool || grown || disk).then(|| {
-        crate::proto::Capacity {
-            node: from.to_owned(),
-            cpus: usage.cpus,
-            memory_total: usage.memory_total,
-            memory_in_use: in_use,
-            overcommit,
-            memory_reclaimable: reclaimable,
-            memory_put_away: put_away,
-            put_away_room: room,
-            put_away_told: away,
-            disk_told: disk,
-            pool: if pool { usage.pool.clone() } else { Vec::new() },
-            segment: if pool { usage.segment } else { 0 },
-            volumes: if grown {
-                usage.volumes.clone()
-            } else {
-                Vec::new()
-            },
-            disk: usage.disk.filter(|_| disk),
-            disk_used: usage.disk_used.filter(|_| disk),
-            disk_unpushed: usage.disk_unpushed.filter(|_| disk),
-            disk_cached: usage.disk_cached.filter(|_| disk),
-        }
+    (sized
+        || memory
+        || away
+        || overcommit.is_some()
+        || pool
+        || grown
+        || disk
+        || memory_kept.is_some())
+    .then(|| crate::proto::Capacity {
+        node: from.to_owned(),
+        cpus: usage.cpus,
+        memory_total: usage.memory_total,
+        memory_in_use: in_use,
+        overcommit,
+        memory_reclaimable: reclaimable,
+        memory_put_away: put_away,
+        put_away_room: room,
+        put_away_told: away,
+        disk_told: disk,
+        pool: if pool { usage.pool.clone() } else { Vec::new() },
+        segment: if pool { usage.segment } else { 0 },
+        volumes: if grown {
+            usage.volumes.clone()
+        } else {
+            Vec::new()
+        },
+        disk: usage.disk.filter(|_| disk),
+        disk_used: usage.disk_used.filter(|_| disk),
+        disk_unpushed: usage.disk_unpushed.filter(|_| disk),
+        disk_cached: usage.disk_cached.filter(|_| disk),
+        memory_kept,
     })
 }
 
@@ -1206,6 +1245,8 @@ pub(crate) fn built_told(
         build: build.to_owned(),
         applies,
         size,
+        // A member's build: never told as a control node's of itself.
+        of_itself: false,
     })
 }
 
@@ -1269,6 +1310,25 @@ impl Nodes {
         if let Ok(mut seen) = self.seen.lock() {
             seen.insert(from.to_owned(), std::time::Instant::now());
         }
+    }
+
+    /// Says, at warn, that `node` holds none of the addresses it says it
+    /// holds, being no member by the name it reports as: once, and once an
+    /// hour while it goes on saying so.
+    fn say_unheld(&self, node: &str, held: &[crate::proto::RangeHeld]) {
+        let now = std::time::Instant::now();
+        let Ok(mut said) = self.unheld.lock() else {
+            return;
+        };
+        if said
+            .get(node)
+            .is_some_and(|at| now.saturating_duration_since(*at) < SAID_AGAIN)
+        {
+            return;
+        }
+        said.insert(node.to_owned(), now);
+        let addresses: Vec<&str> = held.iter().map(|one| one.address.as_str()).collect();
+        tracing::warn!(node, addresses = addresses.join(", "), "{}", NOT_A_MEMBER);
     }
 
     fn told_applies(&self, from: &str, applies: Option<crate::proto::Applies>) {
@@ -1514,8 +1574,14 @@ impl nodes_server::Nodes for Nodes {
             .cloned();
         if leading
             && let Some(member) = recorded
-            && let Some(capacity) =
-                capacity_told(&member, kept.as_ref(), &sizes, &request.from, &usage)
+            && let Some(capacity) = capacity_told_at(
+                &member,
+                kept.as_ref(),
+                &sizes,
+                &request.from,
+                &usage,
+                crate::rules::fourteenth(&agreed),
+            )
         {
             let change = Change {
                 change: Some(crate::proto::change::Change::Capacity(capacity)),
@@ -1699,7 +1765,11 @@ impl nodes_server::Nodes for Nodes {
             .table::<crate::state::Listeners>()
             .get(&request.from)
             .and_then(|listener| listener.dns.clone());
-        if leading && (held != self.holds(&request.from) || config.dns != listens) {
+        let may_hold = crate::apply::may_hold(&self.repository.agreed().1, &request.from);
+        if leading && !may_hold && !held.is_empty() {
+            self.say_unheld(&request.from, &held);
+        }
+        if leading && may_hold && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {
                 change: Some(crate::proto::change::Change::HoldAddresses(
                     crate::proto::HoldAddresses {
@@ -1733,6 +1803,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         ranges: cluster.common.ranges.clone(),
         repository: Arc::clone(&cluster.repository),
         builds: Mutex::default(),
+        unheld: Mutex::default(),
         raise_due: Arc::clone(&cluster.raise_due),
         raise_answer: Arc::clone(&cluster.raise_answer),
         reports_answer: Arc::clone(&cluster.reports_answer),

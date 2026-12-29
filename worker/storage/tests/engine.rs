@@ -855,9 +855,13 @@ impl Place {
     fn small_on_zonal() -> Self {
         let mut place = Self::small();
         let mut settings = suite_settings(512 * MIB, place.segment);
-        // A request's own deadline as in production: the store's tests wait
-        // out its limits as a worker would, past the suite's shorter one.
-        settings.request = virtax_storage::bucket::Settings::new("", 0, 1).request;
+        // A request's own deadline and the volume's patience as in
+        // production: the store's tests wait out its limits as a worker
+        // would, past the suite's shorter ones, which a machine loaded with
+        // other tests can outrun while the stand-in paces its moves.
+        let production = virtax_storage::bucket::Settings::new("", 0, 1);
+        settings.request = production.request;
+        settings.patience = production.patience;
         place.bucket = Some((TestBucket::zonal(), settings));
         place.tally = None;
         place
@@ -3762,6 +3766,25 @@ impl Through for Limited {
 
 through!(Limited);
 
+/// The pool the environment names, from this host: sixteen paths from its
+/// first address. A variable not set fails the test in words naming it.
+fn pool_target(host_id: &str) -> virtax_pool::Target {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let first: std::net::Ipv4Addr = var("VIRTAX_TRY_POOL_ADDR")
+        .parse()
+        .expect("VIRTAX_TRY_POOL_ADDR is an IPv4 address");
+    virtax_pool::Target {
+        paths: (0..16)
+            .map(|i| {
+                std::net::SocketAddr::from((std::net::Ipv4Addr::from(u32::from(first) + i), 4420))
+            })
+            .collect(),
+        subsystem: var("VIRTAX_TRY_POOL_SUBSYSTEM"),
+        host_nqn: var("VIRTAX_TRY_POOL_HOST_NQN"),
+        host_id: uuid(host_id),
+    }
+}
+
 #[test]
 #[ignore = "needs the pool: run by worker/storage/try/engine-on-worker"]
 fn on_the_pool() {
@@ -3775,17 +3798,10 @@ fn on_the_pool() {
         .expect("a clock")
         .as_secs();
     let gib = 1u64 << 30;
-    let target = virtax_pool::Target {
-        paths: (180..196)
-            .map(|last| std::net::SocketAddr::from(([10, 248, 213, last], 4420)))
-            .collect(),
-        subsystem: "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block".to_owned(),
-        host_nqn: "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB".to_owned(),
-        host_id: uuid(&host_id),
-    };
+    let target = pool_target(&host_id);
     let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
         target,
-        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        nguid: uuid(&std::env::var("VIRTAX_TRY_POOL_NGUID").expect("VIRTAX_TRY_POOL_NGUID")),
         connections: 8,
         timeout: Duration::from_secs(10),
     })
@@ -4064,15 +4080,8 @@ fn bring_on_the_pool() {
         .and_then(|count| count.parse().ok())
         .unwrap_or(8);
     let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
-        target: virtax_pool::Target {
-            paths: (180..196)
-                .map(|last| std::net::SocketAddr::from(([10, 248, 213, last], 4420)))
-                .collect(),
-            subsystem: "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block".to_owned(),
-            host_nqn: "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB".to_owned(),
-            host_id: uuid(&host_id),
-        },
-        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        target: pool_target(&host_id),
+        nguid: uuid(&std::env::var("VIRTAX_TRY_POOL_NGUID").expect("VIRTAX_TRY_POOL_NGUID")),
         connections,
         timeout: Duration::from_secs(10),
     })
@@ -7464,33 +7473,121 @@ fn a_wait_is_said_half_a_second_in_however_often_turns_let_go_of_something() {
 /// Writes that begin to wait again soon after a turn that let go of
 /// something, if not of all it wanted: the keeper takes a turn at once, not
 /// at the end of its back-off.
+///
+/// Timed from the first turn, which the back-off runs from: a keeper that
+/// waits its back-off out takes the next turn a second after it, whatever
+/// the load, while one that ends it takes it a look or two after the writes
+/// begin to wait. A try whose own steps up to the new wait took long enough
+/// to leave the two apart by less than the margin tells nothing, and is
+/// taken again.
 #[test]
 fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
+    // The keeper's first back-off after a turn that let go of something.
+    const BACK_OFF: Duration = Duration::from_secs(1);
+    const SETUP_MOST: Duration = Duration::from_millis(300);
+    let mut tries = Vec::new();
+    for _ in 0..5 {
+        let place = Place::small();
+        let mut model = Model::new(8 * MIB);
+        open_on(&place, "worker-0");
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 71, 200);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        // Its pushes quiet first: a push that lands ends a back-off too, and
+        // would hide the end the test is for.
+        let mut said = engine.droppable_said();
+        let mut quiet = std::time::Instant::now();
+        while quiet.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = engine.droppable_said();
+            if now != said {
+                said = now;
+                quiet = std::time::Instant::now();
+            }
+        }
+        let watched = Watched::new(&engine, 0);
+        // Seen as soon as it is counted: the back-off runs from its end.
+        let since = std::time::Instant::now();
+        let first = loop {
+            let kept = engine.room_kept();
+            if kept.turns == 1 {
+                break kept;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(3),
+                "the room keeper did not get there: {kept:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let turned = std::time::Instant::now();
+        assert!(first.freed > 0, "the turn let go of something: {first:?}");
+        watched.set(PLENTY);
+        until_seen(&engine, false);
+        watched.set(0);
+        until_seen(&engine, true);
+        let setup = turned.elapsed();
+        until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
+        let next = turned.elapsed();
+        // Anything said droppable from before the first turn on.
+        let moved = engine.droppable_said() != said;
+        drop(watched);
+        model.check(&disk);
+        let _ = engine.stop();
+        tries.push((setup, next));
+        // A copy made droppable between the turns ends the back-off by
+        // itself: such a try tells nothing of the end the test is for.
+        if setup > SETUP_MOST || moved {
+            continue;
+        }
+        // A keeper that waited its back-off out reads a second or more.
+        assert!(
+            next < BACK_OFF - Duration::from_millis(50),
+            "the next turn came {next:?} after the first, {:?} after the writes began to wait again, in a back-off of {BACK_OFF:?}; tries {tries:?}",
+            next - setup
+        );
+        return;
+    }
+    panic!("no try came to the new wait within {SETUP_MOST:?} of the first turn: {tries:?}");
+}
+
+/// Something made droppable by another during a turn that let go of
+/// nothing (a push landing, a layer made whole) ends the back-off that
+/// follows the turn: the keeper's next turn comes within a look, not at the
+/// end of its back-off.
+#[test]
+fn a_copy_made_droppable_by_another_during_a_turn_ends_the_back_off() {
+    const BACK_OFF: Duration = Duration::from_secs(1);
     let place = Place::small();
-    let mut model = Model::new(8 * MIB);
-    open_on(&place, "worker-0");
     let engine = place.worker("worker-0");
-    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-    scribble(&mut model, &disk, 71, 200);
-    disk.flush().expect("a flush");
-    settle(&engine);
     let watched = Watched::new(&engine, 0);
     let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
-    assert!(first.freed > 0, "the turn let go of something: {first:?}");
-    watched.set(PLENTY);
-    until_seen(&engine, false);
-    watched.set(0);
-    until_seen(&engine, true);
-    let waiting = std::time::Instant::now();
-    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
-    assert!(
-        waiting.elapsed() < Duration::from_millis(500),
-        "the next turn came {:?} after the writes began to wait again, in a back-off of 1 s",
-        waiting.elapsed()
-    );
+    assert_eq!(first.freed, 0, "nothing here to let go of: {first:?}");
+    // The second turn lets go of nothing too (its back-off a second, then
+    // two); another says, during it, that a copy may be droppable.
+    let saying = Arc::clone(&engine);
+    let said = Arc::new(std::sync::Mutex::new(None));
+    let at = Arc::clone(&said);
+    engine.during_next_turn(move || {
+        saying.say_droppable();
+        *at.lock().expect("said") = Some(std::time::Instant::now());
+    });
+    let second = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns >= 2);
+    assert_eq!(second.freed, 0, "{second:?}");
+    until_kept(&engine, Duration::from_secs(5), |kept| kept.turns >= 3);
+    let next = said
+        .lock()
+        .expect("said")
+        .expect("said during the second turn")
+        .elapsed();
     drop(watched);
-    model.check(&disk);
     let _ = engine.stop();
+    // Waited out, the third turn comes two seconds after the second.
+    assert!(
+        next < BACK_OFF,
+        "the next turn came {next:?} after the one during which a copy became droppable elsewhere"
+    );
 }
 
 /// The disk's writes go on and wait again between two of the keeper's
@@ -7835,7 +7932,9 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
     place
         .record
         .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
-    let engine = place.worker("worker-0");
+    let gated = Arc::new(WritesHeld::new(place.base()));
+    gated.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     disk.write(0, &pattern(1, (2 * MIB) as usize))
         .expect("a write");
@@ -7860,10 +7959,40 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
         "what was written when the stop was told reaches the pool"
     );
     let took = started.elapsed();
+    // From here the pool takes none of the machine's later writes, as a pool
+    // slower than the machine never catches up with them: whatever pool it
+    // is, and however loaded the machine, the log is never all in it.
+    // Held only once a write of the machine's lies past what the pool has:
+    // a hold that came as the push had caught up, with the machine's next
+    // write waiting to place a segment whose header the hold holds too,
+    // would leave nothing unpushed, rightly settled.
+    let since = Instant::now();
+    loop {
+        gated.hold();
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_millis(500) {
+            let now = stats(&engine, "v-0");
+            if now.end > now.pushed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let now = stats(&engine, "v-0");
+        if now.end > now.pushed {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "a write of the machine's lies past the pool's within 20 s: {now:?}"
+        );
+        gated.let_go();
+        thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         !engine.settle(Duration::from_secs(2)),
         "the machine's later writes keep the log from being all in the pool"
     );
+    gated.let_go();
     writing.store(false, std::sync::atomic::Ordering::SeqCst);
     writer.join().expect("the writer ran");
     eprintln!("settled at the mark in {took:?}");
@@ -8368,6 +8497,140 @@ fn a_live_layer_whose_map_reaches_a_segment_with_no_place_is_refused_at_its_open
         place.record.state.lock().expect("record").volume_asks > asked + 1,
         "the volume is asked again before the layer is refused"
     );
+}
+
+/// The same refusal over a disk slow to keep what is fetched, so that what
+/// the open fetched is still landing when it is refused, and this worker holding a
+/// copy of the layer that does not fit (no record): the open is refused for
+/// what it lacks, the copy is back where it was, and nothing the open
+/// fetched is left beside it.
+fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(place: &Place) {
+    let (_, lost, _) = written_then_left(place);
+    record_at(place, &lost, Use::Free);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let copy = layers.join("v-0");
+    std::fs::create_dir_all(&copy).expect("a copy made");
+    std::fs::write(copy.join("mine"), b"this worker's").expect("the copy's file");
+    virtax_storage::engine::keeps_slowly(&layers, Some(Duration::from_millis(300)));
+    let engine = place.worker("worker-0");
+    engine.asking_again_at_most(Duration::from_secs(1));
+    let warmed = engine.warm(&VolumeName::from("v"));
+    thread::sleep(Duration::from_millis(600));
+    virtax_storage::engine::keeps_slowly(&layers, None);
+    match warmed {
+        Err(EngineError::Unplaced { layer, segments }) => {
+            assert_eq!(layer, LayerName::from("v-0"));
+            assert_eq!(segments, vec![0], "the segment is named");
+        }
+        Ok(_) => panic!("the layer was opened"),
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&copy)
+        .expect("the copy is back")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec!["mine".to_owned()],
+        "the copy as it was, and nothing fetched beside it"
+    );
+    assert!(
+        !layers.join("%held").join("v-0").exists(),
+        "the copy is not left aside"
+    );
+    let _ = engine.stop();
+}
+
+/// What a layer's dir on this worker holds: each file's name and length.
+fn held_in(dir: &std::path::Path) -> Vec<(String, u64)> {
+    let mut held: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let len = entry.metadata().map_or(0, |metadata| metadata.len());
+                    (entry.file_name().to_string_lossy().into_owned(), len)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    held.sort();
+    held
+}
+
+/// A stop answers that its threads ended only once nothing of the engine
+/// still writes: chunks fetched from the pool and still to be kept when it
+/// is told are kept or let go first, and nothing is written in a layer's dir
+/// after the stop has answered.
+#[test]
+fn nothing_of_an_engine_writes_after_its_stop_answers() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let writer = place.worker("worker-0");
+    let disk = writer.warm(&volume).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    scribble(&mut model, &disk, 81, 40);
+    disk.flush().expect("a flush");
+    drop(disk);
+    writer
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    place
+        .record
+        .put("v", 64 * MIB, &["v-0"], Some("v-1"), Some("worker-0"));
+    let since = Instant::now();
+    while !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))) {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "v-0 is told whole"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = writer.stop();
+    drop(writer);
+    // Read on another worker, from the pool: its keeper holds each batch a
+    // while before it writes and records it.
+    place
+        .record
+        .put("here", 64 * MIB, &["v-0"], None, Some("worker-1"));
+    let layers = place.dir.path().join("worker-1").join("layers");
+    virtax_storage::engine::keeps_slowly(&layers, Some(Duration::from_millis(800)));
+    let reader = place.worker("worker-1");
+    let here = reader.warm(&VolumeName::from("here")).expect("warm");
+    model.check(&here);
+    drop(here);
+    let ended = reader.stop();
+    let at_stop = held_in(&layers.join("v-0"));
+    thread::sleep(Duration::from_millis(1500));
+    virtax_storage::engine::keeps_slowly(&layers, None);
+    let after = held_in(&layers.join("v-0"));
+    drop(reader);
+    assert!(ended, "the stop says every thread ended");
+    assert_eq!(
+        after, at_stop,
+        "nothing is written in the layer's dir after the stop answered"
+    );
+}
+
+#[test]
+fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was_over_a_file_pool() {
+    an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(&Place::small());
+}
+
+#[test]
+fn an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was_over_a_bucket() {
+    let (place, _) = Place::small_on_memory(false);
+    an_open_refused_for_a_segment_with_no_place_leaves_the_disk_as_it_was(&place);
 }
 
 /// The same layer when the place is only missing from the worker's first
@@ -10490,6 +10753,11 @@ fn a_place_kept_for_a_put_and_found_here_as_another_layers_keeps_what_that_layer
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(64 * MIB);
     let s = a_give_back_kept_of(&engine, &gated, &disk, &mut model);
+    // Nothing of worker-0's asks the record for room while C is granted S:
+    // the record grants the lowest free segment to whoever asks first, and
+    // a checkpoint or a cleaning of v-0 here would take S before C.
+    engine.hold_checkpoints(true);
+    engine.hold_cleaning(true);
     {
         let mut state = place.record.state.lock().expect("record");
         for segment in &mut state.segments {
@@ -10517,27 +10785,35 @@ fn a_place_kept_for_a_put_and_found_here_as_another_layers_keeps_what_that_layer
         c_disk.flush().expect("a flush there");
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            let granted = place
-                .record
-                .state
-                .lock()
-                .expect("record")
-                .segments
-                .iter()
-                .any(|segment| segment.at == s && segment.layer() == Some(&c));
+            let (granted, usage) = {
+                let state = place.record.state.lock().expect("record");
+                let at_s: Vec<&Segment> = state
+                    .segments
+                    .iter()
+                    .filter(|segment| segment.at == s)
+                    .collect();
+                (
+                    at_s.iter().any(|segment| segment.layer() == Some(&c)),
+                    at_s.iter()
+                        .map(|segment| (segment.on.clone(), segment.usage.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            };
             let now = stats(&other, "c-0");
             if granted && now.pushed >= now.end {
                 break;
             }
             assert!(
                 Instant::now() < until,
-                "S granted to C there, its write pushed"
+                "S granted to C there, its write pushed: S is {usage:?}, C's log {now:?}"
             );
             thread::sleep(Duration::from_millis(5));
         }
         settle(&other);
         let _ = other.stop();
     }
+    engine.hold_checkpoints(false);
+    engine.hold_cleaning(false);
     // C comes here: what worker-1 held for it, worker-0 holds.
     {
         let mut state = place.record.state.lock().expect("record");

@@ -57,7 +57,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase; toward?: Phase }
   | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
-  | { class: "conflict"; code: "node-not-drained"; node: NodeName }
+  | { class: "conflict"; code: "node-not-drained"; node: NodeName; disks: DiskId[] }
   | { class: "conflict"; code: "not-arriving"; machine: MachineId }
   | { class: "conflict"; code: "runs-there"; machine: MachineId; on: NodeName }
   | { class: "conflict"; code: "not-heard"; machine: MachineId; on: NodeName }
@@ -108,6 +108,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "worker-other-architecture"; worker: NodeName; architecture: Architecture; pinned: Architecture }
   | { class: "unavailable"; code: "no-firmware-there"; architecture: Architecture }
   | { class: "invalid"; code: "gic-v2-processors"; cpus: number }
+  | { class: "invalid"; code: "too-many-processors"; cpus: number }
   | { class: "invalid"; code: "no-interrupt-controller-there"; architecture: Architecture }
   | { class: "invalid"; code: "not-a-vni"; vni: number }
   | { class: "invalid"; code: "not-a-target"; target: string }

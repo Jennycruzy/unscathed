@@ -1621,3 +1621,36 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
         .expect("the one that waited outside is said once one is taken");
     drop((outside, clients, running));
 }
+
+/// With no address, the machine's own loopback is 127.0.0.1 and then ::1: a
+/// server that listens on ::1 alone, as one that listens on localhost may, is
+/// reached as one on 127.0.0.1 is.
+#[tokio::test]
+async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alone() {
+    let listener = tokio::net::TcpListener::bind("[::1]:0")
+        .await
+        .expect("a port on ::1 to listen on");
+    let port = listener.local_addr().expect("a bound port").port();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        shout(stream).await;
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let came = tunnel(channel.clone(), to_port(port), &[b"hello"])
+        .await
+        .expect("the tunnel reaches ::1");
+    assert_eq!(came, b"HELLO");
+    peer.await.expect("the peer ends");
+    let free = std::net::TcpListener::bind("[::1]:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    nothing_listens(
+        &tunnel(channel, to_port(free), &[])
+            .await
+            .expect_err("nothing listens on either"),
+    );
+    drop(running);
+}

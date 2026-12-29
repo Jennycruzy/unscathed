@@ -6,6 +6,7 @@ pub mod interrupts;
 pub mod memory;
 pub mod pci;
 pub mod processors;
+pub mod refill;
 pub mod serial;
 pub mod vcpu;
 pub mod virtio;
@@ -183,6 +184,9 @@ pub struct Vm {
     /// The threads that plug nets in again: ended and awaited when the
     /// machine goes.
     replugs: Vec<std::thread::JoinHandle<()>>,
+    /// What puts the machine's memory back in its processors' sight once it
+    /// was taken out of it: none where this host's KVM cannot.
+    refill: Option<refill::Refill>,
 }
 
 impl Drop for Vm {
@@ -1047,6 +1051,9 @@ struct Built {
     buses: Arc<Buses>,
     endings: UnboundedSender<Ending>,
     vcpus: Vec<kvm_ioctls::VcpuFd>,
+    /// The processor of the machine's refill ([`refill`]), never run and
+    /// never shown to the machine: none where this host's KVM cannot refill.
+    helper: Option<kvm_ioctls::VcpuFd>,
     irqchip: arch::Irqchip,
     room: Room,
     giver: Arc<memory::Giver>,
@@ -1072,6 +1079,90 @@ fn processors(
         .collect::<anyhow::Result<Vec<_>>>()?;
     arch::ready(vm, irqchip, &vcpus)?;
     Ok(vcpus)
+}
+
+/// The processor of the machine's refill, where this host's KVM can refill
+/// ([`refill::possible`]): made after the machine's own, with an id none of
+/// them has (`id`, the room's count), so that it is in no table the machine
+/// is shown. With a room of 255 that id is the xAPIC's broadcast id, which
+/// KVM takes as a broadcast before any processor's, so the helper is never
+/// one by it. The refill is a favour, never a condition: a helper KVM will
+/// not make is said, and the machine goes on without one.
+fn helper(vm: &VmFd, id: u64) -> Option<kvm_ioctls::VcpuFd> {
+    if !refill::possible(vm) {
+        return None;
+    }
+    match vm.create_vcpu(id) {
+        Ok(helper) => Some(helper),
+        Err(error) => {
+            tracing::warn!(%error, "this machine's memory is not put back in sight: KVM does not make the processor that would put it back");
+            None
+        }
+    }
+}
+
+/// Sets the refill's helper as processor 0 at a start or a restore, once the
+/// processors (and at a restore, the clock) are set: KVM keeps the machine's
+/// clock only while all its processors count alike. The clock is then set
+/// again, so that KVM works its masterclock out with the helper among them,
+/// not only once the processor whose write matched them all runs (here the
+/// helper, which never does). Whether the helper counts as processor 0: one
+/// that does not puts nothing back, and is kept for the clocks alone.
+fn helper_follows(vm: &VmFd, helper: &kvm_ioctls::VcpuFd, first: &kvm_ioctls::VcpuFd) -> bool {
+    match arch::follow(helper, first) {
+        Ok(()) => {
+            if let Err(error) = arch::clock_set_again(vm) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "the machine's clock is not set again once the processor that puts its memory back in sight counts as its processors do: it may be kept less well"
+                );
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "this machine's memory is not put back in sight: the processor that would put it back is not set as its processors are"
+            );
+            false
+        }
+    }
+}
+
+/// Sets the clocks of a machine held since `still` back (`arch::run_on`), and
+/// then its refill's helper as processor 0, as at a start: KVM keeps the
+/// machine's clock only while all its processors count alike, the helper
+/// among them. The helper is a favour, never a condition: one whose clock
+/// cannot be set is said, and the machine's own clocks are set back all the
+/// same.
+fn set_back(
+    vm: &VmFd,
+    processors: &[&kvm_ioctls::VcpuFd],
+    helper: Option<&kvm_ioctls::VcpuFd>,
+    still: &arch::Still,
+) -> anyhow::Result<()> {
+    arch::run_on(vm, processors, still)?;
+    if let (Some(helper), Some(first)) = (helper, processors.first()) {
+        match arch::follow_clock(helper, first) {
+            // Set again once the helper counts as processor 0: KVM works its
+            // masterclock out at a set of the clock, and otherwise asks it of
+            // the processor whose write matched them all, here the helper,
+            // which never runs.
+            Ok(()) => {
+                if let Err(error) = arch::clock_again(vm, still) {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "the machine's clock is not set again once the processor that puts its memory back in sight counts as its processors do: it may be kept less well"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                "the processor that puts this machine's memory back in sight does not count time as its processors do: the machine's clock may be kept less well"
+            ),
+        }
+    }
+    Ok(())
 }
 
 impl Built {
@@ -1289,6 +1380,7 @@ impl Built {
             Some(vcpus) => vcpus,
             None => processors(&vm, &irqchip, room.cpus)?,
         };
+        let helper = helper(&vm, u64::from(room.cpus));
         steps.mark("processors");
         Ok(Self {
             shape,
@@ -1318,6 +1410,7 @@ impl Built {
             buses,
             endings,
             vcpus,
+            helper,
             irqchip,
             room,
             giver,
@@ -1425,6 +1518,7 @@ impl Built {
             buses,
             endings,
             vcpus,
+            helper,
             irqchip,
             room,
             giver,
@@ -1445,19 +1539,52 @@ impl Built {
             maker.joins.hold();
         }
         gate.set(wanted);
+        // The helper counts time as processor 0 now counts it, as set at the
+        // start or from the state: KVM keeps the machine's clock only while
+        // all its processors count alike. One KVM will not set puts nothing
+        // back, and is kept for the clocks alone: KVM counts it among the
+        // machine's processors whatever becomes of it.
+        let refills = match (&helper, vcpus.first()) {
+            (Some(helper), Some(first)) => helper_follows(&vm, helper, first),
+            _ => false,
+        };
         // Only an oci machine's: our part inside puts its hour right at the
         // resume. An efi machine has nothing of ours to, and its clocks run
         // on through a pause, so that its hour stays right.
         let still = match wanted {
-            Wanted::Pause if kernel => Some(arch::still(&vm, &vcpus.iter().collect::<Vec<_>>())?),
+            // The machine's processors alone: the helper is set after them,
+            // as processor 0, each time their TSCs are set back.
+            Wanted::Pause if kernel => {
+                let clocked: Vec<_> = vcpus.iter().collect();
+                Some(arch::still(&vm, &clocked)?)
+            }
             _ => None,
         };
-        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        steps.mark("started");
+        // A machine that comes from a state has none of its memory in its
+        // processors' sight: it is put back once it runs.
+        let refill = helper.map(|helper| match refills {
+            true => refill::Refill::start(
+                helper,
+                guest.clone(),
+                how != How::Booted,
+                wanted != Wanted::Pause,
+            ),
+            false => refill::Refill::idle(helper),
+        });
+        // A machine carried on is told before any of its processors runs, and
+        // one whose guest module takes the new randomness itself runs its
+        // first processor alone until it has: no other draws a number of the
+        // point's meanwhile.
         if how == How::Carried {
+            if kernel && comeback::knows(&guest, comeback::KNOWS_RESEEDS)? {
+                gate.first_alone();
+                hotplug.until_taken(Arc::clone(&gate));
+            }
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
                 .context("cannot tell the machine it was carried on")?;
         }
+        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
+        steps.mark("started");
         if how != How::Booted {
             let mut changed: Vec<usize> = lock(&root)
                 .stale()
@@ -1532,6 +1659,7 @@ impl Built {
             paused,
             running,
             replugs,
+            refill,
             processors,
             root,
             serial,
@@ -1562,6 +1690,12 @@ impl Built {
 /// A machine built with all but its state, held until it is restored: what a
 /// vmm keeps for a machine on its way to it.
 pub struct Prepared(Built);
+
+/// A register of a machine's state that this host's KVM does not take, named:
+/// no state of the machine runs on this host as it is.
+#[derive(Debug, thiserror::Error)]
+#[error("this host does not take the machine's {0}")]
+pub struct NotTaken(pub String);
 
 /// Why a prepared machine was not restored.
 pub enum NotRestored {
@@ -1780,7 +1914,19 @@ impl Vm {
     }
 
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
-        let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
+        let Some(plugged) = self.memory.as_ref() else {
+            // A machine with no memory it can give back keeps all it has of
+            // a shrink, and its answer says so; it has none to grow into.
+            if memory < self.size {
+                tracing::info!(
+                    asked = memory,
+                    has = self.size,
+                    "the machine has no memory it can give back: it keeps all it holds"
+                );
+                return Ok(());
+            }
+            return Err(Unresizable::NoRoom);
+        };
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
         self.memory_config_changed();
         plugged.settle(EJECT_PATIENCE);
@@ -1850,12 +1996,17 @@ impl Vm {
         self.paused.send_replace(true);
         self.running.set(false);
         let started = std::time::Instant::now();
+        // Nothing of the machine's memory is put back while it is held: what
+        // is under way is cut short first.
+        if let Some(refill) = &self.refill {
+            refill.hold();
+        }
         self.maker.joins.hold();
         let paused = self.processors.pause();
         if paused == vcpu::Paused::Whole && self.kernel {
             let mut still = lock(&self.still);
             if still.is_none() {
-                match self.with_vcpus(arch::still) {
+                match self.with_clocks(|vm, vcpus, _| arch::still(vm, vcpus)) {
                     Ok(read) => *still = Some(read),
                     Err(error) => tracing::warn!(
                         "the machine's clocks are not read at its pause: it will count the pause: {error:#}"
@@ -1897,7 +2048,8 @@ impl Vm {
             tracing::warn!("the machine is resumed without its clock put right: {error:#}");
         }
         if let Some(still) = lock(&self.still).take()
-            && let Err(error) = self.with_vcpus(|vm, vcpus| arch::run_on(vm, vcpus, &still))
+            && let Err(error) =
+                self.with_clocks(|vm, vcpus, helper| set_back(vm, vcpus, helper, &still))
         {
             tracing::warn!(
                 "the machine's clocks are not set back at its resume: it counts the pause: {error:#}"
@@ -1906,15 +2058,23 @@ impl Vm {
         self.paused.send_replace(false);
         self.processors.resume();
         self.running.set(true);
+        if let Some(refill) = &self.refill {
+            refill.run();
+        }
         Ok(())
     }
 
-    /// Runs `with` on the machine and each of its processors, held: only
-    /// while they are parked, as at a pause.
-    fn with_vcpus<T>(
+    /// Runs `with` on the machine, its processors and the helper of its
+    /// refill if it has one, held. Only while they are parked, as at a pause.
+    fn with_clocks<T>(
         &self,
-        with: impl FnOnce(&kvm_ioctls::VmFd, &[&kvm_ioctls::VcpuFd]) -> anyhow::Result<T>,
+        with: impl FnOnce(
+            &kvm_ioctls::VmFd,
+            &[&kvm_ioctls::VcpuFd],
+            Option<&kvm_ioctls::VcpuFd>,
+        ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        let helper = self.refill.as_ref().map(refill::Refill::helper);
         let held: Vec<_> = self
             .processors
             .vcpus()
@@ -1922,7 +2082,7 @@ impl Vm {
             .map(|vcpu| lock(vcpu))
             .collect();
         let vcpus: Vec<&kvm_ioctls::VcpuFd> = held.iter().map(|vcpu| &**vcpu).collect();
-        with(&self.vm, &vcpus)
+        with(&self.vm, &vcpus, helper.as_deref())
     }
 
     /// The blocks whose link went down and that could not be had back.
@@ -1960,6 +2120,12 @@ impl Vm {
         // port, and raises once the state is taken, so that the interrupt
         // controllers' state and the port's agree.
         let serial = lock(&self.serial);
+        // Once its state is taken the machine's memory may be taken out of its
+        // processors' sight (a capture's write-protect): it is put back once
+        // the machine runs again.
+        if let Some(refill) = &self.refill {
+            refill.due();
+        }
         // A state taken while the machine is held still carries its clocks as
         // they were at the hold, not as they ran on since: so a machine paused
         // a while and then captured, hibernated or moved counts the pause no
@@ -1972,8 +2138,8 @@ impl Vm {
         if let Some(still) = held.as_ref() {
             let started = std::time::Instant::now();
             let again = self
-                .with_vcpus(|vm, vcpus| {
-                    arch::run_on(vm, vcpus, still)?;
+                .with_clocks(|vm, vcpus, helper| {
+                    set_back(vm, vcpus, helper, still)?;
                     arch::still(vm, vcpus)
                 })
                 .context("cannot set the machine's clocks back before its state is taken")?;
@@ -2107,6 +2273,43 @@ mod untouched_tests;
 
 #[cfg(test)]
 mod mend_tests;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod helper_tests {
+    use super::*;
+
+    /// The refill is a favour, never a condition: a helper KVM will not make
+    /// (here an id past any KVM takes) is none, and the machine starts and
+    /// runs as one without a refill does.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_helper_kvm_will_not_make_leaves_a_machine_that_starts_and_runs() {
+        let vm = Kvm::new().expect("KVM").create_vm().expect("a VM");
+        assert!(
+            helper(&vm, u64::from(u32::MAX)).is_none(),
+            "no helper, and no error"
+        );
+        let memory =
+            vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)])
+                .expect("memory");
+        memory::register(&vm, &memory).expect("its slots");
+        vm_memory::Bytes::write_slice(&memory, &[0xf4], vm_memory::GuestAddress(0x1000))
+            .expect("a hlt");
+        let mut vcpu = vm.create_vcpu(0).expect("its processor");
+        let mut sregs = vcpu.get_sregs().expect("its special registers");
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.set_sregs(&sregs).expect("set");
+        let mut regs = vcpu.get_regs().expect("its registers");
+        regs.rip = 0x1000;
+        regs.rflags = 2;
+        vcpu.set_regs(&regs).expect("set");
+        assert!(
+            matches!(vcpu.run().expect("it runs"), kvm_ioctls::VcpuExit::Hlt),
+            "the machine runs to its hlt"
+        );
+    }
+}
 
 /// For the vmm's own tests: what a save does between its read of the
 /// machine's interrupt controllers and its read of the processors.

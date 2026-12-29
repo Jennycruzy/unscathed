@@ -572,6 +572,8 @@ export class Machines$ implements Machines {
    * agreed; it is also read every few seconds, and the events followed again from where they stopped, in case they are lost.
    */
   async #until<T>(id: MachineId | undefined, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal, seen?: (event: W) => void): Promise<T> {
+    // A wait given up before it begins asks nothing: a listener added to a signal aborted already is never called.
+    if (signal?.aborted) throw signal.reason;
     let machine = id === undefined ? undefined : inward("machine", id);
     const ending = new AbortController();
     const end = () => ending.abort(signal?.reason);
@@ -652,6 +654,8 @@ export class Machines$ implements Machines {
 
   capture(machine: any, options?: Described, waiting?: Waiting): Promise<any>;
   async capture(machine: Ref<Machine>, options: Described = {}, waiting?: Waiting): Promise<Point> {
+    // A capture given up before it begins asks nothing: no point is taken and left behind.
+    if (waiting?.signal?.aborted) throw waiting.signal.reason;
     const taken = pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
     if (!waiting?.wait) return taken;
     return new Points$(this.wire).ready(taken, waiting.signal !== undefined ? { signal: waiting.signal } : {});
@@ -762,7 +766,7 @@ export class Machines$ implements Machines {
   }
 
   async console(machine: Ref<Machine>, options: Cancel = {}): Promise<Duplex> {
-    const call = this.wire.duplex("Machine", "Console", options);
+    const call = this.wire.duplex("Machine", "Console", options, true);
     await call.send({ machine: inward("machine", ref(machine)) });
     return chunks(call, "typed");
   }
@@ -883,7 +887,7 @@ export class Machines$ implements Machines {
   }
 
   async tunnel(machine: OciMachine | MachineId, port: number, options: Cancel = {}): Promise<Duplex> {
-    const call = this.wire.duplex("Inside", "Tunnel", options);
+    const call = this.wire.duplex("Inside", "Tunnel", options, true);
     await call.send({ start: { machine: inward("machine", ref(machine)), port: { port }, halves: true } });
     return halves(call);
   }

@@ -5573,6 +5573,7 @@ dependencies = [
  "anyhow",
  "fjall",
  "hkdf",
+ "hmac 0.13.0",
  "libc",
  "openraft",
  "opentelemetry",
@@ -5665,7 +5666,9 @@ dependencies = [
  "hickory-proto",
  "http",
  "http-body-util",
+ "hyper-util",
  "instant-acme",
+ "jiff 1.0.2",
  "libc",
  "prost",
  "prost-types",
@@ -5847,6 +5850,7 @@ name = "virtax-ingress"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "getrandom 0.4.3",
@@ -6228,6 +6232,15 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "virtax-init-proto",
+]
+
+[[package]]
+name = "virtax-vmm-try-prefault"
+version = "0.0.0"
+dependencies = [
+ "kvm-bindings",
+ "kvm-ioctls",
+ "libc",
 ]
 
 [[package]]

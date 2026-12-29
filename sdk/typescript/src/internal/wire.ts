@@ -537,14 +537,22 @@ export class Wire {
     return local ? this.#plain("broke") : failureOf(error);
   }
 
+  /** What a call is made with; a call given a signal aborted already asks nothing, and fails at once with its reason. */
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
     if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
+    if (cancel?.signal?.aborted) throw cancel.signal.reason;
     return { call: watcher?.opening?.() ?? {}, signal: cancel?.signal };
   }
 
   unary(service: string, name: string, request: object, cancel?: Cancel, quiet = false): Promise<any> {
     const found = method(service, name);
-    const { call: options, signal } = this.#options(cancel);
+    let options: grpc.CallOptions;
+    let signal: AbortSignal | undefined;
+    try {
+      ({ call: options, signal } = this.#options(cancel));
+    } catch (refusal) {
+      return Promise.reject(refusal);
+    }
     const operation = `${service}.${name}`;
     const watching = quiet ? undefined : watcher;
     request = watching?.sending?.(operation, request) ?? request;
@@ -682,7 +690,15 @@ export class Wire {
         throw refusal;
       })();
     }
-    const { call: options, signal } = this.#options(cancel);
+    let options: grpc.CallOptions;
+    let signal: AbortSignal | undefined;
+    try {
+      ({ call: options, signal } = this.#options(cancel));
+    } catch (refusal) {
+      return (async function* () {
+        throw refusal;
+      })();
+    }
     const waiting = new Waiting();
     const open = async () => {
       const client = await this.#ready(waiting, signal);
@@ -690,7 +706,7 @@ export class Wire {
       call.on("error", () => {});
       return call;
     };
-    return this.#answers(`${service}.${name}`, open, signal, waiting, true);
+    return this.#answers(`${service}.${name}`, open, signal, waiting, true, true);
   }
 
   /** Opens a server stream and answers once the server has started it, so that what happens from then on is in it. */
@@ -730,13 +746,18 @@ export class Wire {
       call.once("metadata", started);
       call.once("error", failed);
     });
-    return this.#answers(`${service}.${name}`, async () => call, signal, waiting, false);
+    return this.#answers(`${service}.${name}`, async () => call, signal, waiting, false, true);
   }
 
-  duplex(service: string, name: string, cancel?: Cancel): Duplex {
+  /**
+   * A call both ways. `quiet` is for one that is not an answer a caller could take for whole, a tunnel or a console:
+   * given up by its signal or closed by its caller, what it answers ends as it is, which is how it is closed.
+   */
+  duplex(service: string, name: string, cancel?: Cancel, quiet = false): Duplex {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
     let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
+    let closed = false;
     let written = false;
     // Once the API has ended the call (a command is over, a tunnel's other end has closed), what is still sent is let
     // fall: what the call answered up to then is read whole, and nothing said after it fails.
@@ -761,7 +782,9 @@ export class Wire {
       return call;
     };
     return {
-      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false),
+      // Given up, a call to a command or a guest's service fails as given up: its end is never taken for the end of
+      // the command or of the answer.
+      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false, quiet, quiet ? () => closed : undefined),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           try {
@@ -777,7 +800,10 @@ export class Wire {
       end: async () => {
         if (!over) endQuietly(opened());
       },
-      cancel: () => call?.cancel(),
+      cancel: () => {
+        closed = true;
+        call?.cancel();
+      },
       answered,
     };
   }
@@ -788,6 +814,10 @@ export class Wire {
     signal: AbortSignal | undefined,
     waiting: Waiting,
     again: boolean,
+    /** Whether a stream given up ends as it is, as what is read or followed does; else it fails with the reason. */
+    endsWhenGivenUp: boolean,
+    /** Whether the caller has closed it, which ends it as it is. */
+    closedHere?: () => boolean,
   ): AsyncGenerator<any> {
     let call: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown> | undefined;
     const abort = () => call?.cancel();
@@ -817,7 +847,11 @@ export class Wire {
         watching?.failed(operation, error);
         throw error;
       }
-      if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
+      if (closedHere?.() && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
+      if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) {
+        if (endsWhenGivenUp) return;
+        throw signal.reason;
+      }
       const failure = this.#failed(error as grpc.ServiceError);
       failed = true;
       watching?.failed(operation, failure);

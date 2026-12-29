@@ -103,11 +103,20 @@ pub struct Shared {
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
+    /// Told when a layer here can go on no more ([`Shared::lost`]): the
+    /// engine refuses the volumes it serves it in and says why.
+    pub lost_hook: std::sync::OnceLock<LostHook>,
+    /// Set by a test: a layer lost here is told by nothing but a drop.
+    #[cfg(feature = "testing")]
+    pub losses_untold: AtomicBool,
     /// What runs between an order's first look at the store's marks and its
     /// second, for a test that has a KnownStore come between them.
     #[cfg(feature = "testing")]
     pub between_store_reads: Mutex<Option<StoreReadsHook>>,
 }
+
+/// What [`Shared::lost`] tells: the layer, and why it can go on no more.
+pub type LostHook = Arc<dyn Fn(&super::cluster::LayerName, &str) + Send + Sync>;
 
 #[cfg(feature = "testing")]
 pub type StoreReadsHook = Arc<dyn Fn(&crate::identity::Identity) + Send + Sync>;
@@ -179,6 +188,9 @@ impl Shared {
             room_asks_held: AtomicBool::new(false),
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
+            lost_hook: std::sync::OnceLock::new(),
+            #[cfg(feature = "testing")]
+            losses_untold: AtomicBool::new(false),
             given_back_later: Mutex::new(Vec::new()),
             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
             #[cfg(feature = "testing")]
@@ -188,6 +200,14 @@ impl Shared {
 
     /// Runs the test's hook, if any, between an order's two looks at the
     /// store's marks.
+    /// Says that layer `layer` can go on here no more, for `why`: the volumes
+    /// it serves are served here no longer, and the worker is told why.
+    pub(super) fn lost(&self, layer: &super::cluster::LayerName, why: &str) {
+        if let Some(hook) = self.lost_hook.get() {
+            hook(layer, why);
+        }
+    }
+
     pub fn between_store_reads(&self, identity: &crate::identity::Identity) {
         #[cfg(feature = "testing")]
         {

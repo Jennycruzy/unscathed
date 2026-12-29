@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 13 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 15 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -45,7 +45,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use configuration::{Common, Configuration, IngressConfig, Overcommit, Own, WorkerConfig};
-pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
+pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker, known_by};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
 pub use proposer::{Helds, NotProposed, Proposer, Said, Seen, Usage, Usages, never_proposed};
@@ -469,6 +469,26 @@ impl Cluster {
 
     pub fn controls(&self) -> &[Control] {
         &self.common.controls
+    }
+
+    /// The control nodes of the cluster as this node's raft has them: its
+    /// voters, by their ids ([`raft::voters`]). A control node is among them
+    /// whether or not this node's configuration names it; a worker or an
+    /// ingress node never is, nor a member that left. None on a node with no
+    /// raft.
+    pub fn voters(&self) -> std::collections::BTreeSet<u64> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        self.raft
+            .as_ref()
+            .map(|raft| {
+                raft::voters(
+                    raft.metrics()
+                        .borrow_watched()
+                        .membership_config
+                        .membership(),
+                )
+            })
+            .unwrap_or_default()
     }
 
     pub fn repository(&self) -> &Arc<Repository> {

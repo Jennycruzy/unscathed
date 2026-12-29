@@ -870,6 +870,16 @@ pub fn order(argument: *abi.PutAway) c_int {
         if (!empty) {
             var size: u64 = 0;
             const opened = kernel.file.openAway(@ptrCast(&argument.into), &size) orelse return -E.NOENT;
+            // Refused before anything of the put-away under way changes: a
+            // file kept in memory would hold every page put away into it,
+            // and its pages in the page cache would stop putting away for
+            // good once they reach the bound, leaving machines waiting for
+            // room that never comes.
+            if (kernel.file.inMemory(opened)) {
+                kernel.file.close(opened);
+                argument.failure = .in_memory;
+                return 0;
+            }
             const count = @min(size / page_size, most_slots);
             const map = kernel.heap.words(stateWords(count)) orelse {
                 kernel.file.close(opened);

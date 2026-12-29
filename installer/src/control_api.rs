@@ -7,7 +7,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 use virtax_cluster::apply::Named;
 use virtax_cluster::proto::{
-    Health, Ingress, Learner, Member, Membership, Placed, Placement, Worker, learner,
+    Health, Holding, Ingress, Learner, Member, Membership, Placed, Placement, Worker, learner,
 };
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
@@ -499,7 +499,7 @@ impl ControlSession {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut last_reported: Option<usize> = Some(machines.len());
+        let mut last_seen: Option<(usize, Option<Holding>)> = Some((machines.len(), None));
         let mut last_log = Instant::now();
 
         loop {
@@ -528,10 +528,18 @@ impl ControlSession {
                 );
             }
 
-            if last_reported != Some(remaining.len())
-                || last_log.elapsed() >= Duration::from_secs(30)
-            {
-                if remaining.is_empty() {
+            let holding = member
+                .holding
+                .clone()
+                .filter(|holding| !(holding.disks.is_empty() && holding.arriving.is_empty()));
+            let seen = (remaining.len(), holding.clone());
+            if last_seen.as_ref() != Some(&seen) || last_log.elapsed() >= Duration::from_secs(30) {
+                if let (true, Some(holding)) = (remaining.is_empty(), &holding) {
+                    println!(
+                        "  waiting for worker '{name}' to let go of {}...",
+                        held_said(holding)
+                    );
+                } else if remaining.is_empty() {
                     println!("  waiting for worker '{name}' drain state to settle...");
                 } else {
                     println!(
@@ -540,10 +548,19 @@ impl ControlSession {
                         format_machine_list(&remaining)
                     );
                 }
-                last_reported = Some(remaining.len());
+                last_seen = Some(seen);
                 last_log = Instant::now();
             }
 
+            if Instant::now() >= deadline
+                && let (true, Some(holding)) = (remaining.is_empty(), &holding)
+            {
+                bail!(
+                    "timed out after {}s waiting for worker '{name}' to drain: it still holds, and has not let go of, {}; worker remains in draining state (run 'vx node undrain {name}' to restore placement)",
+                    timeout.as_secs(),
+                    held_said(holding)
+                );
+            }
             if Instant::now() >= deadline {
                 bail!(
                     "timed out after {}s waiting for worker '{name}' to drain ({} machine(s) remaining: {}); worker remains in draining state (run 'vx node undrain {name}' to restore placement)",
@@ -552,6 +569,33 @@ impl ControlSession {
                     format_machine_list(&remaining)
                 );
             }
+        }
+    }
+
+    /// Waits until the cluster records ingress `name` as holding each of its
+    /// `addresses` that a range has, as it does at the node's first report
+    /// after it joined: what it holds then, and what another node holds,
+    /// which it never takes.
+    pub async fn wait_for_ingress_holds(
+        &self,
+        name: &str,
+        addresses: &[String],
+        timeout: Duration,
+    ) -> Result<Holds> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let holds = holds_of(name, addresses, &self.ranges().await?);
+            if holds.waiting.is_empty() {
+                return Ok(holds);
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out after {}s waiting for the cluster to record ingress '{name}' holding {}: a node holds its addresses from its first report after it joined",
+                    timeout.as_secs(),
+                    holds.waiting.join(", ")
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -935,3 +979,91 @@ where
         tokio::time::sleep(pause.min(left())).await;
     }
 }
+
+/// What a draining worker still holds, as its holding names it, in the
+/// words of its drain's wait: "2 disk(s) (dsk-a, dsk-b) and 1 machine(s)
+/// arriving from it (mch-1)", each half only when it has any.
+pub(crate) fn held_said(holding: &Holding) -> String {
+    let mut halves = Vec::new();
+    if !holding.disks.is_empty() {
+        halves.push(format!(
+            "{} disk(s) ({})",
+            holding.disks.len(),
+            holding.disks.join(", ")
+        ));
+    }
+    if !holding.arriving.is_empty() {
+        halves.push(format!(
+            "{} machine(s) arriving from it ({})",
+            holding.arriving.len(),
+            holding.arriving.join(", ")
+        ));
+    }
+    halves.join(" and ")
+}
+
+/// What the cluster's `ranges` say of ingress `node`'s `addresses`, each
+/// once for every range whose blocks have it, as the cluster takes a node's
+/// holds: those it holds, those it does not hold yet, and those another node
+/// holds (with that node), which it never takes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holds {
+    pub(crate) held: Vec<String>,
+    pub(crate) waiting: Vec<String>,
+    pub(crate) another: Vec<(String, String)>,
+}
+
+// The blocks are the control nodes' configuration's, as Range/List answers
+// them, and the holders the state's. While a range the file narrowed has not
+// reached the control nodes yet, an address the file no longer gives may be
+// waited for: the wait then fails after a minute naming it, never silently.
+pub(crate) fn holds_of(
+    node: &str,
+    addresses: &[String],
+    ranges: &[virtax_cluster::proto::Range],
+) -> Holds {
+    let mut holds = Holds::default();
+    let parsed = |text: &str| {
+        text.split_once('/')
+            .map_or(text, |(address, _)| address)
+            .parse::<std::net::IpAddr>()
+            .ok()
+    };
+    for address in addresses.iter().filter_map(|text| parsed(text)) {
+        for range in ranges {
+            let has = range
+                .blocks
+                .iter()
+                .filter_map(|block| crate::render::Block::parse(block).ok())
+                .any(|block| block.contains(address));
+            if !has {
+                continue;
+            }
+            let holders: Vec<&str> = range
+                .held
+                .iter()
+                .filter(|held| parsed(&held.address) == Some(address))
+                .map(|held| held.by.as_str())
+                .collect();
+            let said = address.to_string();
+            if holders.contains(&node) {
+                holds.held.push(said);
+            } else if let Some(by) = holders.first() {
+                holds.another.push((said, (*by).to_owned()));
+            } else {
+                holds.waiting.push(said);
+            }
+        }
+    }
+    for list in [&mut holds.held, &mut holds.waiting] {
+        list.sort();
+        list.dedup();
+    }
+    holds.another.sort();
+    holds.another.dedup();
+    holds
+}
+
+#[cfg(test)]
+#[path = "holds_tests.rs"]
+mod holds_tests;

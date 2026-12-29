@@ -372,6 +372,7 @@ impl Bench {
                     build: virtax_cluster::BUILD.to_owned(),
                     applies: Some(virtax_cluster::APPLIES),
                     size: None,
+                    of_itself: false,
                 }))
                 .await;
         }
@@ -610,6 +611,7 @@ impl Bench {
     async fn raise(&self, to: u32) {
         if let Err(why) = self
             .try_propose(cluster::change::Change::RaiseRules(cluster::RaiseRules {
+                controls: Vec::new(),
                 to,
                 judged: Vec::new(),
             }))
@@ -1996,6 +1998,12 @@ mod slowed {
             self.0.seen_agreed()
         }
 
+        fn cut_at_marker(
+            &self,
+        ) -> impl std::future::Future<Output = Option<crate::cluster::Cut>> + Send {
+            self.0.cut_at_marker()
+        }
+
         fn state(&self) -> Arc<State> {
             self.0.state()
         }
@@ -2018,6 +2026,10 @@ mod slowed {
 
         fn states_ended_here(&self) -> Vec<crate::names::PointId> {
             self.0.states_ended_here()
+        }
+
+        fn memory_ended_here(&self) -> Vec<crate::names::MemoryLayerName> {
+            self.0.memory_ended_here()
         }
 
         fn refers_to(&self, layer: &AnyLayer) -> bool {

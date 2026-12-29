@@ -1226,6 +1226,96 @@ fn an_answer_goes_back_to_the_ingress_node_the_call_came_through_whoever_called(
     }
 }
 
+/// On a single node a machine's call to the host's address reaches the
+/// ingress node with the machine's own address: carried back through a
+/// public port to a machine on another network, it is delivered as a call
+/// from outside is, and answered back through the ingress node.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_single_node_a_machine_on_another_network_reaches_a_public_port() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    let run = kernel.sent_by_another_host(
+        &call(FOREIGN, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(FOREIGN, 51000, protocol::TCP)),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+}
+
+/// On a single node only what an ingress node carried through a public port
+/// passes so: a network's address otherwise reaches no other network.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_single_node_another_network_is_refused_but_through_a_public_port() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(FOREIGN, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::NORMAL,
+        ),
+        reason::OTHER_NETWORK,
+    );
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(FOREIGN, 51000, protocol::TCP),
+            OTHER_WORKER,
+            wrapped::PUBLIC,
+        ),
+        reason::OTHER_NETWORK,
+    );
+}
+
+/// On a cluster of several nodes a machine's call to a public port leaves
+/// its worker under that worker's address: one carried with another
+/// network's own address is still refused.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_another_networks_address_through_a_public_port_is_refused() {
+    let mut kernel = Kernel::new();
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(FOREIGN, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        reason::MACHINES_ADDRESS_FROM_OUTSIDE,
+    );
+}
+
+/// Off a single node a machine's call arrives at the ingress node under its
+/// worker's address: a call through a public port bearing a machine's, even
+/// one of the callee's own network, is from outside, and refused.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_a_public_call_bearing_a_machines_address_is_refused() {
+    let mut kernel = Kernel::new();
+    dropped(
+        &kernel.sent_by_another_host(
+            &call(NEIGHBOUR, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        reason::MACHINES_ADDRESS_FROM_OUTSIDE,
+    );
+    kernel.single_node();
+    redirected(
+        &kernel.sent_by_another_host(
+            &call(NEIGHBOUR, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        ),
+        LOOPBACK,
+    );
+}
+
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
@@ -1350,7 +1440,9 @@ fn a_datagram_is_answered_the_way_the_latest_of_its_flow_came() {
 }
 
 /// A node of a cluster of several hands no call across: no caller through
-/// a public port has a machine's address, and a direct call notes nothing.
+/// a public port has a machine's address, one that bears one is refused and
+/// notes no flow, and a direct call between the same addresses and ports is
+/// answered directly.
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
@@ -1360,7 +1452,7 @@ fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
         INGRESS,
         wrapped::PUBLIC,
     );
-    redirected(&run, LOOPBACK);
+    dropped(&run, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
     let direct = from_machine(
         NEIGHBOUR,
         SENDER,
@@ -1368,10 +1460,9 @@ fn on_a_node_of_several_a_direct_call_notes_nothing_of_a_flow() {
         &tcp_flagged(51000, PUBLISHED_PORT, SYN),
     );
     redirected(&kernel.sent_by_the_neighbour(&direct), LOOPBACK);
-    wrapped_to(
+    redirected(
         &kernel.sent_by_the_machine(&answer(NEIGHBOUR, 51000, protocol::TCP)),
-        INGRESS,
-        wrapped::PUBLIC,
+        ELSEWHERE_TAP,
     );
 }
 
@@ -3477,6 +3568,7 @@ fn way(endpoint: Address, router: Hardware) -> virtax_fabric_maps::Way {
         endpoint,
         router,
         _pad: [0; 2],
+        vni: 0,
     }
 }
 
@@ -3573,6 +3665,10 @@ impl Kernel {
 }
 
 fn into_the_fabric(run: &Run, endpoint: Address, router: Hardware) {
+    into_the_fabric_under(run, endpoint, router, VNI);
+}
+
+fn into_the_fabric_under(run: &Run, endpoint: Address, router: Hardware, vni: u32) {
     assert_eq!(run.action, REDIRECTED);
     assert_eq!(
         run.trace,
@@ -3580,7 +3676,7 @@ fn into_the_fabric(run: &Run, endpoint: Address, router: Hardware) {
             action: REDIRECTED as u32,
             ifindex: FABRIC_DEVICE,
             remote: endpoint,
-            wrapped: VNI,
+            wrapped: vni,
             ..Trace::default()
         }
     );
@@ -3606,6 +3702,30 @@ fn what_is_for_no_net_of_its_network_goes_into_the_fabric_by_the_longest_block()
     dropped(
         &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 17, 0, 1], 443)),
         reason::NOT_REACHED,
+    );
+}
+
+/// A way a route of a joined routed network gave, under that network's own
+/// number, wraps what it carries under that number; one with no number of
+/// its own, under the connected network's.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_goes_a_way_into_the_fabric_is_wrapped_under_the_number_its_route_came_under() {
+    let mut kernel = Kernel::endpoint();
+    let mut joined = way(FAR, FAR_ROUTER);
+    joined.vni = 16;
+    kernel.learn(([172, 16, 0, 0], 16), &[joined]);
+    kernel.learn(([172, 17, 0, 0], 16), &[way(NEARER, NEARER_ROUTER)]);
+    into_the_fabric_under(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender(BEYOND, 443)),
+        FAR,
+        FAR_ROUTER,
+        16,
+    );
+    into_the_fabric(
+        &kernel.sent_by_the_connected_machine(&tcp_from_sender([172, 17, 0, 1], 443)),
+        NEARER,
+        NEARER_ROUTER,
     );
 }
 

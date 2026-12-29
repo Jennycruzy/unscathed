@@ -86,8 +86,8 @@ pub use network::{
     Network, NetworkHandle, Networks, Routes, Sessions, UpdateNetwork,
 };
 pub use nodes::{
-    Control, Drain, EndpointSeen, Health, Ingress, Learner, LinkSeen, Member, Membership, Node,
-    NodeHandle, Nodes, Overcommit, Placement, Worker,
+    Control, Drain, EndpointSeen, Health, Holding, Ingress, Learner, LinkSeen, Member, Membership,
+    Node, NodeHandle, Nodes, Overcommit, Placement, Worker,
 };
 pub use point::{
     ListPoints, PinPoint, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint,

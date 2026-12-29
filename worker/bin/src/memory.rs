@@ -66,6 +66,13 @@ pub trait Memory: Send + Sync + 'static {
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
 
+    /// Whether the host module has `layer` at all: false only where it says
+    /// it has no such layer; an error where it cannot be asked, or cannot
+    /// tell the one from the other.
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        self.held(layer).map(|_| true)
+    }
+
     /// The bytes the host could still give machines' memory now, where
     /// nothing puts memory away: None where the host module puts memory away
     /// and makes room itself, or where it is not known.
@@ -1005,6 +1012,10 @@ impl Memory for Module {
         Ok(runs.iter().map(|run| run.size.0).sum())
     }
 
+    fn knows(&self, name: &MemoryLayerName) -> anyhow::Result<bool> {
+        Ok(control()?.holds(&layer(name)?)?.is_ok())
+    }
+
     /// The pages written since last asked. An error here is fatal to a move
     /// that reads in rounds: the module may have taken marks it could not
     /// tell (EFAULT), and those pages are never told again.
@@ -1513,7 +1524,9 @@ mod tests {
                 .write(&memory, page * PAGE, &page.to_le_bytes())
                 .expect("the worker writes through its mapping");
         }
-        let away = std::env::temp_dir().join(format!("virtax-selfcheck-away-{run}"));
+        // On the host's disk: a put-away file in memory (a tmpfs /tmp) is
+        // refused by the module.
+        let away = std::path::Path::new("/var/tmp").join(format!("virtax-selfcheck-away-{run}"));
         std::fs::File::create(&away)
             .and_then(|file| file.set_len(2 * SIZE))
             .expect("the put-away file is made");
@@ -1523,6 +1536,7 @@ mod tests {
                 Some(&virtax_machine::HostFile::from(away.clone())),
                 Some(Bytes(SIZE / 3)),
             )
+            .expect("the module takes the order")
             .expect("pages are put away");
         let mut by_region = ByRegion::try_new(putting_away, &[(made.name.clone(), 0, SIZE)])
             .expect("the module reads")

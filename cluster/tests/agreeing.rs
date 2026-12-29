@@ -311,6 +311,7 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
             Change {
                 change: Some(change::Change::RaiseRules(
                     virtax_cluster::proto::RaiseRules {
+                        controls: Vec::new(),
                         to: 5,
                         judged: Vec::new(),
                     },
@@ -384,6 +385,7 @@ async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_wh
             Change {
                 change: Some(change::Change::RaiseRules(
                     virtax_cluster::proto::RaiseRules {
+                        controls: Vec::new(),
                         to: 5,
                         judged: Vec::new(),
                     },
@@ -786,6 +788,7 @@ fn a_row_of_each_kind() -> Vec<Change> {
     use virtax_machine::proto as model;
     [
         change::Change::RaiseRules(cluster::RaiseRules {
+            controls: Vec::new(),
             to: 4,
             judged: Vec::new(),
         }),
@@ -1080,10 +1083,10 @@ const FROM_THE_FIFTH_RULES: &[&str] = &[
     "disks_taken",
 ];
 
-/// Kinds written only from the ninth rules, which neither this test's
-/// cluster nor the raise to the fifth reaches: apply's pin tests and the
-/// keeper's tests write their rows.
-const FROM_THE_NINTH_RULES: &[&str] = &["pins_held"];
+/// Kinds written only from the ninth rules, or the fourteenth, which neither
+/// this test's cluster nor the raise to the fifth reaches: apply's pin tests,
+/// its arriving waiting tests and the keeper's tests write their rows.
+const FROM_THE_NINTH_RULES: &[&str] = &["pins_held", "waiting_said"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
@@ -1144,6 +1147,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                     build: String::from("b"),
                     applies: Some(proto::Applies { from: 1, to: 4 }),
                     size: None,
+                    of_itself: false,
                 })),
             },
         )

@@ -26,6 +26,7 @@ mod arrived;
 mod back;
 mod behind;
 mod ended;
+mod ended_memory;
 mod ended_starting;
 mod ended_states;
 mod fabric;
@@ -49,6 +50,9 @@ pub(super) static MOVE_PEERS_KEPT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet
 /// The first chunk of every call of a last a fake worker-1 took, by every
 /// test: the machine, and the part and parts it named.
 static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+/// When the fake worker the machine moved to stopped reading a machine's
+/// last sent again, by the machine.
+static STALLED_AT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
@@ -269,6 +273,22 @@ impl crate::proto::workers_server::Workers for TakesPages {
                     .lock()
                     .unwrap()
                     .push((chunk.machine.clone(), chunk.part, chunk.parts));
+                // Takes the call and reads nothing more of it, ever, as a
+                // worker whose connection answers its pings while its handler
+                // stands still: a last sent again stalls so.
+                let sent_before = LASTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(of, part, _)| *of == chunk.machine && *part == 0)
+                    .count();
+                if chunk.machine.contains("stalls-again") && sent_before > 1 {
+                    STALLED_AT
+                        .lock()
+                        .unwrap()
+                        .insert(chunk.machine.clone(), Instant::now());
+                    std::future::pending::<()>().await;
+                }
             }
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
@@ -309,6 +329,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
             sends_again,
             ..
         } = request.into_inner();
+        if machine.contains("stalls-again") && STALLED_AT.lock().unwrap().contains_key(&machine) {
+            // Once its last sent again stalled, it answers no call either.
+            std::future::pending::<()>().await;
+        }
         if machine.contains("cannot-open") {
             CANNOT_RUN_SINCE
                 .lock()
@@ -560,6 +584,8 @@ struct Module {
     /// Layers `held` fails for, as an ask that fails does, whether or not the
     /// module has them.
     held_fails: BTreeSet<MemoryLayerName>,
+    /// What a layer holds, in bytes, as `held` answers it, where a test says.
+    held_bytes: BTreeMap<MemoryLayerName, u64>,
     /// What the module was asked and what was read, in order.
     seen: Vec<Seen>,
     /// The ask for what was written, counted from 0, that fails as one whose
@@ -958,6 +984,14 @@ impl Memory for FakeMemory {
         ))
     }
 
+    fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let module = self.0.lock().unwrap();
+        if module.held_fails.contains(layer) {
+            return Err(anyhow!("the module was not asked about {layer}: EIO"));
+        }
+        Ok(module.layers.contains(layer) || module.regions.values().any(|(_, own)| own == layer))
+    }
+
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         let (answer, takes) = {
             let mut module = self.0.lock().unwrap();
@@ -967,6 +1001,8 @@ impl Memory for FakeMemory {
                 && !module.regions.values().any(|(_, own)| own == layer)
             {
                 Err(anyhow!("no such layer of memory {layer}"))
+            } else if let Some(bytes) = module.held_bytes.get(layer) {
+                Ok(*bytes)
             } else {
                 Ok(match module.written.is_empty() {
                     true => 0,
@@ -1259,6 +1295,9 @@ struct StartsOf {
     /// The vmms refuse every start as a vmm that cannot build the machine on
     /// its host does (CannotStart), with this reason.
     cannot_build: Mutex<Option<String>>,
+    /// A register every restore and start refuses, as a host whose KVM does
+    /// not take one the state holds.
+    not_taken: Mutex<Option<String>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1580,6 +1619,10 @@ impl Vmm for FakeVmm {
             let Some((built, _)) = held.prepared.clone() else {
                 return Err(Status::failed_precondition("this vmm has no machine"));
             };
+            let refused = self.6.not_taken.lock().unwrap().clone();
+            if let Some(register) = refused {
+                return Err(not_taken(&register));
+            }
             if self.6.unfit.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(virtax_program::failure(
                     tonic::Code::FailedPrecondition,
@@ -1615,6 +1658,10 @@ impl Vmm for FakeVmm {
             return Err(Status::failed_precondition(
                 "the state cannot be read: it is not a state a vmm saved",
             ));
+        }
+        let refused = self.6.not_taken.lock().unwrap().clone();
+        if let Some(register) = refused {
+            return Err(not_taken(&register));
         }
         let cannot_build = self.6.cannot_build.lock().unwrap().clone();
         if let Some(why) = cannot_build {
@@ -2360,6 +2407,9 @@ struct Here {
     /// Never says its sizes, which it tells last of what it holds, as a
     /// storage server that is not up yet.
     never_sized: bool,
+    /// How long after the conversation opens it tells what it holds
+    /// released, and its sizes after it.
+    tells_released_late: Option<Duration>,
     /// The places each read on up to a point was given, as the worker that
     /// writes the disk named them.
     followed_with: Vec<Vec<(String, u64)>>,
@@ -3041,20 +3091,11 @@ impl StorageLink for FakeStorage {
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
-        let lets_go = storage.here.lock().unwrap().lets_go;
-        if !storage.here.lock().unwrap().never_sized {
-            saying
-                .send(told(wire::told::Told::Sizes(wire::TellSizes {
-                    pools: Vec::new(),
-                    keeps_logs: !old_build,
-                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
-                    fresh: store.is_some_and(|(_, fresh)| fresh),
-                    answers_known_store: false,
-                    keeps_pins: false,
-                    lets_go,
-                })))
-                .await
-                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        // What it holds released is told late, after this long, and then
+        // before its sizes, as a storage server tells it.
+        let late = storage.here.lock().unwrap().tells_released_late;
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
         }
         let released = storage.here.lock().unwrap().released_on_connect.clone();
         for volume in released {
@@ -3071,6 +3112,21 @@ impl StorageLink for FakeStorage {
                     volume,
                     live,
                     ..Default::default()
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        let lets_go = storage.here.lock().unwrap().lets_go;
+        if !storage.here.lock().unwrap().never_sized {
+            saying
+                .send(told(wire::told::Told::Sizes(wire::TellSizes {
+                    pools: Vec::new(),
+                    keeps_logs: !old_build,
+                    store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+                    fresh: store.is_some_and(|(_, fresh)| fresh),
+                    answers_known_store: false,
+                    keeps_pins: false,
+                    lets_go,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
@@ -9229,4 +9285,17 @@ fn a_record_kept_on_a_worker_s_own_is_as_last_changed_after_a_power_loss() {
             "{lost:?}: the record as last changed"
         );
     }
+}
+
+/// The vmm's refusal of a state that holds `register`, which this host's
+/// KVM does not take.
+fn not_taken(register: &str) -> Status {
+    virtax_program::failure(
+        tonic::Code::FailedPrecondition,
+        format!("this host does not take the machine's {register}"),
+        "virtax.vmm.NotTaken",
+        &vmm::NotTaken {
+            register: register.to_owned(),
+        },
+    )
 }

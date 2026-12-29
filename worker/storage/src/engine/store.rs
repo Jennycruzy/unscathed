@@ -14,9 +14,59 @@ const DROPPING: &str = ".dropping";
 /// The ending of a part of the log set aside because it lay past where the
 /// log was found to end: never a part's name.
 pub(super) const PAST_THE_END: &str = ".past-the-end";
+/// The record, in a layer's dir, of the parts of its copy whose sync failed:
+/// made safe as the layer's own record is, and read back at an open, so that
+/// a storage server started again trusts them no more than the one that saw
+/// the failure did.
+const FAILED: &str = "failed";
+const FAILED_MAGIC: &[u8; 4] = b"VXFP";
 /// How long a part set aside past the log's end is kept, unless room runs
 /// short first.
 const KEPT_ASIDE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Keeps in `into`, a layer's dir, the parts of the copy in `from` from
+/// segment `first` on, under names a part set aside past the log's end has
+/// (kept a week, unless room runs short first): linked, or copied where a
+/// link cannot be made, so `from` keeps them until it goes. Each is synced
+/// and then `into` is, so that they are safe before `from` may go. Answers
+/// the names; a failure to make them safe is the failure it is.
+pub(super) fn keep_past(from: &Path, into: &Path, first: u32) -> Result<Vec<PathBuf>, StoreError> {
+    let entries = fs::read_dir(from)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(io(format!("reading the parts in {}", from.display())))?;
+    let mut kept = Vec::new();
+    for entry in entries {
+        let Some(ordinal) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .filter(|ordinal| *ordinal >= first)
+        else {
+            continue;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let to = into.join(format!("{ordinal}.{nanos:x}{PAST_THE_END}"));
+        fs::hard_link(entry.path(), &to)
+            .or_else(|_| fs::copy(entry.path(), &to).map(|_| ()))
+            .and_then(|()| fs::File::open(&to)?.sync_all())
+            .map_err(io(format!(
+                "keeping {} as {}",
+                entry.path().display(),
+                to.display()
+            )))?;
+        crate::durable::synced(&to);
+        kept.push(to);
+    }
+    if !kept.is_empty() {
+        fs::File::open(into)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io(format!("syncing {}", into.display())))?;
+        crate::durable::dir_synced(into);
+    }
+    Ok(kept)
+}
 
 /// Removes every part set aside past a log's end under `root`, the layers'
 /// dir, and answers the bytes freed: room comes before what was kept to be
@@ -227,6 +277,7 @@ fn chunk_writer_with(
                     for stored in &batch {
                         queue.went(stored.store.chunk);
                     }
+                    queue.batch_ended();
                 }
             })
             .map_err(|error| tracing::error!(%error, "a chunk keeper did not start"))
@@ -279,6 +330,11 @@ impl Drop for KeepHandle {
 struct KeepQueue {
     waiting: Mutex<(std::collections::VecDeque<Stored>, bool)>,
     more: Condvar,
+    /// How many batches keepers have taken and not yet ended (written and
+    /// recorded, or let go): counted under `waiting`'s lock.
+    busy: std::sync::atomic::AtomicUsize,
+    /// Told whenever a keeper ends a batch.
+    idle: Condvar,
     bytes: AtomicU64,
     most: u64,
     most_held: AtomicU64,
@@ -291,6 +347,8 @@ impl Keeping {
         let queue = Arc::new(KeepQueue {
             waiting: Mutex::new((std::collections::VecDeque::new(), false)),
             more: Condvar::new(),
+            busy: std::sync::atomic::AtomicUsize::new(0),
+            idle: Condvar::new(),
             bytes: AtomicU64::new(0),
             most,
             most_held: AtomicU64::new(0),
@@ -301,6 +359,15 @@ impl Keeping {
             queue: Arc::clone(&queue),
         });
         (Self { handle }, queue)
+    }
+
+    /// Takes no more chunks to keep, and waits until `until` for every one
+    /// taken already to be kept or let go (see [`Engine::stop_within`]):
+    /// whether none is left.
+    ///
+    /// [`Engine::stop_within`]: super::Engine::stop_within
+    pub(super) fn stop_within(&self, until: Instant) -> bool {
+        self.handle.queue.stop_within(until)
     }
 
     /// Takes `stored` to be kept, or hands it back when the chunks waiting
@@ -361,6 +428,35 @@ impl Keeping {
 }
 
 impl KeepQueue {
+    /// A keeper has ended a batch it took.
+    fn batch_ended(&self) {
+        let _waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.busy.fetch_sub(1, Ordering::AcqRel);
+        self.idle.notify_all();
+    }
+
+    /// Takes no more chunks to keep, and waits until `until` for every
+    /// chunk taken already to be kept or let go: whether none is left, so
+    /// that nothing of them is written after.
+    fn stop_within(&self, until: Instant) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.1 = true;
+        self.more.notify_all();
+        loop {
+            if waiting.0.is_empty() && self.busy.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            waiting = self
+                .idle
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     fn stop(&self) {
         self.waiting
             .lock()
@@ -375,6 +471,7 @@ impl KeepQueue {
         loop {
             if !waiting.0.is_empty() {
                 let take = waiting.0.len().min(most);
+                self.busy.fetch_add(1, Ordering::AcqRel);
                 return Some(waiting.0.drain(..take).collect());
             }
             if waiting.1 {
@@ -456,6 +553,17 @@ pub struct LayerStore {
     /// later sync answers well with the bytes not on the disk. The copy is
     /// never recorded safe again.
     sync_failed: std::sync::atomic::AtomicBool,
+    /// The parts whose sync failed, of the copy's own log: no slot speaks
+    /// for them (their pages may be lost while a later sync answers well),
+    /// until the copy lets go of its log below them.
+    failed_parts: Mutex<std::collections::BTreeSet<u32>>,
+    /// Why the record of the failed parts could not be made safe, once it
+    /// could not: the copy then cannot be trusted past a start, and its
+    /// layer is served here no longer.
+    failed_unkept: std::sync::OnceLock<String>,
+    /// Held while the record of the failed parts is written: one writer of
+    /// it at a time, from the set as it stands under the lock.
+    keeping_failed: Mutex<()>,
     /// The layer this one follows, made by a freeze here, as its record or
     /// its `follows` file had it when it was opened: kept in every record
     /// written of it.
@@ -738,6 +846,32 @@ pub fn forget_link(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// For a test: the dirs under which a keeper waits this long before it
+/// writes the chunks it took, as a slow disk would have it.
+#[cfg(feature = "testing")]
+static KEEPS_SLOWLY: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+/// Has a keeper wait `wait` before it writes the chunks of a store under
+/// `under`, for a test; None to stop.
+#[cfg(feature = "testing")]
+pub fn keeps_slowly(under: &Path, wait: Option<Duration>) {
+    let mut slow = KEEPS_SLOWLY.lock().unwrap_or_else(PoisonError::into_inner);
+    slow.retain(|(dir, _)| dir != under);
+    if let Some(wait) = wait {
+        slow.push((under.to_path_buf(), wait));
+    }
+}
+
+#[cfg(feature = "testing")]
+fn keeps_slowly_here(dir: &Path) -> Option<Duration> {
+    KEEPS_SLOWLY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(under, _)| dir.starts_with(under))
+        .map(|(_, wait)| *wait)
+}
+
 /// For a test of a disk a later build wrote: the link of layer `name` under
 /// `root` moved from its `follows` file into its record, as that build
 /// writes it. Whether it had one.
@@ -876,11 +1010,15 @@ impl LayerStore {
             fetched: Condvar::new(),
             dropping: std::sync::atomic::AtomicBool::new(false),
             sync_failed: std::sync::atomic::AtomicBool::new(false),
+            failed_parts: Mutex::new(std::collections::BTreeSet::new()),
+            failed_unkept: std::sync::OnceLock::new(),
+            keeping_failed: Mutex::new(()),
             writer,
             follows,
         });
         if keep {
             store.load_have()?;
+            store.load_failed()?;
             store.remove_strays();
             // Parts found from where the copy's own log begins may have been
             // made by a process that ended before their names were made
@@ -1195,6 +1333,18 @@ impl LayerStore {
             have.extend((0..words).map(|_| AtomicU64::new(0)));
         }
         self.local_from.store(local_from, Ordering::Release);
+        // A part whose sync failed, now below the copy's own log, is read
+        // from the pool: nothing of the copy speaks for it any more.
+        if local_from != u64::MAX {
+            let own = self.ordinal(local_from);
+            self.failed_parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|ordinal| *ordinal >= own);
+            if let Err(error) = self.keep_failed() {
+                tracing::warn!(layer = %self.name, %error, "the record of the parts that failed a sync was not written again after the copy let go of them: it names more than it needs to");
+            }
+        }
         #[cfg(test)]
         tests::between_forgetting_and_setting_aside();
         let doomed: Vec<u32> = self
@@ -1456,6 +1606,8 @@ impl LayerStore {
         {
             file.set_len(self.segment)
                 .map_err(io(format!("sizing {}", path.display())))?;
+            // Sized anew: every page of it is the part's from now on.
+            crate::durable::wrote(&path, 0, self.segment);
             self.new_parts
                 .lock()
                 .map_err(|_| StoreError::Stopped)?
@@ -1470,7 +1622,13 @@ impl LayerStore {
         let ordinal = self.ordinal(address);
         self.file(ordinal)?
             .write_all_at(data, address % self.segment)
-            .map_err(io(format!("writing layer {} locally", self.name)))
+            .map_err(io(format!("writing layer {} locally", self.name)))?;
+        crate::durable::wrote(
+            &self.dir.join(ordinal.to_string()),
+            address % self.segment,
+            data.len() as u64,
+        );
+        Ok(())
     }
 
     pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
@@ -1482,6 +1640,7 @@ impl LayerStore {
         };
         if let Err(error) = synced {
             self.sync_failed.store(true, Ordering::Release);
+            self.part_failed(ordinal);
             return Err(io(format!("syncing layer {} locally", self.name))(error));
         }
         // A part made in this process has its name in the layer's dir made
@@ -1497,6 +1656,7 @@ impl LayerStore {
         if new {
             if let Err(error) = sync_dir(&self.dir) {
                 self.sync_failed.store(true, Ordering::Release);
+                self.part_failed(ordinal);
                 return Err(io(format!("syncing {}", self.dir.display()))(error));
             }
             self.new_parts
@@ -1537,6 +1697,7 @@ impl LayerStore {
                     .and_then(|()| file.set_len(self.segment))
                     .and_then(|()| file.sync_all())
                     .map_err(io(format!("cutting {} at {within}", path.display())))?;
+                crate::durable::wrote(&path, within, self.segment - within);
                 crate::durable::synced(&path);
             }
         }
@@ -1545,7 +1706,157 @@ impl LayerStore {
             .map_err(io(format!("syncing {}", self.dir.display())))
     }
 
-    /// Whether a sync of this copy ever failed in this process.
+    /// Notes part `ordinal`'s sync failed, said at warn with the part, and
+    /// makes the note safe ([`FAILED`]). Where it cannot be made safe, the
+    /// copy is not to be trusted past a start: said, for its layer to be
+    /// served here no longer ([`Self::failed_unkept`]).
+    fn part_failed(&self, ordinal: u32) {
+        tracing::warn!(layer = %self.name, part = ordinal, path = %self.dir.join(ordinal.to_string()).display(), "a sync of this worker's copy of a layer failed (the disk answered an error): no checkpoint speaks for the part, and the copy lets go of its own log below what is pushed once the push has passed it");
+        let added = self
+            .failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ordinal);
+        if added && let Err(error) = self.keep_failed() {
+            let why = format!(
+                "part {} of this worker's copy of layer {} failed a sync, and the record of it could not be made safe ({error}): nothing of the copy can be trusted past a start",
+                self.dir.join(ordinal.to_string()).display(),
+                self.name
+            );
+            tracing::error!(layer = %self.name, part = ordinal, %error, "the record of a part that failed a sync could not be made safe: the layer is served here no longer");
+            let _ = self.failed_unkept.set(why);
+        }
+    }
+
+    /// Why the record of this copy's failed parts could not be made safe;
+    /// none while it could.
+    pub(super) fn failed_unkept(&self) -> Option<&str> {
+        self.failed_unkept.get().map(String::as_str)
+    }
+
+    /// Makes the record of the failed parts safe as they are now, as the
+    /// layer's own record is made safe: written aside, synced, put in place,
+    /// the dir synced. None left removes it.
+    fn keep_failed(&self) -> Result<(), StoreError> {
+        // One writer of the record at a time (a sync's failure and a let-go
+        // of the copy below the push may come at once): each writes the set
+        // as it stands once it holds the lock, so the last one written is
+        // the newest, and no two share `failed.new`.
+        let _keeping = self
+            .keeping_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let parts: Vec<u32> = self
+            .failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        let path = self.dir.join(FAILED);
+        let sync_dir = || {
+            fs::File::open(&self.dir)
+                .and_then(|directory| directory.sync_all())
+                .map_err(io(format!("syncing {}", self.dir.display())))
+        };
+        if parts.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    crate::durable::removed(&path);
+                    sync_dir()?;
+                    crate::durable::dir_synced(&self.dir);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(io(format!("removing {}", path.display()))(error)),
+            }
+        }
+        if crate::durable::record_fails(&self.dir) {
+            return Err(io(format!("writing {}", path.display()))(io::Error::other(
+                "the write of the record failed",
+            )));
+        }
+        let mut record = Vec::with_capacity(12 + 4 * parts.len());
+        record.extend_from_slice(FAILED_MAGIC);
+        record.extend_from_slice(&u32::try_from(parts.len()).unwrap_or(u32::MAX).to_le_bytes());
+        for part in &parts {
+            record.extend_from_slice(&part.to_le_bytes());
+        }
+        let sum = crc32c::crc32c(&record);
+        record.extend_from_slice(&sum.to_le_bytes());
+        let temporary = self.dir.join("failed.new");
+        let mut file =
+            fs::File::create(&temporary).map_err(io(format!("writing {}", temporary.display())))?;
+        std::io::Write::write_all(&mut file, &record)
+            .map_err(io(format!("writing {}", temporary.display())))?;
+        file.sync_all()
+            .map_err(io(format!("syncing {}", temporary.display())))?;
+        drop(file);
+        fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))?;
+        crate::durable::synced(&path);
+        sync_dir()?;
+        crate::durable::dir_synced(&self.dir);
+        Ok(())
+    }
+
+    /// Reads back the record of the parts whose sync failed, at an open that
+    /// keeps the copy: those parts are trusted no more than in the process
+    /// that saw them fail. One that does not read whole fails the open, as a
+    /// record of the layer's that does not read fails it.
+    fn load_failed(&self) -> Result<(), StoreError> {
+        let path = self.dir.join(FAILED);
+        let Some(record) =
+            read_unless_gone(&path).map_err(io(format!("reading {}", path.display())))?
+        else {
+            return Ok(());
+        };
+        let unread = || {
+            io(format!("reading {}", path.display()))(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the record of the parts that failed a sync does not read whole",
+            ))
+        };
+        let body_len = record.len().checked_sub(4).ok_or_else(unread)?;
+        let (body, sum) = record.split_at(body_len);
+        if body.len() < 8 || &body[..4] != FAILED_MAGIC || crc32c::crc32c(body).to_le_bytes() != sum
+        {
+            return Err(unread());
+        }
+        let count = u32::from_le_bytes(body[4..8].try_into().map_err(|_| unread())?) as usize;
+        let parts: Vec<u32> = body[8..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|part| u32::from_le_bytes(*part))
+            .collect();
+        if parts.len() != count || body.len() != 8 + 4 * count {
+            return Err(unread());
+        }
+        if !parts.is_empty() {
+            tracing::warn!(layer = %self.name, parts = ?parts, "parts of this worker's copy failed a sync before this start: they are trusted no more than after a power loss, and no checkpoint speaks for them until the push has passed them");
+            self.sync_failed.store(true, Ordering::Release);
+        }
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(parts);
+        Ok(())
+    }
+
+    /// The parts of the copy's own log whose sync failed.
+    pub(super) fn failed_parts(&self) -> Vec<u32> {
+        let own = self.ordinal(self.local_from().min(u64::MAX - 1));
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .filter(|ordinal| *ordinal >= own)
+            .collect()
+    }
+
+    /// Whether a sync of this copy ever failed in this process, or before
+    /// this start in a part it still names.
     pub fn sync_failed(&self) -> bool {
         self.sync_failed.load(Ordering::Acquire)
     }
@@ -1690,13 +2001,17 @@ impl LayerStore {
     }
 
     pub fn read(self: &Arc<Self>, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
-        self.read_counted(address, into, &mut |_, _| {})
+        self.read_counted(address, into, 0, &mut |_, _| {})
     }
 
+    /// Reads `into` from `address`, what lies below `local_from` from what is
+    /// kept here or fetched; a part of the copy's own log whose sync failed
+    /// is read from the pool where the push has put it, below `pushed`.
     pub fn read_counted(
         self: &Arc<Self>,
         address: u64,
         into: &mut [u8],
+        pushed: u64,
         came: &mut dyn FnMut(u64, Came),
     ) -> Result<(), StoreError> {
         let mut done = 0;
@@ -1705,7 +2020,9 @@ impl LayerStore {
             let chunk = at / self.chunk;
             let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
             let part = &mut into[done..done + step];
-            if at >= self.local_from() {
+            if at >= self.local_from() && self.failed_and_pushed(at, step as u64, pushed) {
+                self.read_pooled(at, part)?;
+            } else if at >= self.local_from() {
                 self.read_local(at, part)?;
             } else if self.has(chunk) {
                 self.read_local(at, part)?;
@@ -1721,23 +2038,67 @@ impl LayerStore {
     /// Reads `into` from `address` as a read does, except that what is not
     /// here is read from the pool and not kept on this worker's disk: for the
     /// cleaner, which reads segments that are about to be given back.
-    pub fn read_through(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
+    /// A part whose sync failed is read from the pool below `pushed`, as a
+    /// read's is.
+    pub fn read_through(
+        &self,
+        address: u64,
+        into: &mut [u8],
+        pushed: u64,
+    ) -> Result<(), StoreError> {
         let mut done = 0;
         while done < into.len() {
             let at = address + done as u64;
             let chunk = at / self.chunk;
             let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
             let part = &mut into[done..done + step];
-            if at >= self.local_from() || self.has(chunk) {
+            if (at >= self.local_from() && !self.failed_and_pushed(at, step as u64, pushed))
+                || (at < self.local_from() && self.has(chunk))
+            {
                 self.read_local(at, part)?;
             } else {
-                let place = self
-                    .place(self.ordinal(at))
-                    .ok_or(StoreError::NoSegment(at))?;
-                read_whole_blocks(&place, at % self.segment, part)?;
+                self.read_pooled(at, part)?;
             }
             done += step;
         }
+        Ok(())
+    }
+
+    /// Whether `len` bytes from `at`, of the copy's own log, lie in a part
+    /// whose sync failed and below `pushed`: the pool has them as the machine
+    /// wrote them, and the copy's may be what the disk kept from before.
+    fn failed_and_pushed(&self, at: u64, len: u64, pushed: u64) -> bool {
+        at + len <= pushed
+            && self.sync_failed()
+            && self
+                .failed_parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&self.ordinal(at))
+    }
+
+    /// Whether `len` bytes from `at`, of the copy's own log, lie in a part
+    /// whose sync failed: what of them the pool has, and only that, can be
+    /// trusted.
+    pub(super) fn failed_in(&self, at: u64, len: u64) -> bool {
+        if len == 0 || at < self.local_from() || !self.sync_failed() {
+            return false;
+        }
+        let (first, last) = (self.ordinal(at), self.ordinal(at + len - 1));
+        self.failed_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .range(first..=last)
+            .next()
+            .is_some()
+    }
+
+    /// Reads `into` from the pool's place of the log at `at`, kept nowhere.
+    fn read_pooled(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        let place = self
+            .place(self.ordinal(at))
+            .ok_or(StoreError::NoSegment(at))?;
+        read_whole_blocks(&place, at % self.segment, into)?;
         Ok(())
     }
 
@@ -1933,6 +2294,10 @@ impl LayerStore {
     /// `have`, so a crash never leaves a chunk recorded whose bytes are not on
     /// the disk. Answers which were kept; every one's fetch has ended.
     fn keep_batch(&self, fetches: &[&Fetch]) -> Vec<bool> {
+        #[cfg(feature = "testing")]
+        if let Some(wait) = keeps_slowly_here(&self.dir) {
+            std::thread::sleep(wait);
+        }
         let written: Vec<Option<u32>> = fetches
             .iter()
             .map(|fetch| {
@@ -2794,7 +3159,7 @@ mod tests {
         ] {
             let mut read = vec![0; len];
             store
-                .read_through(at as u64, &mut read)
+                .read_through(at as u64, &mut read, 0)
                 .unwrap_or_else(|error| panic!("{len} bytes at {at} are read: {error}"));
             assert!(
                 read == bytes[at..at + len],
