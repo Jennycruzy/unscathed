@@ -256,6 +256,14 @@ const VIEW_SAID_AFTER: Duration = Duration::from_secs(30);
 /// made shorter, when the worker's configuration does not say.
 const LONGEST: usize = 8;
 
+/// The regions of a machine's run before that a start gave up, by name, and
+/// every layer they had, under them and as their own.
+#[derive(Debug, Default)]
+struct RegionsBefore {
+    regions: BTreeSet<RegionName>,
+    layers: BTreeSet<MemoryLayerName>,
+}
+
 /// How long a machine whose layers could not be merged is left before the
 /// merge is tried again.
 const MERGE_AGAIN: Duration = Duration::from_secs(60);
@@ -11757,7 +11765,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect();
             self.bring(Some(id), &layers).await?;
         }
-        match self.make(id, wanted, &regions, keeping) {
+        let before = self.give_up_regions_before(id).await?;
+        let made = self.make(id, wanted, &regions, keeping);
+        self.give_up_layers_before(before).await;
+        match made {
             Ok(held) => Ok(held),
             Err(error) => {
                 durable::Window::ends(window);
@@ -11928,6 +11939,67 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             bail!("the host module does not yet say all of the machine's memory is its own");
         }
         Ok(())
+    }
+
+    /// Gives up the regions still recorded for `id` as a start makes its
+    /// regions anew: a run that ended unseen (its vmm gone while this
+    /// worker's program was stopped) left them in the host module, listed as
+    /// the machine's, and a start would otherwise make the new ones beside
+    /// them at the same place, holding their memory for nothing and naming
+    /// them in every later point. Each is removed only as the module lists it
+    /// as the machine's ([`Self::drop_regions_gone`] runs first); one a vmm
+    /// still maps fails the start, to be tried again.
+    async fn give_up_regions_before(&self, id: &MachineId) -> anyhow::Result<RegionsBefore> {
+        self.drop_regions_gone(id);
+        let before = lock(&self.held)
+            .0
+            .get(id)
+            .map(|held| held.regions.clone())
+            .unwrap_or_default();
+        let mut removed = RegionsBefore::default();
+        if before.is_empty() {
+            return Ok(removed);
+        }
+        self.its_regions_listed(id).context(
+            "the regions of its run before are not given up while the host module does not say they are the machine's",
+        )?;
+        for region in &before {
+            match self.remove_region(&region.name).await? {
+                Outcome::InUse => bail!(
+                    "a region of its run before, {}, is still in use: the start is tried again",
+                    region.name
+                ),
+                outcome => {
+                    tracing::warn!(%id, region = %region.name, ?outcome, "a region of the machine's run before, which ended unseen, is given up before its regions are made anew");
+                }
+            }
+            if let Some(held) = lock(&self.held).0.get_mut(id) {
+                held.regions.retain(|kept| kept.name != region.name);
+            }
+            removed.regions.insert(region.name.clone());
+            removed.layers.extend(
+                region
+                    .under
+                    .iter()
+                    .chain(std::iter::once(&region.own))
+                    .cloned(),
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Gives up the layers of the run before's regions that nothing lies on
+    /// any more: once the new regions are made (or their make failed), so
+    /// that what they lie on, the layers just brought included, is spared, as
+    /// `give_up_machine` does after its removals.
+    async fn give_up_layers_before(&self, before: RegionsBefore) {
+        if before.regions.is_empty() {
+            return;
+        }
+        self.off_the_runtime(move |shared| {
+            let _ = shared.give_up_layers_with(&before.regions, &before.layers, None, true);
+        })
+        .await;
     }
 
     fn make(
