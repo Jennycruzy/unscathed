@@ -1795,6 +1795,13 @@ impl Network {
         }
         let mut changed = false;
         for (address, owner) in &self.owners {
+            // An address whose host's tracking is still to be forgotten
+            // keeps its old owner here, and so in the file, until the forget
+            // has gone through: a start before it then sees the change of
+            // owner again.
+            if self.tracking_to_forget.contains(address) {
+                continue;
+            }
             if self.last_owners.get(address) != Some(owner) {
                 self.last_owners.insert(*address, owner.clone());
                 changed = true;

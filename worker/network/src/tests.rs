@@ -6494,3 +6494,50 @@ fn an_ingress_node_s_network_forgets_none_of_the_host_s_tracking() {
         );
     });
 }
+
+/// A change of owner whose forget of the host's tracking failed is seen again
+/// at the next start: the file keeps the old owner until the forget has gone
+/// through, so the new owner's net stays out until it does.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_change_of_owner_whose_forget_failed_is_seen_again_after_a_restart() {
+    let kept = tempfile::tempdir().expect("a directory");
+    let owners = kept.path().join("owners");
+    isolated("tracking-refused", |settings| {
+        let settings = Settings {
+            owners: Some(owners.clone()),
+            ..as_a_worker(settings)
+        };
+        let address = Ipv4Addr::new(10, 0, 5, 11);
+        let written = |network: &mut Network| {
+            read::<Address, maps::Net>(network, names::NETS)
+                .iter()
+                .any(|(at, _)| *at == address.octets())
+        };
+        {
+            let mut network = Network::open(settings.clone()).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            assert!(written(&mut network), "machine-a's net");
+            crate::conntrack::REFUSED.set(true);
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                !written(&mut network),
+                "the forget is refused: machine-b's net is left out"
+            );
+        }
+        // The program started again before a forget went through.
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !written(&mut network),
+            "the change is seen again: machine-b's net stays out until the forget goes through"
+        );
+        crate::conntrack::REFUSED.set(false);
+    });
+}

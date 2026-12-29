@@ -49,6 +49,13 @@ struct Tracked {
 /// once and those taken are deleted one by one; one gone meanwhile is counted
 /// as gone.
 pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
+    #[cfg(test)]
+    if REFUSED.get() {
+        return Err(Error::Netlink {
+            action: "reading the host's connection tracking, refused as a test asks".to_owned(),
+            source: io::Error::from_raw_os_error(libc::EPERM),
+        });
+    }
     let mut link = Ctnetlink::open()?;
     // Only what is taken is kept as the record is read: never the whole
     // table, under the network's lock.
@@ -72,6 +79,13 @@ pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
         }
     }
     Ok(forgotten)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's forgets are refused, as a host's kernel may
+    /// refuse them: for tests of what follows a failed forget.
+    pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The original sources and destinations of every connection the host's
