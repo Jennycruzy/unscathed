@@ -736,6 +736,7 @@ impl Engine {
             .shared
             .losses_untold
             .load(std::sync::atomic::Ordering::SeqCst)
+            || lost_untold(layer)
         {
             return;
         }
@@ -2105,6 +2106,19 @@ impl Engine {
 
     /// Tells nothing of a layer lost here while `untold`, for a test of
     /// what else says it.
+    /// Loses layer `name` here, as a push does that finds it can go on no
+    /// more: the volumes serving it refused and told so.
+    #[cfg(feature = "testing")]
+    pub fn lose_layer(&self, name: &LayerName, why: &str) -> bool {
+        match self.known(name) {
+            Some(layer) => {
+                let _ = super::layer::lose(&self.shared, &layer, why.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
     #[cfg(feature = "testing")]
     pub fn leave_losses_untold(&self, untold: bool) {
         self.shared
@@ -4121,24 +4135,34 @@ impl Engine {
                 Err(error) => return Err(error),
             }
         }
-        // A live layer lost here (a part of its copy failed a sync and no
-        // longer reads as written) can be frozen nowhere: at its machine's
-        // removal it is given up as it is, as what the pool lacks of it was
-        // lost with it. For anything else it stays refused, and held here.
-        if let Some((live, why)) = self
-            .disk(volume)
-            .and_then(|disk| disk.chain().live.clone())
-            .and_then(|live| live.lost().map(|why| (live.name.clone(), why.to_owned())))
-        {
+        // A layer lost here (a part of its copy failed a sync and no longer
+        // reads as written, or the note of such parts could not be made
+        // safe) can be made whole nowhere: at its machine's removal the copy
+        // is given up as it is, as what the pool lacks of it was lost with
+        // it. Whatever the drop is for, it is answered as refused, the volume
+        // behind, so that the worker lets the disk go only once the record
+        // marks it lost; for anything but a removal the volume stays here.
+        if let Some((live, lost, why)) = self.disk(volume).and_then(|disk| {
+            let chain = disk.chain();
+            let live = chain.live.as_ref()?.name.clone();
+            chain.top_down().find_map(|layer| {
+                layer
+                    .lost()
+                    .map(|why| (live.clone(), layer.name.clone(), why.to_owned()))
+            })
+        }) {
             // Said by the drop itself, whatever it is for: a loss found while
             // this drop held the volume's slot is told by nothing else once
             // the slot is gone.
-            self.say_served_no_longer(volume, &live, &live, &why);
+            self.say_served_no_longer(volume, &live, &lost, &why);
             if dropping == DropFor::Removal {
-                tracing::warn!(%volume, %why, "a volume whose live layer is lost here is dropped for its machine's removal: given up as it is, never frozen");
-                letting.end();
-                return self.give_up_volume(volume);
+                tracing::warn!(%volume, layer = %lost, %why, "a volume with a layer lost here is dropped for its machine's removal: its copy is given up as it is, never frozen, and the drop is refused until the record marks the disk lost");
+                self.give_up_here(volume)?;
             }
+            return Err(EngineError::Behind {
+                volume: volume.clone(),
+                layer: live,
+            });
         }
         if self
             .disk(volume)
@@ -4359,7 +4383,8 @@ impl Engine {
 
     fn settle_to_give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {
         let started = Instant::now();
-        while !layer.settled(Instant::now() + Duration::from_secs(1)) {
+        // A lost layer is made whole nowhere: nothing of it is waited for.
+        while layer.lost().is_none() && !layer.settled(Instant::now() + Duration::from_secs(1)) {
             if self.shared.is_stopped() {
                 return Err(EngineError::Stopped);
             }
@@ -4878,6 +4903,32 @@ fn gone_from_here(layer: &Layer, aside: Option<std::path::PathBuf>, until: Insta
     if let Some(aside) = aside {
         super::room::deleted(&[aside]);
     }
+}
+
+/// For a test: the layers a push loses at its next look, as one whose
+/// failed parts' note could not be made safe, and that nothing but a drop
+/// then tells lost.
+#[cfg(feature = "testing")]
+static LOST_UNTOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Has layer `name` lost by its push at its next look, and told lost by
+/// nothing but a drop, while `losing`; for a test.
+#[cfg(feature = "testing")]
+pub fn lose_untold(name: &str, losing: bool) {
+    let mut lost = LOST_UNTOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    match losing {
+        true => lost.insert(name.to_owned()),
+        false => lost.remove(name),
+    };
+}
+
+/// Whether layer `name` is one [`lose_untold`] names.
+#[cfg(feature = "testing")]
+pub(super) fn lost_untold(name: &LayerName) -> bool {
+    LOST_UNTOLD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(name.as_str())
 }
 
 /// For a test: the layers, by the start of their names, whose pushes count

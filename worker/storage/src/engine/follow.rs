@@ -731,20 +731,29 @@ impl Engine {
     /// A volume not warm here is given up already: that is told at once.
     pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         let letting = self.letting_go_of(volume);
+        self.give_up_here(volume)?;
+        // As a drop: told only once none of its layers' give-backs is kept
+        // for a put on its way (see `Engine::tell_dropped`).
+        self.tell_dropped(volume, &letting)?;
+        Ok(())
+    }
+
+    /// Gives `volume` up here as [`Self::give_up_volume`] does, telling
+    /// nothing: a volume not warm here is given up already.
+    pub(super) fn give_up_here(&self, volume: &VolumeName) -> Result<(), EngineError> {
         let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let Some(disk) = self.disk(volume) else {
             drop(opening);
             tracing::info!(%volume, "a volume to be given up is not warm here: it is given up already");
             self.forget_empty_slot(volume);
             self.forget_held_strays_of(volume);
-            self.tell_dropped(volume, &letting)?;
             return Ok(());
         };
         self.forget_held_strays_of(volume);
         let chain = disk.chain();
         if let Some(live) = &chain.live
             && !live.is_released()
-            && live.lost().is_none()
+            && !chain.top_down().any(|layer| layer.lost().is_some())
         {
             return Err(EngineError::TakesWrites(volume.clone()));
         }
@@ -769,10 +778,7 @@ impl Engine {
         let frozen: Vec<Arc<Layer>> = chain.frozen.iter().rev().cloned().collect();
         self.give_up_unused(&frozen)?;
         self.whole_again_before_letting_go(volume, &frozen);
-        tracing::info!(%volume, "a volume another worker has now is let go here, its live layer still live");
-        // As a drop: told only once none of its layers' give-backs is kept
-        // for a put on its way (see `Engine::tell_dropped`).
-        self.tell_dropped(volume, &letting)?;
+        tracing::info!(%volume, "a volume another worker has now, or one with a layer lost here, is let go here, its live layer still live");
         Ok(())
     }
 

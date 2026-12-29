@@ -3983,6 +3983,12 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     let _ = lose(shared, layer, why);
                     return;
                 }
+                #[cfg(feature = "testing")]
+                if super::engine::lost_untold(&layer.name) {
+                    drop(log);
+                    let _ = lose(shared, layer, "lost for a test".to_owned());
+                    return;
+                }
                 if log.held && !log.dropped {
                     if !log.quiet {
                         log.quiet = true;
@@ -5623,7 +5629,7 @@ fn lost_here(shared: &Shared, layer: &Layer, ordinal: u32, torn: u64) -> EngineE
 
 /// Layer `layer` can go on here no more, for `why`: it is lost here, its
 /// volumes are served here no longer, and the worker is told why, once.
-fn lose(shared: &Shared, layer: &Layer, why: String) -> EngineError {
+pub(super) fn lose(shared: &Shared, layer: &Layer, why: String) -> EngineError {
     if layer.lost.set(why.clone()).is_ok() {
         layer.changed.notify_all();
         shared.lost(&layer.name, &why);
