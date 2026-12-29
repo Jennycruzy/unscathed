@@ -39,6 +39,16 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     let Some(public) = maps::public(&port) else {
         return Outcome::pass();
     };
+    // The offer is capped before anything else is judged, so that only the
+    // few ways of reading the flow and its port reach the options' walk: the
+    // verifier walks it once for each way of reaching it, and the judging of
+    // from and of the place multiplies those past 7.0's limit. A call refused
+    // after this has its offer capped and is dropped all the same.
+    if let Some(cap) = maps::segment(&port)
+        && flow.cap_segment(ctx, cap).is_err()
+    {
+        return Outcome::drop(Reason::Rewriting);
+    }
     // A frame the flow was read from holds its sender: one that cannot be
     // read is no machine's.
     let sent_by = ctx.load::<Hardware>(ETHERNET_SOURCE).unwrap_or_default();
@@ -52,11 +62,6 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     let Some(place) = maps::net(machine.address).as_ref().and_then(Place::of) else {
         return Outcome::drop(Reason::NoRoute);
     };
-    if let Some(cap) = maps::segment(&port)
-        && flow.cap_segment(ctx, cap).is_err()
-    {
-        return Outcome::drop(Reason::Rewriting);
-    }
     if flow.rewrite(ctx, End::Destination, machine).is_err() {
         return Outcome::drop(Reason::Rewriting);
     }
