@@ -4,6 +4,7 @@ if the bytes were whole, whichever client makes it."""
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -117,6 +118,34 @@ def test_asyncio_a_write_cancelled_while_its_input_has_not_failed_is_cancelled()
                 writing = asyncio.ensure_future(client.fs.write("mch_1", "/data", given()))
                 await asyncio.wait_for(stalled.wait(), 5)
                 writing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await writing
+            machine.done.wait(5)
+
+    asyncio.run(run())
+    assert machine.ended != "whole"
+    assert machine.file == b"k" * 3893
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Python 3.10 cannot tell a caller's cancel from grpc's")
+def test_asyncio_a_write_cancelled_by_its_caller_after_its_input_failed_is_cancelled() -> None:
+    """A caller that gives the write up is told cancelled, even when its input has failed meanwhile: its own cancel
+    is never swallowed, so a timeout or a task group waiting for it sees it come back."""
+    machine = Machine()
+    writing: asyncio.Task[virtax.Entry] | None = None
+
+    async def given() -> AsyncIterator[bytes]:
+        yield b"a" * 1000
+        assert writing is not None
+        writing.cancel()
+        raise Unreadable("the source failed")
+
+    async def run() -> None:
+        nonlocal writing
+        with serving() as (fake, at):
+            fake.sent_in("virtax.control.fs.Fs/Write", _writes(machine))  # type: ignore[arg-type]
+            async with virtax.AsyncClient(at) as client:
+                writing = asyncio.create_task(client.fs.write("mch_1", "/data", given()))
                 with pytest.raises(asyncio.CancelledError):
                     await writing
             machine.done.wait(5)
