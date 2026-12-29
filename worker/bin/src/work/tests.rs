@@ -30,6 +30,7 @@ mod ended_memory;
 mod ended_starting;
 mod ended_states;
 mod fabric;
+mod one_place;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is

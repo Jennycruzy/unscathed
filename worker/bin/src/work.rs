@@ -3655,6 +3655,91 @@ fn its_own(id: &MachineId, region: &HeldRegion, listed: &crate::memory::Listed) 
     listed.own == region.own || listed.memory.as_deref() == Some(memory_name(id).as_str())
 }
 
+/// The machine an own layer named `layer` was made for, and when: the
+/// worker names every own layer it makes as the machine's id, a dot and the
+/// time of its making in nanoseconds, in hex ([`fresh`]). None for any other
+/// name.
+fn own_of(layer: &MemoryLayerName) -> Option<(&str, u128)> {
+    let (machine, stamp) = layer.0.rsplit_once('.')?;
+    let made = u128::from_str_radix(stamp, 16).ok()?;
+    (!machine.is_empty()).then_some((machine, made))
+}
+
+/// The regions of a point a machine is started or woken from, one for each
+/// place: where the point lists regions that overlap (a run that ended
+/// unseen left one beside the next, before #3041), of those whose newest
+/// layer was made as the point's own machine's, `of`, the one made last. A
+/// region whose newest layer was made as another machine's is never made
+/// (public 2966's borrowed region), whatever else the point lists. A place
+/// none of whose regions is the machine's own refuses the start. Answers
+/// the regions kept, in their order, and what was left out, said for the log.
+///
+/// Why "made last" is the run that went on: a hold freezes a machine's
+/// regions in the order its record holds them, each given a new own layer
+/// stamped as it is frozen, and the record keeps that order (take_up keeps
+/// it; make pushes a new region after those it holds). A region left beside
+/// the next, or borrowed, came into the record before the region the machine
+/// runs on, so at every freeze after, the region it runs on is frozen later
+/// and its newest layer is stamped later.
+fn one_per_place(
+    of: &MachineId,
+    regions: Vec<Region>,
+) -> Result<(Vec<Region>, Vec<String>), String> {
+    let theirs = |region: &Region| {
+        region
+            .layers
+            .last()
+            .and_then(own_of)
+            .is_some_and(|(machine, _)| machine != of.0.as_str())
+    };
+    let made = |region: &Region| {
+        region
+            .layers
+            .last()
+            .and_then(own_of)
+            .map_or(0, |(_, made)| made)
+    };
+    let mut said = Vec::new();
+    let mut kept: Vec<Region> = Vec::new();
+    let mut places: Vec<Vec<Region>> = Vec::new();
+    let mut sorted = regions;
+    sorted.sort_by_key(|region| region.at);
+    for region in sorted {
+        let end = |region: &Region| region.at.saturating_add(region.size);
+        match places.last_mut() {
+            Some(place) if place.iter().any(|other| region.at < end(other)) => place.push(region),
+            _ => places.push(vec![region]),
+        }
+    }
+    for place in places {
+        let at = place[0].at;
+        let (others, own): (Vec<Region>, Vec<Region>) = place.into_iter().partition(theirs);
+        for other in &others {
+            said.push(format!(
+                "a region at {} whose newest layer, {}, was made as another machine's is not made",
+                other.at,
+                other.layers.last().map_or("", |layer| layer.0.as_str())
+            ));
+        }
+        let mut own = own;
+        own.sort_by_key(made);
+        let Some(newest) = own.pop() else {
+            return Err(format!(
+                "the point lists no region of the machine's own at {at}, only another machine's: it is not started from it"
+            ));
+        };
+        for older in &own {
+            said.push(format!(
+                "a region at {} beside the one made last there, whose newest layer is {}, is not made",
+                older.at,
+                older.layers.last().map_or("", |layer| layer.0.as_str())
+            ));
+        }
+        kept.push(newest);
+    }
+    Ok((kept, said))
+}
+
 fn fresh(of: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -11332,6 +11417,34 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .ok_or_else(|| {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
+                // One region for each place the point lists, its machine's
+                // own: a copy started from it takes the same rule, by the
+                // point's machine.
+                let of = taken.of.clone().unwrap_or_else(|| {
+                    self.parts
+                        .cluster
+                        .state()
+                        .points
+                        .get(point)
+                        .map_or_else(|| id.clone(), |found| found.of.clone())
+                });
+                let (kept, said) = match one_per_place(&of, std::mem::take(&mut taken.memory)) {
+                    Ok(kept) => kept,
+                    Err(why) => {
+                        waiting::says(
+                            id,
+                            waiting::Source::Worker,
+                            format!(
+                                "its point {point} cannot be used: part of the memory it lists is another machine's, and none of it is the machine's own there, so it does not start or wake from it; a stop boots it from its disks"
+                            ),
+                        );
+                        bail!("{why}");
+                    }
+                };
+                for said in said {
+                    tracing::warn!(%id, %point, "{said}");
+                }
+                taken.memory = kept;
                 match self.last_here(id).await {
                     Some((last, regions, ready, mapping, waited)) => {
                         waits = waited;
@@ -12642,6 +12755,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         waited?;
         let mut taken = Taken {
+            of: Some(id.clone()),
             on: self.shared.node(),
             state: Saved(saved.bytes),
             memory: held

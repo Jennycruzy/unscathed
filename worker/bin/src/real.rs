@@ -3630,8 +3630,9 @@ fn interrupt_controller(placed: &cluster::Placed) -> InterruptController {
     }
 }
 
-fn made_of(found: &cluster::Taken) -> Taken {
+fn made_of(found: &cluster::Taken, of: &str) -> Taken {
     Taken {
+        of: (!of.is_empty()).then(|| MachineId::from(of)),
         on: NodeName::from(""),
         state: state::Saved(Vec::new()),
         memory: found.memory.iter().map(region).collect(),
@@ -3671,7 +3672,12 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
         kept: Kept::ForCallers,
         shape,
         boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
-        taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
+        taken: found.and_then(|found| {
+            found
+                .taken
+                .as_ref()
+                .map(|taken| made_of(taken, taken_of(found)))
+        }),
         kept_in_pool: found.is_some_and(|found| found.kept),
         blocks,
         segments: Vec::new(),
@@ -3724,7 +3730,10 @@ fn taken_point(
         kept,
         shape,
         boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
-        taken: found.taken.as_ref().map(made_of),
+        taken: found
+            .taken
+            .as_ref()
+            .map(|taken| made_of(taken, taken_of(found))),
         kept_in_pool: found.kept,
         blocks: Vec::new(),
         segments: Vec::new(),
