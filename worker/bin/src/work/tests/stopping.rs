@@ -1407,3 +1407,59 @@ async fn a_vmm_that_answers_with_an_error_is_not_taken_for_one_hung() {
     want(&worker.local, phase_of("refuses", Phase::Stopped)).await;
     worker.end().await;
 }
+
+/// A machine whose vmm ended while the worker's program was stopped is
+/// started again at the program's start, over its regions made anew: the
+/// regions its run that ended left in the host module are given up first,
+/// never kept beside the new ones at the same place, holding memory for
+/// nothing and named in every later point.
+#[tokio::test]
+async fn a_machine_started_again_after_its_vmm_ended_unseen_keeps_no_region_of_the_run_before() {
+    let machine = "ended-unseen-regions";
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    let before: Vec<RegionName> = worker
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(before.len(), 1, "one region of the machine: {before:?}");
+    worker.stop().await;
+    let socket = held_at(&worker, machine).expect("a vmm holds the machine");
+    crate::vmm::Processes::end(worker.processes.as_ref(), &socket, Duration::ZERO)
+        .await
+        .expect("the vmm ends");
+    worker.start();
+    eventually("the machine runs in a vmm of its own again", || {
+        held_at(&worker, machine).is_some_and(|at| at != socket)
+            && worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let regions: Vec<RegionName> = worker
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(regions.len(), 1, "only the region made anew: {regions:?}");
+    assert!(
+        !regions.contains(&before[0]),
+        "the run before's region is given up"
+    );
+    let held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(worker.directory.path().join("held.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        held[machine]["regions"].as_array().map(Vec::len),
+        Some(1),
+        "the record names the new region alone: {held}"
+    );
+    worker.end().await;
+}

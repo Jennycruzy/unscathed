@@ -11663,6 +11663,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect();
             self.bring(Some(id), &layers).await?;
         }
+        self.give_up_regions_before(id).await?;
         match self.make(id, wanted, &regions, keeping) {
             Ok(held) => Ok(held),
             Err(error) => {
@@ -11832,6 +11833,44 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if !waiting.is_empty() {
             tracing::warn!(%id, regions = %waiting.join(", "), "the host module did not list these regions of the machine: nothing of them is acted on until it does");
             bail!("the host module does not yet say all of the machine's memory is its own");
+        }
+        Ok(())
+    }
+
+    /// Gives up the regions still recorded for `id` as a start makes its
+    /// regions anew: a run that ended unseen (its vmm gone while this
+    /// worker's program was stopped) left them in the host module, listed as
+    /// the machine's, and a start would otherwise make the new ones beside
+    /// them at the same place, holding their memory for nothing and naming
+    /// them in every later point. Each is removed only as the module lists it
+    /// as the machine's ([`Self::drop_regions_gone`] runs first); one a vmm
+    /// still maps fails the start, to be tried again.
+    async fn give_up_regions_before(&self, id: &MachineId) -> anyhow::Result<()> {
+        self.drop_regions_gone(id);
+        let before = lock(&self.held)
+            .0
+            .get(id)
+            .map(|held| held.regions.clone())
+            .unwrap_or_default();
+        if before.is_empty() {
+            return Ok(());
+        }
+        self.its_regions_listed(id).context(
+            "the regions of its run before are not given up while the host module does not say they are the machine's",
+        )?;
+        for region in &before {
+            match self.remove_region(&region.name).await? {
+                Outcome::InUse => bail!(
+                    "a region of its run before, {}, is still in use: the start is tried again",
+                    region.name
+                ),
+                outcome => {
+                    tracing::warn!(%id, region = %region.name, ?outcome, "a region of the machine's run before, which ended unseen, is given up before its regions are made anew");
+                }
+            }
+            if let Some(held) = lock(&self.held).0.get_mut(id) {
+                held.regions.retain(|kept| kept.name != region.name);
+            }
         }
         Ok(())
     }
