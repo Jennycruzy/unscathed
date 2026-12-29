@@ -423,6 +423,8 @@ pub async fn raise(api: Api, stop: CancellationToken) {
     let after = Duration::from_secs(api.cluster.common().raise_after.0);
     let mut said: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said_phantoms: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut said_borrowed: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut walked_borrowed: Option<(virtax_cluster::Position, Instant)> = None;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -454,6 +456,29 @@ pub async fn raise(api: Api, stop: CancellationToken) {
                 Err(status) => tracing::warn!(%status, to, "a new cluster is not raised yet"),
             }
             continue;
+        }
+        // The points are walked only when the agreed position has moved
+        // since the last walk, or once a SAID_AGAIN: a cluster at rest pays
+        // nothing a pass.
+        match leading {
+            true => {
+                let (at, _) = api.cluster.repository().agreed();
+                let due = walked_borrowed.as_ref().is_none_or(|(walked, when)| {
+                    *walked != at || when.elapsed() >= virtax_cluster::proposer::SAID_AGAIN
+                });
+                if due {
+                    crate::borrowed::say(
+                        &mut said_borrowed,
+                        &crate::borrowed::borrowed(&state),
+                        Instant::now(),
+                    );
+                    walked_borrowed = Some((at, Instant::now()));
+                }
+            }
+            false => {
+                said_borrowed.clear();
+                walked_borrowed = None;
+            }
         }
         let to = leading
             .then(|| virtax_cluster::rules::raisable(&state, &controls))
