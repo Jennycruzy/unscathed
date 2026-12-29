@@ -1576,6 +1576,36 @@ impl Engine {
     /// not), the dir is held as unread, as any dir's at the start.
     fn put_held_back(&self, name: &LayerName, held: &Path) -> Result<(), EngineError> {
         let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        // What an open made there and could not remove (something wrote into
+        // it as it was removed) is moved out of the way first, to be deleted
+        // later: the copy is never left held for want of its place.
+        if dir.try_exists().unwrap_or(true) {
+            let aside = self.shared.layers_root.join(super::room::DROPPED);
+            static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // Named apart from any earlier program's leftovers too, which a
+            // start that could not delete them leaves under the same dir.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            let away = aside.join(format!(
+                "left-{}-{nanos:x}-{}",
+                LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                escaped(name.as_str())
+            ));
+            match fs::create_dir_all(&aside).and_then(|()| fs::rename(&dir, &away)) {
+                Ok(()) => {
+                    tracing::warn!(layer = %name, left = %away.display(), "what a refused open of a layer made here could not be removed: it is moved out of the way, to be deleted, and this worker's copy is put back");
+                    super::room::deleted(&[away]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(EngineError::Io {
+                        what: format!("moving {} out of the way", dir.display()),
+                        source,
+                    });
+                }
+            }
+        }
         fs::rename(held, &dir).map_err(|source| EngineError::Io {
             what: format!("putting {} back", dir.display()),
             source,
@@ -1584,6 +1614,22 @@ impl Engine {
             .followers
             .add_dir_or_hold(&self.shared.layers_root, &dir);
         Ok(())
+    }
+
+    /// Puts `held`, this worker's copy of `name`, back after an open that
+    /// will not be: what the open made there is removed (`removed`) or, when
+    /// that failed, moved out of the way by the putting back. Only a copy not
+    /// put back is the failure; a removal that failed is said, not answered.
+    fn back_after_an_open(
+        &self,
+        name: &LayerName,
+        removed: Result<(), EngineError>,
+        held: &Path,
+    ) -> Result<(), EngineError> {
+        if let Err(error) = &removed {
+            tracing::warn!(layer = %name, %error, "what an open made of a layer was not all removed");
+        }
+        self.put_held_back(name, held)
     }
 
     /// Whether a copy of `name` is held aside by an open that did not finish
@@ -2126,6 +2172,16 @@ impl Engine {
             .store(untold, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Holds, while `held`, every copy of the newest checkpoint into the
+    /// other slot, as a refused or failed write of it leaves it: for a test
+    /// of what the older slot's replay then finds.
+    #[cfg(feature = "testing")]
+    pub fn hold_copies(&self, held: bool) {
+        self.shared
+            .copies_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     /// Holds every checkpoint's own turn while `held`, for a test that runs
     /// one when it chooses with [`Engine::checkpoint_turn`].
     #[cfg(feature = "testing")]
@@ -2143,6 +2199,18 @@ impl Engine {
             return false;
         };
         super::layer::checkpoint_turn_at_pushed(&self.shared, &live);
+        true
+    }
+
+    /// Runs one give-back turn of `volume`'s live layer, for a test that has
+    /// what its checkpoints free given back at a moment of its choosing;
+    /// false when the volume has no live layer here.
+    #[cfg(feature = "testing")]
+    pub fn give_back_turn(&self, volume: &VolumeName) -> bool {
+        let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+            return false;
+        };
+        super::layer::give_back_turn(&self.shared, &live);
         true
     }
 
@@ -2320,10 +2388,9 @@ impl Engine {
                                     // again while the pool's patience lasts (a
                                     // store may hide what it has a while), the
                                     // copy put back as it was meanwhile.
-                                    layer.store.fetches_ended();
+                                    layer.store.close();
                                     let removed = remove_layer_dir(&layer);
-                                    let back = self.put_held_back(name, &held);
-                                    removed.and(back)?;
+                                    self.back_after_an_open(name, removed, &held)?;
                                     return Err(EngineError::LogNotWhole {
                                         layer: name.clone(),
                                         end: reached,
@@ -2344,12 +2411,11 @@ impl Engine {
                                         Ok(kept) => kept,
                                         Err(error) => {
                                             tracing::error!(layer = %name, %error, "the parts of this worker's copy of a frozen layer past where the pool's read ended could not be kept safe: the copy is put back as it was, and the layer is not opened");
-                                            layer.store.fetches_ended();
+                                            layer.store.close();
                                             // The copy is put back whether the
                                             // removal went or not: never left held.
                                             let removed = remove_layer_dir(&layer);
-                                            let back = self.put_held_back(name, &held);
-                                            removed.and(back)?;
+                                            self.back_after_an_open(name, removed, &held)?;
                                             return Err(error.into());
                                         }
                                     };
@@ -2366,8 +2432,7 @@ impl Engine {
                                     &self.shared.layers_root.join(escaped(name.as_str())),
                                     name,
                                 );
-                                let back = self.put_held_back(name, &held);
-                                removed.and(back)?;
+                                self.back_after_an_open(name, removed, &held)?;
                             }
                             return Err(error);
                         }
@@ -3084,7 +3149,7 @@ impl Engine {
         ) {
             Ok(replayed) => replayed,
             Err(error) => {
-                store.fetches_ended();
+                store.close();
                 return Err(error.into());
             }
         };
@@ -3102,7 +3167,7 @@ impl Engine {
             match phase {
                 Phase::Live => {
                     tracing::error!(layer = %name, end = replayed.end, %why, "the log of a live layer does not read back whole from the pool: it is not opened, and nothing of it is written over");
-                    store.fetches_ended();
+                    store.close();
                     // The dir this open made holds nothing of the layer's own,
                     // only what it fetched from the pool: it goes, so that a
                     // later open reads the pool again and never takes it for
@@ -3152,13 +3217,13 @@ impl Engine {
         // kept or let go first, so that nothing writes in its dir once the
         // caller removes it.
         if let Err(refused) = refuse_unplaced(name, &layer) {
-            layer.store.fetches_ended();
+            layer.store.close();
             return Err(refused);
         }
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         if let Err(failed) = layer.store.taken() {
-            layer.store.fetches_ended();
+            layer.store.close();
             return Err(failed.into());
         }
         Ok(layer)
@@ -3312,16 +3377,17 @@ impl Engine {
             // what the open made succeeded, and the removal's failure is said
             // before the putting back's.
             (Ok(layer), Some(_), held) if opened_from_pool => {
-                layer.store.fetches_ended();
+                layer.store.close();
                 let removed = remove_layer_dir(layer);
-                let back = held.map_or(Ok(()), |held| self.put_held_back(name, &held));
-                removed.and(back)?;
+                match held {
+                    Some(held) => self.back_after_an_open(name, removed, &held)?,
+                    None => removed?,
+                }
             }
             (Err(_), _, Some(held)) => {
                 let removed =
                     remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name);
-                let back = self.put_held_back(name, &held);
-                removed.and(back)?;
+                self.back_after_an_open(name, removed, &held)?;
             }
             _ => {}
         }
@@ -4827,7 +4893,35 @@ fn kept_names(root: &Path) -> Result<Vec<String>, EngineError> {
     Ok(names)
 }
 
+/// For a test: the dirs under which a removal of a layer's dir fails, as one
+/// that something writes into while it is removed fails.
+#[cfg(feature = "testing")]
+static REMOVALS_FAIL: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Makes, while `failing`, every removal of a layer's dir under `root` (a
+/// test's own) fail as one that something wrote into meanwhile.
+#[cfg(feature = "testing")]
+pub fn removals_fail_under(root: &Path, failing: bool) {
+    let mut roots = REMOVALS_FAIL.lock().unwrap_or_else(PoisonError::into_inner);
+    roots.retain(|kept| kept != root);
+    if failing {
+        roots.push(root.to_path_buf());
+    }
+}
+
 fn remove_dir(dir: &Path, name: &LayerName) -> Result<(), EngineError> {
+    #[cfg(feature = "testing")]
+    if REMOVALS_FAIL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|root| dir.starts_with(root))
+    {
+        return Err(EngineError::Io {
+            what: format!("removing layer {name} from this worker's disk"),
+            source: std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty),
+        });
+    }
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
