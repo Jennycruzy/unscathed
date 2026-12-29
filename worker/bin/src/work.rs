@@ -3737,6 +3737,19 @@ async fn fetched_into(
     Ok(bytes)
 }
 
+/// A start or a restore the vmm refused because this host's KVM does not
+/// take a register the machine's state holds, named: no state of the machine
+/// runs on this host as it is, so a machine that moved here cannot run here.
+#[derive(Debug, thiserror::Error)]
+#[error("this host does not take the machine's {0}")]
+struct RegisterNotTaken(String);
+
+/// The register a status of the vmm says this host does not take, if any.
+fn not_taken(status: &tonic::Status) -> Option<String> {
+    virtax_program::failure_detail::<vmm::NotTaken>(status, "virtax.vmm.NotTaken")
+        .map(|not| not.register)
+}
+
 /// A start the vmm refused because it cannot build the machine on this
 /// host, with why, in the vmm's words: counted as an end at the start.
 #[derive(Debug, thiserror::Error)]
@@ -8673,12 +8686,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 match lock(&self.unopened).get(id) {
                     Some(Unopened::Given { why, .. }) => {
                         return Err(anyhow::Error::new(CannotOpen(format!(
-                            "machine {id} cannot run here: its disks could not be opened ({why}), and all this worker had of them is let go"
+                            "machine {id} cannot run here: {why}, and all this worker had of its disks is let go"
                         ))));
                     }
                     Some(Unopened::GivingUp(why)) => {
                         return Err(anyhow!(
-                            "machine {id} does not run here yet: its disks could not be opened ({why}) and are being let go"
+                            "machine {id} does not run here yet: {why}, and its disks are being let go"
                         ));
                     }
                     None => {}
@@ -11084,9 +11097,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             "this worker started again while the machine's disks were being taken over here"
         );
         if held_before {
-            lock(&self.shared.unopened)
-                .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
-            self.let_go_unopened(id, &volumes, wanted.arriving.clone(), &error)
+            let why = format!("its disks could not be opened ({error:#})");
+            lock(&self.shared.unopened).insert(id.clone(), Unopened::GivingUp(why.clone()));
+            self.let_go_unopened(id, &volumes, wanted.arriving.clone(), why)
                 .await;
             lock(&self.shared.unsettled).remove(id);
             bail!(
@@ -11109,7 +11122,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             lock(&self.shared.unopened).insert(
                 id.clone(),
                 Unopened::Given {
-                    why: format!("{error:#}"),
+                    why: format!("its disks could not be opened ({error:#})"),
                     from: wanted.arriving.clone(),
                 },
             );
@@ -11135,17 +11148,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         volumes: &[VolumeName],
         from: Option<NodeName>,
-        error: &anyhow::Error,
+        why: String,
     ) {
         if from.is_none() {
-            tracing::warn!(%id, "a machine whose disks could not be opened here does not say where it came from: that it cannot run here is forgotten at the next pass");
+            tracing::warn!(%id, "a machine that cannot run here does not say where it came from: that it cannot run here is forgotten at the next pass");
         }
-        let why = format!("{error:#}");
-        tracing::warn!(%id, "the disks of a machine that moved here could not be opened: it cannot run here, and they are given up again before it says so: {why}");
+        tracing::warn!(%id, "a machine that moved here cannot run here, and its disks are given up again before it says so: {why}");
         crate::waiting::says(
             id,
             crate::waiting::Source::Moved,
-            format!("its disks could not be opened here and are being let go: {why}"),
+            format!("it cannot run here ({why}), and its disks are being let go"),
         );
         while let Err(not) = self.give_up_disks(volumes).await {
             if !self.parts.cluster.state().machines.contains_key(id) {
@@ -11172,9 +11184,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         crate::waiting::says(
             id,
             crate::waiting::Source::Moved,
-            format!(
-                "it cannot run here: its disks could not be opened ({why}); the worker it moved from has it back"
-            ),
+            format!("it cannot run here: {why}; the worker it moved from has it back"),
         );
         tracing::info!(%id, "the disks this worker could not open are given up: it says it cannot run the machine");
     }
@@ -11191,9 +11201,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let why = match unopened {
                 Unopened::GivingUp(why) | Unopened::Given { why, .. } => why.clone(),
             };
-            bail!(
-                "its disks could not be opened here, and it is never started here from them: {why}"
-            );
+            bail!("it cannot run here, and it is never started here from its disks: {why}");
         }
         self.shared.may_run_here(id, &wanted.shape.nets)?;
         let seen = Instant::now();
@@ -11343,9 +11351,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             // The disks first, whatever becomes of giving the machine up: a
             // TakeOver ordered here may still land.
             if taken_over {
-                lock(&self.shared.unopened)
-                    .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
-                self.let_go_unopened(id, &volumes, wanted.arriving.clone(), &error)
+                let why = format!("its disks could not be opened ({error:#})");
+                lock(&self.shared.unopened).insert(id.clone(), Unopened::GivingUp(why.clone()));
+                self.let_go_unopened(id, &volumes, wanted.arriving.clone(), why)
                     .await;
             }
             if adopted.is_some() {
@@ -11502,6 +11510,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 durable::Window::ends(window);
                 self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
                     .await?;
+                // A machine that moved here whose state holds a register this
+                // host does not take can never run here: its disks are given
+                // back and that is said at once, so that the worker it came
+                // from has it back now, not once it gives up waiting.
+                if taken_over && let Some(not) = error.downcast_ref::<RegisterNotTaken>() {
+                    let why = not.to_string();
+                    lock(&self.shared.unopened).insert(id.clone(), Unopened::GivingUp(why.clone()));
+                    self.let_go_unopened(id, &volumes, wanted.arriving.clone(), why)
+                        .await;
+                }
                 Err(error)
             }
         }
@@ -11857,6 +11875,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             let busy = start_res
                 .map_err(|status| {
+                    if let Some(register) = not_taken(&status) {
+                        return anyhow::Error::new(RegisterNotTaken(register));
+                    }
                     match virtax_program::failure_detail::<machine::CannotStart>(
                         &status,
                         "virtax.machine.CannotStart",
