@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func files(t *testing.T, layers ...v1.Layer) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	from, found, err := extracted(img, 0)
+	from, found, err := extracted(img, 0, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +176,7 @@ func TestWithNoOpaqueDirectoryTheTarIsMutateExtractsByteForByte(t *testing.T) {
 	}
 	images = append(images, crafted)
 	for at, img := range images {
-		ours, err := io.ReadAll(merged(img))
+		ours, err := io.ReadAll(merged(img, t.TempDir()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -199,4 +200,105 @@ func TestAWhiteoutThatNamesNoSiblingRemovesNothing(t *testing.T) {
 	same(t, files(t, below, above), map[string]string{
 		"app": "/", "app/a": "a", "app/sub": "/", "app/sub/b": "b",
 	})
+}
+
+// A file with two names, which its layer holds once under the first and as a
+// hard link under the other: a layer above that replaces the first keeps the
+// file's own content under the other name, and so does one that removes it.
+// A third name stays a link, to the name the content went to.
+func TestAFileWithTwoNamesKeepsItsContentUnderTheNameThatStays(t *testing.T) {
+	below := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "tool"},
+		entry{name: "bin/b", link: "bin/a"}, entry{name: "bin/c", link: "bin/a"})
+	replaced := layerOf(t, entry{name: "bin/a", text: "new"})
+	same(t, files(t, below, replaced), map[string]string{
+		"bin": "/", "bin/a": "new", "bin/b": "tool", "bin/c": "-> bin/b",
+	})
+	removed := layerOf(t, entry{name: "bin/.wh.a"})
+	same(t, files(t, below, removed), map[string]string{
+		"bin": "/", "bin/b": "tool", "bin/c": "-> bin/b",
+	})
+}
+
+// A name is the same name whether a layer writes it from the root or not: a
+// file replaced, one removed and a directory made opaque, each way round.
+func TestANameWrittenFromTheRootIsTheSameName(t *testing.T) {
+	for _, way := range []struct{ below, above string }{{"/", ""}, {"", "/"}} {
+		below := layerOf(t, entry{name: way.below + "app/"}, entry{name: way.below + "app/x", text: "old"},
+			entry{name: way.below + "app/y", text: "y"}, entry{name: way.below + "etc/"},
+			entry{name: way.below + "etc/conf.d/"}, entry{name: way.below + "etc/conf.d/old", text: "old"})
+		above := layerOf(t, entry{name: way.above + "app/x", text: "new"}, entry{name: way.above + "app/.wh.y"},
+			entry{name: way.above + "etc/conf.d/"}, entry{name: way.above + "etc/conf.d/.wh..wh..opq"},
+			entry{name: way.above + "etc/conf.d/new", text: "new"})
+		same(t, files(t, below, above), map[string]string{
+			"app": "/", "app/x": "new", "etc": "/", "etc/conf.d": "/", "etc/conf.d/new": "new",
+		})
+	}
+}
+
+// A name that climbs with ".." stays within the disk's root.
+func TestANameThatClimbsStaysWithinTheRoot(t *testing.T) {
+	same(t, files(t, layerOf(t, entry{name: "../../etc/x", text: "x"}, entry{name: "a/../../b", text: "b"})),
+		map[string]string{"etc/x": "x", "b": "b"})
+}
+
+// A hidden file past what is kept in memory goes to a temporary file, and
+// its content reaches the name that stays all the same.
+func TestAHiddenFilePastTheMemoryBoundKeepsItsContentToo(t *testing.T) {
+	was := hiddenInMemory
+	hiddenInMemory = 4
+	defer func() { hiddenInMemory = was }()
+	below := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "a tool of many bytes"},
+		entry{name: "bin/b", link: "bin/a"})
+	above := layerOf(t, entry{name: "bin/.wh.a"})
+	same(t, files(t, below, above), map[string]string{"bin": "/", "bin/b": "a tool of many bytes"})
+}
+
+// A conversion that fails half way, past a big hidden file kept in the
+// scratch directory, leaves nothing there: a kept file is removed from it
+// the moment it is made.
+func TestAConversionThatFailsHalfWayLeavesNothingInTheScratchDirectory(t *testing.T) {
+	was := hiddenInMemory
+	hiddenInMemory = 4
+	defer func() { hiddenInMemory = was }()
+	broken, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("this is no tar")), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	below := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "a tool of many bytes"},
+		entry{name: "bin/b", link: "bin/a"})
+	above := layerOf(t, entry{name: "bin/.wh.a"})
+	img, err := mutate.AppendLayers(empty.Image, broken, below, above)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	from, _, err := extracted(img, 0, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(from)
+	from.Close()
+	if err == nil {
+		t.Fatal("a layer that is no tar fails the conversion")
+	}
+	left, err := os.ReadDir(scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("the scratch directory keeps %d entries after the failure", len(left))
+	}
+}
+
+// A name a layer gives twice (an appended tar) keeps its first entry, and a
+// link of that layer to the name is a link to that one, so the two agree;
+// and so do they when a layer above hides the name.
+func TestANameGivenTwiceInALayerAndALinkToItAgree(t *testing.T) {
+	twice := layerOf(t, entry{name: "bin/"}, entry{name: "bin/a", text: "first"},
+		entry{name: "bin/a", text: "second"}, entry{name: "bin/b", link: "bin/a"})
+	same(t, files(t, twice), map[string]string{"bin": "/", "bin/a": "first", "bin/b": "-> bin/a"})
+	above := layerOf(t, entry{name: "bin/.wh.a"})
+	same(t, files(t, twice, above), map[string]string{"bin": "/", "bin/b": "first"})
 }
