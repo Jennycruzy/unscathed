@@ -491,8 +491,11 @@ fn a_worker_past_the_count_keeps_every_machine_it_has() {
 #[test]
 fn from_the_fifteenth_rules_a_point_that_carries_a_hibernation_counts_its_memory() {
     for (rules, counted) in [(14, false), (15, true)] {
-        let mut state = at(rules);
+        // Every build applies 14 until the last piece of rules 15 raises
+        // what builds say: the state takes the rules once it is set up.
+        let mut state = at(14);
         worker(&mut state, 4 * GIB, 0, false);
+        state.set_rules(rules);
         places(&mut state, &[("m-hid", 3 * GIB)]);
         point(&mut state, "m0.h1", &["m-hid"]);
         let Ok(_) = state.put::<crate::state::Carried>(crate::state::maps::CarriedPoint::new(
