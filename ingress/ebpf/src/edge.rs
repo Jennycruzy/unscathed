@@ -29,6 +29,9 @@ pub fn at_the_edge(ctx: &TcContext, config: &Config) -> i32 {
 }
 
 fn decide(ctx: &TcContext, config: &Config) -> Outcome {
+    if bears_a_machines_address_from_outside(ctx, config) {
+        return Outcome::drop(Reason::MachinesAddressFromOutside);
+    }
     let Some(flow) = Flow::read(ctx) else {
         return Outcome::pass();
     };
@@ -82,6 +85,34 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
 
 /// Where a frame's own sender stands in it.
 const ETHERNET_SOURCE: usize = 6;
+const ETHERNET_KIND: usize = 12;
+const IPV4: [u8; 2] = [0x08, 0x00];
+const IP_SOURCE: usize = 14 + 12;
+
+/// Whether what arrived bears the very address of one of the cluster's
+/// machines from outside the cluster: no machine's, whatever a port's from
+/// says, also where it lets everyone in, and also for what this node itself
+/// answers. On a single node a machine's call comes across from the worker
+/// with its own address, in a frame still the machine's own; nothing else
+/// bears such an address rightly. On a cluster of several nodes a machine's
+/// call arrives under its worker's address, and nothing does. A caller whose
+/// own address happens to be a machine's is not served.
+fn bears_a_machines_address_from_outside(ctx: &TcContext, config: &Config) -> bool {
+    let (Ok(kind), Ok(source)) = (
+        ctx.load::<[u8; 2]>(ETHERNET_KIND),
+        ctx.load::<Address>(IP_SOURCE),
+    ) else {
+        return false;
+    };
+    if kind != IPV4 || maps::net(source).is_none() {
+        return false;
+    }
+    let across = config.flags & flags::SINGLE_NODE != 0
+        && ctx
+            .load::<Hardware>(ETHERNET_SOURCE)
+            .is_ok_and(|sender| sender == hardware(source));
+    !across
+}
 
 /// Whether the port's `from` lets `source` in. An entry inside the cluster's
 /// machines' block lets in a machine's call alone: one a worker handed across

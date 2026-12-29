@@ -60,6 +60,9 @@ const THE_MACHINE: Block = Block {
     mask: [255, 255, 255, 255],
 };
 
+/// A port the ingress node itself answers, no public port.
+const ITS_OWN_PORT: u16 = 22;
+
 const UNTOUCHED: Trace = Trace {
     action: u32::MAX,
     ifindex: u32::MAX,
@@ -634,6 +637,47 @@ fn of_several_nodes_an_entry_inside_the_machines_block_lets_nothing_in() {
         assert_eq!(run.action, DROPPED);
         assert_eq!(run.trace.reason, reason::BLOCKED);
     }
+}
+
+/// On a cluster of several nodes nothing from outside bears the very
+/// address of one of its machines rightly: dropped, counted with its
+/// reason, at a port that lets everyone in, at one whose from names others,
+/// and at one this node answers itself, in any frame. An address of the
+/// machines' block that no machine has is a caller's like any.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_a_machines_own_address_from_outside_is_dropped_whatever_from_says() {
+    let mut kernel = Kernel::new();
+    for machine in [MACHINE, LOCAL_MACHINE] {
+        for port in [OPEN_PORT, GUARDED_PORT, ITS_OWN_PORT] {
+            let mut called = inward(Transport::Tcp, machine, port);
+            for sender in [CALLER_HARDWARE, hardware(machine)] {
+                called[6..12].copy_from_slice(&sender);
+                let run = kernel.at_the_edge(&called);
+                assert_eq!(run.action, DROPPED, "{machine:?} at {port}");
+                assert_eq!(run.trace.reason, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
+            }
+        }
+    }
+    let run = kernel.at_the_edge(&inward(Transport::Tcp, A_MACHINE, OPEN_PORT));
+    assert_wrapped_to_the_worker(&run);
+}
+
+/// On a single node a machine's call comes across from the worker in its
+/// own frame, and is carried as any call; its address in any other frame is
+/// from outside, and dropped.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn on_a_single_node_a_machines_own_address_is_taken_only_in_its_own_frame() {
+    let mut kernel = Kernel::new();
+    kernel.single_node();
+    let mut called = inward(Transport::Tcp, LOCAL_MACHINE, OPEN_PORT);
+    let run = kernel.at_the_edge(&called);
+    assert_eq!(run.action, DROPPED);
+    assert_eq!(run.trace.reason, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
+    called[6..12].copy_from_slice(&hardware(LOCAL_MACHINE));
+    let run = kernel.at_the_edge(&called);
+    assert_wrapped_to_the_worker(&run);
 }
 
 #[test]
