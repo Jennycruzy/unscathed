@@ -20,6 +20,7 @@ pub const Failure = enum(u32) {
     not_together = 9,
     no_room = 10,
     in_memory = 11,
+    keep_too_small = 12,
 };
 
 pub const Is = enum(u32) {
