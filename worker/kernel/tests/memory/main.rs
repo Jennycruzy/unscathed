@@ -8,6 +8,7 @@ mod dirty;
 mod doubled;
 mod fault_lock;
 mod faults;
+mod flaky;
 mod freeze;
 mod given_back;
 mod giving_up;
