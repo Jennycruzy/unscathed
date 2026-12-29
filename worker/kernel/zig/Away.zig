@@ -922,6 +922,8 @@ pub fn order(argument: *abi.PutAway) c_int {
             close();
             // The count before the map: see stateOf.
             @atomicStore(u64, &slots, count, .seq_cst);
+            // A new file's slots are looked for from its first on.
+            @atomicStore(u64, &hint, 0, .monotonic);
             @atomicStore(?*kernel.File, &file, opened, .seq_cst);
             @atomicStore(?*kernel.File, &reader, kernel.file.openDirect(@ptrCast(&argument.into)), .seq_cst);
             @atomicStore(?[*]u64, &states, map, .seq_cst);

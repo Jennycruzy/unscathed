@@ -3838,6 +3838,22 @@ fn an_export_leaves_the_modules_other_calls_answered_while_it_reads_a_page_put_a
     drop(away);
 }
 
+/// Lets the batch the test holds go, and turns the put-away off, when the
+/// test ends, by a panic too.
+struct Undone<'a> {
+    control: &'a Control,
+    hold: PathBuf,
+}
+
+impl Drop for Undone<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.hold, "0\n");
+        if std::thread::panicking() {
+            let _ = ordered(self.control, None, None);
+        }
+    }
+}
+
 /// What the module's tests read of how many batches it told as failed.
 fn failed_batches() -> u64 {
     std::fs::read_to_string(hook("failed_batches"))
@@ -3923,6 +3939,12 @@ fn a_failed_write_back_is_learned_by_its_batch_whatever_a_bring_reads_meanwhile(
     said("A removed, the disk refusing writes past D's slots");
     let failed_before = failed_batches();
     let hold = hook("hold_writebacks");
+    // Whatever ends the test, the hold is let go and the put-away turned off,
+    // so that no test after it meets a batch held for ever or the disk.
+    let _undone = Undone {
+        control: &control,
+        hold: hold.clone(),
+    };
     std::fs::write(&hold, "1\n").expect("the module takes the test's hold");
     // B's pages go out into A's slots, and the batch is held before it is
     // finished, its write-back failed.
