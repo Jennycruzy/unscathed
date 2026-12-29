@@ -424,7 +424,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
     let mut said: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said_phantoms: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said_borrowed: BTreeMap<String, Instant> = BTreeMap::new();
-    let mut walked_borrowed: Option<(Arc<State>, Instant)> = None;
+    let mut walked_borrowed: Option<(virtax_cluster::Position, Instant)> = None;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -457,13 +457,14 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             }
             continue;
         }
-        // The points are walked only when the record has moved since the
-        // last walk, or once a SAID_AGAIN: a quiet record says nothing new.
+        // The points are walked only when the agreed position has moved
+        // since the last walk, or once a SAID_AGAIN: a cluster at rest pays
+        // nothing a pass.
         match leading {
             true => {
-                let due = walked_borrowed.as_ref().is_none_or(|(at, when)| {
-                    !Arc::ptr_eq(at, &state)
-                        || when.elapsed() >= virtax_cluster::proposer::SAID_AGAIN
+                let (at, _) = api.cluster.repository().agreed();
+                let due = walked_borrowed.as_ref().is_none_or(|(walked, when)| {
+                    *walked != at || when.elapsed() >= virtax_cluster::proposer::SAID_AGAIN
                 });
                 if due {
                     crate::borrowed::say(
@@ -471,7 +472,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
                         &crate::borrowed::borrowed(&state),
                         Instant::now(),
                     );
-                    walked_borrowed = Some((Arc::clone(&state), Instant::now()));
+                    walked_borrowed = Some((at, Instant::now()));
                 }
             }
             false => {
