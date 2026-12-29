@@ -1551,7 +1551,7 @@ async fn a_sign_in_or_a_pairing_whose_caller_goes_while_it_is_proposed_still_cou
         };
         assert!(
             refused.as_ref().is_err_and(refused_as_too_many),
-            "the 33rd sign-in of an address whose 32 went while proposed: {refused:?}"
+            "the 33rd sign-in of an address whose 32 went while proposed: {refused:?} (or, on a machine too loaded, some went before their proposal was made, within the 300 ms)"
         );
         let refused = open.pair(access::PairRequest::default()).await;
         assert!(
