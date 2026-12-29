@@ -65,7 +65,7 @@ bool virtax_refuse_runs_buffer(void);
 void virtax_hold_written_taken(void);
 void virtax_hold_written_protected(void);
 void virtax_hold_write(void);
-bool virtax_names_as_loaded_anew(void);
+u64 virtax_names_as_loaded_anew(void);
 void virtax_hold_freeze_protect(void);
 void virtax_hold_freeze_faults(void);
 void virtax_hold_merge_gathering(void);

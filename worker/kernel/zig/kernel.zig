@@ -224,10 +224,10 @@ pub const fault = struct {
 /// The module's test hooks (VIRTAX_MODULE_TEST_HOOKS): each answers as a
 /// module without them would, unless a test set it.
 pub const hooks = struct {
-    extern fn virtax_names_as_loaded_anew() bool;
-    /// For the module's tests only (as_loaded_anew): the next region is named
-    /// as the first of a module loaded anew. A module built without the hooks
-    /// has an inline function answering false here (c/hooks.h).
+    extern fn virtax_names_as_loaded_anew() u64;
+    /// For the module's tests only (as_loaded_anew): N, the next region is
+    /// named as the N-th of a module loaded anew; 0, as ever. A module built
+    /// without the hooks has an inline function answering 0 here (c/hooks.h).
     pub const asLoadedAnew = virtax_names_as_loaded_anew;
     extern fn virtax_refuse_runs_buffer() bool;
     pub const refuseRunsBuffer = virtax_refuse_runs_buffer;

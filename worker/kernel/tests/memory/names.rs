@@ -59,10 +59,10 @@ fn a_region_s_name_holds_the_module_s_load_and_two_of_one_load_share_it() {
 }
 
 /// A region's name is one region's for good: after the module is loaded
-/// anew (here, a module that names its regions as if it were), its count
-/// starts over and comes again to the count of a region of the load before,
-/// and no region it makes has that region's name, which a worker may have
-/// kept for the machine it was made for.
+/// anew (here, a module that names its next region as if it were, at the
+/// count of a region of the load before), no region it makes has that
+/// region's name, which a worker may have kept for the machine it was made
+/// for.
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn no_region_after_a_new_load_is_given_the_name_of_one_from_the_load_before() {
@@ -75,28 +75,25 @@ fn no_region_after_a_new_load_is_given_the_name_of_one_from_the_load_before() {
     let (before_load, count) = parts(&before.name);
     control.remove(&before.name).unwrap().unwrap();
     let anew = crate::away::hook("as_loaded_anew");
-    std::fs::write(&anew, "1\n").expect("the module takes the test's hook");
-    let mut made = Vec::new();
-    for _ in 0..count {
-        let region = control
-            .create(Bytes(4 * PAGE), &[], &own())
-            .unwrap()
-            .unwrap();
-        assert_ne!(
-            region.name, before.name,
-            "the name of a region of the load before"
-        );
-        made.push(region.name);
-    }
+    std::fs::write(&anew, format!("{count}\n")).expect("the module takes the test's hook");
+    let after = control
+        .create(Bytes(4 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
     assert_eq!(
         std::fs::read_to_string(&anew).unwrap().trim(),
         "0",
         "the module named a region as loaded anew"
     );
-    let (after_load, first_count) = parts(&made[0]);
-    assert_eq!(first_count, 1, "the count started over");
+    let (after_load, after_count) = parts(&after.name);
+    assert_eq!(
+        after_count, count,
+        "the count of the region of the load before"
+    );
+    assert_ne!(
+        after.name, before.name,
+        "the name of a region of the load before"
+    );
     assert_ne!(after_load, before_load, "a load drawn anew");
-    for name in &made {
-        control.remove(name).unwrap().unwrap();
-    }
+    control.remove(&after.name).unwrap().unwrap();
 }

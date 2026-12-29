@@ -26,8 +26,9 @@ var load: u64 = 0;
 /// A region's name: `region-<load>-<count>`, the load in 16 hexadecimal
 /// digits, at most 44 bytes. Called under the module's lock.
 pub fn freshRegion() abi.Name {
-    if (kernel.hooks.asLoadedAnew()) {
-        made = 0;
+    const anew = kernel.hooks.asLoadedAnew();
+    if (anew != 0) {
+        made = anew - 1;
         load = 0;
     }
     while (load == 0) load = kernel.random();

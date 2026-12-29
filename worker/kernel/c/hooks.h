@@ -41,9 +41,9 @@ static inline void virtax_hold_write(void)
 {
 }
 
-static inline bool virtax_names_as_loaded_anew(void)
+static inline u64 virtax_names_as_loaded_anew(void)
 {
-	return false;
+	return 0;
 }
 
 static inline void virtax_hold_freeze_protect(void)
