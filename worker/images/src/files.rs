@@ -27,6 +27,11 @@ pub struct Unpacked {
     pub entries: u64,
 }
 
+/// The most a service's image may unpack to, its layers read whole: a guest
+/// service's files are a program and what it needs, far below it. Past it
+/// the unpack fails, saying so, before the worker's disk holds more of it.
+pub const SERVICE_FILES_MOST: u64 = 4 << 30;
+
 /// Fetches the manifest `digest` from the repository of `image` and puts its
 /// files, every layer applied, into the directory `into`, which it makes when
 /// it is not there. Only directories, regular files, symlinks and hard links
@@ -72,6 +77,7 @@ pub fn unpack_for(
         architecture,
         into,
         crate::go::STALL,
+        SERVICE_FILES_MOST,
         &mut tar,
     ) {
         go::Outcome::Done { text, .. } => text,

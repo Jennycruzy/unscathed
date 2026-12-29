@@ -238,10 +238,11 @@ func (h *hiddenFiles) keep(header *tar.Header, from io.Reader) error {
 			return fmt.Errorf("keeping a file a layer above hides: %w", err)
 		}
 		_ = os.Remove(big.Name())
-		kept.big = big
 		if _, err := io.CopyN(big, from, header.Size); err != nil {
+			big.Close()
 			return err
 		}
+		kept.big = big
 	}
 	if earlier := h.byName[header.Name]; earlier != nil && earlier.big != nil {
 		earlier.big.Close()

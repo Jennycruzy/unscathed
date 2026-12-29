@@ -64,7 +64,7 @@ func files(t *testing.T, layers ...v1.Layer) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	from, found, err := extracted(img, 0, t.TempDir())
+	from, found, err := extracted(img, 0, "", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestAConversionThatFailsHalfWayLeavesNothingInTheScratchDirectory(t *testin
 		t.Fatal(err)
 	}
 	scratch := t.TempDir()
-	from, _, err := extracted(img, 0, scratch)
+	from, _, err := extracted(img, 0, "", scratch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,5 +289,23 @@ func TestAConversionThatFailsHalfWayLeavesNothingInTheScratchDirectory(t *testin
 	}
 	if len(left) != 0 {
 		t.Errorf("the scratch directory keeps %d entries after the failure", len(left))
+	}
+}
+
+// A service's files are bounded as a disk is: past the most, the unpack is
+// refused in the words of whose most it is.
+func TestAServicesFilesPastTheirMostAreRefusedSayingSo(t *testing.T) {
+	img, err := mutate.AppendLayers(empty.Image, layerOf(t, entry{name: "big", text: strings.Repeat("x", 4096)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, _, err := extracted(img, 1024, "a service's files take", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(from)
+	from.Close()
+	if err == nil || !strings.Contains(err.Error(), "the most a service's files take") {
+		t.Errorf("an image past its most is refused saying so: %v", err)
 	}
 }

@@ -19,7 +19,10 @@ type checks struct {
 	mu    sync.Mutex
 	first error
 	// most is the most the layers may unpack to in all; none when 0.
-	most     int64
+	most int64
+	// mostOf says whose most it is, in the words of its refusal: "a disk of
+	// its size takes in", or "a service's files take".
+	mostOf   string
 	unpacked atomic.Int64
 	past     atomic.Pointer[error]
 }
@@ -32,7 +35,7 @@ func (c *checks) read(n int) (int, error) {
 		return n, nil
 	}
 	within := max(c.most-(total-int64(n)), 0)
-	err := oursf("the image's layers unpack to more than %d bytes, the most a disk of its size takes in", c.most)
+	err := oursf("the image's layers unpack to more than %d bytes, the most %s", c.most, c.mostOf)
 	c.past.CompareAndSwap(nil, &err)
 	return int(within), err
 }
@@ -146,7 +149,7 @@ func (r *checkedReader) Close() (err error) {
 // with each layer checked against its config's diff id, and its layers'
 // unpacking ended past `most` bytes in all (none when 0). What is wrong is
 // known only once the tar has been read to its end: see ended.
-func extracted(img v1.Image, most int64, scratch string) (io.ReadCloser, *checks, error) {
+func extracted(img v1.Image, most int64, mostOf, scratch string) (io.ReadCloser, *checks, error) {
 	file, err := img.ConfigFile()
 	if err != nil {
 		return nil, nil, err
@@ -159,7 +162,7 @@ func extracted(img v1.Image, most int64, scratch string) (io.ReadCloser, *checks
 	if len(diffIDs) != len(layers) {
 		return nil, nil, oursf("the image has %d layers and its config names %d diff ids", len(layers), len(diffIDs))
 	}
-	found := &checks{most: most}
+	found := &checks{most: most, mostOf: mostOf}
 	checked := make([]v1.Layer, len(layers))
 	for at, layer := range layers {
 		if diffIDs[at].Algorithm != "sha256" {
