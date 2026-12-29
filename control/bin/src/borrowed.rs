@@ -1,6 +1,6 @@
 //! A point that holds another machine's memory: one taken of a machine whose
 //! record, after its host module was loaded anew, named a region the module
-//! had made since for another machine (public 2966). The record keeps two
+//! had made since for another machine. The record keeps two
 //! signs of it that a sound point never has:
 //! - two regions of the point that overlap: the borrowed region lies where
 //!   one of the machine's own does (both machines' first region starts at
@@ -39,8 +39,8 @@ pub enum Sure {
 pub struct Borrowed {
     pub point: String,
     pub machine: String,
-    /// The other machine, when a layer names it.
-    pub other: Option<String>,
+    /// The other machine, as a layer names it.
+    pub other: String,
     pub sure: Sure,
     /// The point is its machine's hibernation: a wake of it would hand the
     /// other machine's memory to it.
@@ -113,16 +113,15 @@ pub fn borrowed(state: &State) -> Vec<Borrowed> {
                         .is_some_and(|layers| layers.contains(layer.as_str()))
             })
             .map(|(other, _)| String::from(other));
-        let (sure, other) = match (newest_other, overlap) {
-            (Some(other), _) => (Sure::Certain, Some(other)),
-            (None, Some(pair)) => (
-                Sure::Certain,
-                others(&mut pair.iter().flat_map(|region| &region.layers)),
-            ),
-            (None, None) => match unlisted_other {
-                Some(other) => (Sure::MayBe, Some(other)),
-                None => continue,
-            },
+        // An overlap is another machine's memory only where the pair holds
+        // a layer made for another machine: one of the machine's own layers
+        // alone is not, whatever else is wrong with it.
+        let overlap_other =
+            overlap.and_then(|pair| others(&mut pair.iter().flat_map(|region| &region.layers)));
+        let (sure, other): (Sure, String) = match (newest_other, overlap_other, unlisted_other) {
+            (Some(other), _, _) | (None, Some(other), _) => (Sure::Certain, other),
+            (None, None, Some(other)) => (Sure::MayBe, other),
+            (None, None, None) => continue,
         };
         let hibernation = state
             .table::<Machines>()
@@ -152,25 +151,25 @@ pub fn say(said: &mut BTreeMap<String, Instant>, found: &[Borrowed], now: Instan
         }) {
             continue;
         }
-        let other = found.other.as_deref().unwrap_or("another machine");
+        let other = found.other.as_str();
         match (found.sure, found.hibernation) {
             (Sure::Certain, true) => tracing::warn!(
                 point = found.point,
                 machine = found.machine,
                 other,
-                "this point, the machine's hibernation, holds memory of another machine, taken with it after a host restart (public 2966): do not wake the machine; stop it, which boots it from its disks, and remove the point"
+                "this point, the machine's hibernation, holds memory of another machine, taken with it after a host restart: do not wake the machine; stop it, which boots it from its disks, and remove the point"
             ),
             (Sure::Certain, false) => tracing::warn!(
                 point = found.point,
                 machine = found.machine,
                 other,
-                "this point holds memory of another machine, taken with it after a host restart (public 2966): whoever can start from it can read that memory; remove the point"
+                "this point holds memory of another machine, taken with it after a host restart: whoever can start from it can read that memory; remove the point"
             ),
             (Sure::MayBe, _) => tracing::warn!(
                 point = found.point,
                 machine = found.machine,
                 other,
-                "this point may hold memory of another machine, taken with it after a host restart (public 2966): it lies on a layer of that machine's that no point of it lists; that is also so when the machine was started from a point of the other one since removed: if it was not, remove the point"
+                "this point may hold memory of another machine, taken with it after a host restart: it lies on a layer of that machine's that no point of it lists; that is also so when the machine was started from a point of the other one since removed: if it was not, remove the point"
             ),
         }
         said.insert(found.point.clone(), now);

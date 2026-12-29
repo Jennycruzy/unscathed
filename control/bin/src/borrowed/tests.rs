@@ -66,7 +66,7 @@ fn the_first_point_taken_on_a_borrowed_region_is_said_with_both_machines() {
         Some(Borrowed {
             point: String::from("pnt_1"),
             machine: String::from(A),
-            other: Some(String::from(B)),
+            other: String::from(B),
             sure: Sure::Certain,
             hibernation: false,
         })
@@ -94,7 +94,7 @@ fn a_second_capture_on_a_borrowed_region_is_said() {
     );
     let found = said(&state, "pnt_2").expect("said");
     assert_eq!(found.sure, Sure::Certain);
-    assert_eq!(found.other.as_deref(), Some(B));
+    assert_eq!(found.other, B);
 }
 
 /// A hibernation taken after a capture on a borrowed region is said as one
@@ -138,7 +138,7 @@ fn a_copy_of_a_point_removed_since_is_said_only_as_may_be() {
     hibernated(&mut state, A, "pnt_a");
     let found = said(&state, "pnt_a").expect("said as may be");
     assert_eq!(found.sure, Sure::MayBe);
-    assert_eq!(found.other.as_deref(), Some(B));
+    assert_eq!(found.other, B);
 }
 
 /// A layer whose name is not one the worker gives an own layer (a provided
@@ -166,7 +166,7 @@ fn each_point_is_said_once_and_again_only_after_a_while() {
     let found = vec![Borrowed {
         point: String::from("pnt_1"),
         machine: String::from(A),
-        other: Some(String::from(B)),
+        other: String::from(B),
         sure: Sure::Certain,
         hibernation: false,
     }];
@@ -181,4 +181,14 @@ fn each_point_is_said_once_and_again_only_after_a_while() {
     assert_eq!(said["pnt_1"], later, "said again after it");
     say(&mut said, &[], later);
     assert!(said.is_empty(), "a point gone is forgotten");
+}
+
+/// Two regions of a point that overlap with only the machine's own layers in
+/// them are not another machine's memory: nothing is said of it here.
+#[test]
+fn an_overlap_of_only_the_machine_s_own_layers_is_not_said() {
+    let mut state = State::default();
+    let (a1, a2) = (own(A, "a1"), own(A, "a2"));
+    taken(&mut state, "pnt_o", A, &[(0, &[&a1]), (0, &[&a2])]);
+    assert_eq!(said(&state, "pnt_o"), None);
 }
