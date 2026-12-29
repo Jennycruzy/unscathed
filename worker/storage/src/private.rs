@@ -26,24 +26,59 @@ pub fn from_now_on() {
     }
 }
 
+/// A root that could not be made private: its path, its mode, and why.
+#[derive(Debug)]
+pub struct Open {
+    pub root: PathBuf,
+    pub mode: u32,
+    pub error: io::Error,
+}
+
 /// Makes each of `roots` private at once: a directory 0700, a file 0600. From
 /// then on nothing under a root is reached by another user, whatever its
-/// own mode. A root not there yet is left to be made private when made.
-pub fn roots(roots: &[&Path]) -> io::Result<()> {
+/// own mode. A root not there yet is left to be made private when made, and
+/// one private already is left as it is. Answers the roots that could not be
+/// made private (a file system that refuses root's chmod): the store is
+/// served as before, and the caller says so.
+pub fn roots(roots: &[&Path]) -> Vec<Open> {
+    roots_with(roots, |root, mode| {
+        fs::set_permissions(root, Permissions::from_mode(mode))
+    })
+}
+
+fn roots_with(roots: &[&Path], set: impl Fn(&Path, u32) -> io::Result<()>) -> Vec<Open> {
+    let mut open = Vec::new();
     for root in roots {
-        match fs::symlink_metadata(root) {
-            Ok(metadata) if metadata.is_dir() => {
-                fs::set_permissions(root, Permissions::from_mode(DIRECTORY))?;
+        let metadata = match fs::symlink_metadata(root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                open.push(Open {
+                    root: root.to_path_buf(),
+                    mode: 0,
+                    error,
+                });
+                continue;
             }
-            Ok(metadata) if metadata.is_file() => {
-                fs::set_permissions(root, Permissions::from_mode(FILE))?;
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        };
+        let wanted = match () {
+            () if metadata.is_dir() => DIRECTORY,
+            () if metadata.is_file() => FILE,
+            () => continue,
+        };
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode == wanted {
+            continue;
+        }
+        if let Err(error) = set(root, wanted) {
+            open.push(Open {
+                root: root.to_path_buf(),
+                mode,
+                error,
+            });
         }
     }
-    Ok(())
+    open
 }
 
 /// Whether the files under the local store `local` were made private once
@@ -55,7 +90,9 @@ pub fn done(local: &Path) -> bool {
 /// Makes every file under `local` 0600 and every directory 0700, each by its
 /// own descriptor, opened without following a link, so that nothing out of
 /// the store is changed through a link in it; then notes it done. Answers how
-/// many it changed. A file gone meanwhile is passed over.
+/// many it changed. A file gone meanwhile is passed over. One the engine
+/// renames during the pass into a directory the pass has left keeps its old
+/// mode; the roots are closed, so no other user reaches it.
 pub fn every_file(local: &Path) -> io::Result<usize> {
     let mut changed = 0;
     let mut dirs: Vec<PathBuf> = vec![local.to_path_buf()];
@@ -148,7 +185,7 @@ mod tests {
         for file in [layer.join("0"), layer.join("layer")] {
             fs::set_permissions(&file, Permissions::from_mode(0o644)).expect("as an older build");
         }
-        roots(&[&local]).expect("the root made private");
+        assert!(roots(&[&local]).is_empty(), "the root made private");
         assert_eq!(mode(&local), DIRECTORY, "the root at once");
         assert!(!done(&local));
         let changed = every_file(&local).expect("the pass");
@@ -172,6 +209,27 @@ mod tests {
         );
     }
 
+    /// A root whose mode cannot be changed (a file system that refuses root's
+    /// chmod) is answered with its mode and why, and nothing fails; a root
+    /// private already is not touched, so nothing is said of it.
+    #[test]
+    fn a_root_that_cannot_be_made_private_is_answered_not_failed() {
+        let host = tempfile::tempdir().expect("a directory");
+        let loose = host.path().join("loose");
+        let closed = host.path().join("closed");
+        fs::create_dir_all(&loose).expect("a root");
+        fs::create_dir_all(&closed).expect("a root");
+        fs::set_permissions(&loose, Permissions::from_mode(0o755)).expect("its mode");
+        fs::set_permissions(&closed, Permissions::from_mode(DIRECTORY)).expect("its mode");
+        let refused =
+            |_: &Path, _: u32| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EPERM)) };
+        let open = roots_with(&[&loose, &closed], refused);
+        assert_eq!(open.len(), 1, "only the root not private: {open:?}");
+        assert_eq!(open[0].root, loose);
+        assert_eq!(open[0].mode, 0o755);
+        assert_eq!(open[0].error.raw_os_error(), Some(libc::EPERM));
+    }
+
     /// A file pool's file is made 0600 as a root.
     #[test]
     fn a_file_pool_is_made_private_as_a_root() {
@@ -179,7 +237,10 @@ mod tests {
         let pool = host.path().join("pool");
         fs::write(&pool, b"every disk").expect("a pool");
         fs::set_permissions(&pool, Permissions::from_mode(0o644)).expect("its mode");
-        roots(&[&pool, &host.path().join("not-there")]).expect("made private");
+        assert!(
+            roots(&[&pool, &host.path().join("not-there")]).is_empty(),
+            "made private"
+        );
         assert_eq!(mode(&pool), FILE);
     }
 }

@@ -355,7 +355,9 @@ pub async fn serve(
             .collect();
         let mut roots: Vec<&std::path::Path> = vec![config.local.as_path(), vhost.as_path()];
         roots.extend(files);
-        private::roots(&roots).map_err(Error::Store)?;
+        for open in private::roots(&roots) {
+            tracing::error!(root = %open.root.display(), mode = format!("{:o}", open.mode), error = %open.error, "the local store at {} can be read by other users of this host and could not be made private: it is served as before", open.root.display());
+        }
         if !private::done(&config.local) {
             let local = config.local.clone();
             let _ = std::thread::Builder::new()
