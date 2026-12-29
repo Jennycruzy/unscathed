@@ -125,7 +125,12 @@ fn ordered(
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            answer => return answer.map(|_| ()),
+            // A file in memory is refused: away_directory() never gives one.
+            answer => {
+                return answer.map(|told| {
+                    told.expect("the file is on a disk");
+                });
+            }
         }
     }
 }
@@ -644,6 +649,145 @@ fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_
         cached_out.both,
         cached_back.both
     );
+}
+
+/// A directory on a file system that keeps its files in memory: the try
+/// directory when it is a tmpfs (the rig's /tmp), else a tmpfs of the test's
+/// own, mounted under /var/tmp and unmounted when it goes.
+struct InMemoryDirectory {
+    path: PathBuf,
+    mounted: bool,
+}
+
+impl InMemoryDirectory {
+    fn made() -> Self {
+        let try_directory = crate::common::try_directory();
+        if crate::common::in_memory(&try_directory) {
+            let path = try_directory.join(format!("virtax-in-memory-{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("the test machine can do this");
+            return Self {
+                path,
+                mounted: false,
+            };
+        }
+        let path = PathBuf::from(format!("/var/tmp/virtax-in-memory-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("the test machine can do this");
+        mount("tmpfs", &path, "tmpfs", "size=256m").expect("a tmpfs is mounted");
+        Self {
+            path,
+            mounted: true,
+        }
+    }
+
+    /// An overlayfs whose upper directory is on this tmpfs, when the kernel
+    /// has overlayfs (the rig's stock kernel has it as a module it does not
+    /// load): its files' data is on the tmpfs.
+    fn overlay(&self) -> Option<PathBuf> {
+        for part in ["lower", "upper", "work", "merged"] {
+            std::fs::create_dir_all(self.path.join(part)).expect("the test machine can do this");
+        }
+        let options = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            self.path.join("lower").display(),
+            self.path.join("upper").display(),
+            self.path.join("work").display()
+        );
+        let merged = self.path.join("merged");
+        match mount("overlay", &merged, "overlay", &options) {
+            Ok(()) => Some(merged),
+            Err(error) => {
+                eprintln!(
+                    "virtax-try: no overlayfs here ({error}): the overlay over a tmpfs is not tried"
+                );
+                None
+            }
+        }
+    }
+}
+
+impl Drop for InMemoryDirectory {
+    fn drop(&mut self) {
+        let merged = self.path.join("merged");
+        if let Ok(name) = std::ffi::CString::new(merged.as_os_str().as_encoded_bytes()) {
+            // SAFETY: a NUL-terminated path; an umount of what is not mounted fails harmlessly.
+            unsafe { libc::umount2(name.as_ptr(), libc::MNT_DETACH) };
+        }
+        if self.mounted
+            && let Ok(name) = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes())
+        {
+            // SAFETY: a NUL-terminated path the test mounted.
+            unsafe { libc::umount2(name.as_ptr(), libc::MNT_DETACH) };
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn mount(source: &str, target: &std::path::Path, kind: &str, options: &str) -> std::io::Result<()> {
+    let cstring = |text: &[u8]| std::ffi::CString::new(text).expect("no NUL");
+    let (source, target, kind, options) = (
+        cstring(source.as_bytes()),
+        cstring(target.as_os_str().as_encoded_bytes()),
+        cstring(kind.as_bytes()),
+        cstring(options.as_bytes()),
+    );
+    // SAFETY: NUL-terminated strings that outlive the call.
+    match unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            kind.as_ptr(),
+            0,
+            options.as_ptr().cast(),
+        )
+    } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// The module itself refuses to put pages away into a file whose file system
+/// keeps its files in memory (a tmpfs, and an overlayfs whose file is on one),
+/// whoever orders it, and leaves the put-away under way as it was: the file,
+/// its room and its keep.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_put_away_file_on_a_file_system_in_memory_is_refused_and_what_was_under_way_is_left() {
+    let control = crate::common::open().unwrap();
+    let disk = File::made("kept", 64 * MIB);
+    let _away = put_away(&control, &disk, 256 * MIB);
+    let before = held(&control);
+    assert!(before.room.0 > 0, "the disk's file gives room");
+    let memory = InMemoryDirectory::made();
+    let mut files = vec![memory.path.join("away")];
+    files.extend(memory.overlay().map(|merged| merged.join("away")));
+    for path in files {
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(64 * MIB))
+            .expect("the test machine can do this");
+        let host = HostFile::from(path.clone());
+        let answer = control
+            .put_away(Some(&host), Some(Bytes(16 * MIB)))
+            .expect("the module answers");
+        assert_eq!(
+            answer,
+            Err(virtax_host_module::InMemory { file: host }),
+            "{} is refused: its pages would never leave memory",
+            path.display()
+        );
+        let after = held(&control);
+        assert_eq!(
+            (after.room, after.put_away),
+            (before.room, before.put_away),
+            "the put-away into the disk's file goes on as it was"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+    // Its keep too: ordered again into the same file, nothing else changes.
+    let kept = control
+        .put_away(Some(&disk.host()), None)
+        .expect("the module answers")
+        .expect("the disk's file is taken");
+    assert_eq!(kept.room, before.room, "still the disk's file");
 }
 
 #[test]
@@ -2134,7 +2278,7 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
             asked += 1;
         }
         stop.store(true, Ordering::Release);
-        control.put_away(Some(&host), None).unwrap();
+        control.put_away(Some(&host), None).unwrap().unwrap();
         filler.join().unwrap();
         (worst, asked, now)
     });
@@ -3289,7 +3433,7 @@ fn with_the_file_full_a_fault_waits_for_room_only_for_the_memory_it_takes() {
         }
         let write_waited = !writer.is_finished();
         stop.store(true, Ordering::Release);
-        control.put_away(Some(&host), None).unwrap();
+        control.put_away(Some(&host), None).unwrap().unwrap();
         filler.join().unwrap();
         assert_eq!(
             reader.join().unwrap(),

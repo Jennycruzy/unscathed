@@ -2,6 +2,7 @@
 #include <linux/fs.h>
 #include <linux/bvec.h>
 #include <linux/highmem.h>
+#include <linux/magic.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/uio.h>
@@ -81,6 +82,27 @@ struct file *virtax_file_open_away(const char *path, u64 *size)
 	invalidate_mapping_pages(file->f_mapping, 0, -1);
 	*size = i_size_read(file_inode(file));
 	return file;
+}
+
+/*
+ * Whether the file keeps its pages in memory: on tmpfs (shmem) or ramfs, a
+ * page written to the file is the file's data itself, which no invalidation
+ * takes out of the page cache, so nothing put away into it ever leaves
+ * memory and the bound on the file's cached pages (virtax_file_cached) is
+ * reached for good. Asked of the file's own inode and of the one its data
+ * is on: an overlayfs file's data is on its upper file system's file, here
+ * copied up by the open for writing.
+ */
+static bool virtax_in_memory(const struct inode *inode)
+{
+	unsigned long kind = inode->i_sb->s_magic;
+
+	return kind == TMPFS_MAGIC || kind == RAMFS_MAGIC;
+}
+
+bool virtax_file_in_memory(struct file *file)
+{
+	return virtax_in_memory(file_inode(file)) || virtax_in_memory(d_real_inode(file->f_path.dentry));
 }
 
 static int virtax_file_page_io(struct file *file, u64 index, struct page *page, bool write)
