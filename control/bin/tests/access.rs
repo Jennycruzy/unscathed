@@ -1414,7 +1414,7 @@ fn one_of_two(
 
 /// A sign-in or a pairing whose caller goes while the cluster has not yet
 /// answered its proposal still counts against the caller's address: the
-/// cluster may take it all the same (#2914). Here the leader's follower is
+/// cluster may take it all the same. Here the leader's follower is
 /// stopped, so that every proposal waits, and each caller goes while it
 /// does; once the follower is back, the address has no more room, and
 /// another address has its own.
