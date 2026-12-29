@@ -698,24 +698,24 @@ impl Held {
             // it is loaded anew, so a name recorded before may be another
             // machine's now; such a region is dropped from the record, and
             // nothing of this machine freezes, reads or removes it.
-            machine.regions.retain(|region| {
-                let theirs = listed
-                    .get(&region.name)
-                    .is_some_and(|own| !its_own(id, region, own));
-                if theirs {
+            // One the module does not list at all is gone: it runs before any
+            // pass, so nothing makes or removes a region while it lists, and a
+            // module loaded anew lists none of what was recorded before.
+            machine.regions.retain(|region| match listed.get(&region.name) {
+                None => {
+                    tracing::warn!(%id, region = %region.name, "a region recorded for the machine is not the host module's, as after the module was loaded anew: it is dropped from the record");
+                    changed = true;
+                    false
+                }
+                Some(own) if !its_own(id, region, own) => {
                     tracing::warn!(%id, region = %region.name, "a region recorded for the machine is another machine's now, as after the host module was loaded anew: it is dropped from the record, and nothing of it is frozen, read or removed for this machine");
                     changed = true;
+                    false
                 }
-                !theirs
+                Some(_) => true,
             });
             for region in &mut machine.regions {
                 let Some(own) = listed.get(&region.name) else {
-                    // The listing goes page by page and may miss a region made
-                    // or removed meanwhile: one it did not name is unsure.
-                    if !std::mem::replace(&mut region.unsure, true) {
-                        tracing::warn!(%id, region = %region.name, "a region held here is not among those the host module listed: it is taken up as recorded and marked unsure, so that its next move sends the whole of it");
-                        changed = true;
-                    }
                     continue;
                 };
                 if *own == region.own {

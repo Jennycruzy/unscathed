@@ -447,24 +447,18 @@ fn regions_a_module_cannot_list_are_unsure_until_it_says_they_are_as_recorded() 
     }
 }
 
-/// A region held that a listing which answered does not name, as one made
-/// or removed between its pages can be missed, is taken up as recorded and
-/// unsure, so that its next move sends the whole of it; the regions listed
-/// are taken up as the module has them.
+/// A region held that the listing at the worker's start does not name is
+/// gone: nothing makes or removes a region while the worker starts, and a
+/// module loaded anew lists none of what was recorded. It is dropped from the
+/// record, so no later remove, freeze or read of the machine takes that name
+/// for a region the module makes since for another machine.
 #[test]
-fn a_held_region_the_listing_does_not_name_is_unsure() {
+fn a_held_region_the_listing_at_the_start_does_not_name_is_dropped() {
     let mut held = holding(vec![region("r1", &["u1"], "o1"), region("r2", &[], "o2")]);
     let memory = module_with(&[("r1", &["u1"], "o1")]);
     assert!(held.take_up(&memory), "the record changed");
-    let regions = regions_of(&held);
-    assert_eq!(
-        regions
-            .iter()
-            .map(|region| (region.name.0.as_str(), region.own.0.as_str(), region.unsure))
-            .collect::<Vec<_>>(),
-        vec![("r1", "o1", false), ("r2", "o2", true)]
-    );
-    assert!(!held.take_up(&memory), "unsure already");
+    assert_eq!(regions_of(&held), vec![region("r1", &["u1"], "o1")]);
+    assert!(!held.take_up(&memory), "dropped once");
 }
 
 /// After the host module was loaded anew it names regions afresh, so a name
