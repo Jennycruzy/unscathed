@@ -12178,6 +12178,26 @@ fn slot_heads(place: &Place) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// Takes checkpoint turns of `volume`'s live layer until its checkpoint has
+/// moved: a turn a pool's least time apart holds back is written at a later
+/// turn, the checkpoints held otherwise.
+fn checkpointed(engine: &Engine, volume: &VolumeName) {
+    let before = stats(engine, "v-0").checkpoint;
+    let since = Instant::now();
+    loop {
+        assert!(engine.checkpoint_turn(volume), "a live layer to checkpoint");
+        settle(engine);
+        if stats(engine, "v-0").checkpoint != before {
+            return;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a checkpoint is written within a minute"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Both slots holding a checkpoint, the log written past the older one and
 /// written over before the newer one, and what the newer one frees given
 /// back: the newer slot's body not whole (a write of it cut), the layer is
@@ -12224,11 +12244,11 @@ fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
             settle(&engine);
         };
         writes(0, 1, 4);
-        assert!(engine.checkpoint_turn(&volume));
+        checkpointed(&engine, &volume);
         // Written over: below the older checkpoint, dead by the time of
         // both slots, what the give-back below may take.
         writes(0, 10, 4);
-        assert!(engine.checkpoint_turn(&volume));
+        checkpointed(&engine, &volume);
         settle(&engine);
         let older = stats(&engine, "v-0").checkpoint;
         // Past the older checkpoint: a segment's worth, then written over,
@@ -12236,7 +12256,7 @@ fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
         writes(2 * MIB, 20, 2);
         writes(2 * MIB, 30, 2);
         writes(3 * MIB, 40, 2);
-        assert!(engine.checkpoint_turn(&volume));
+        checkpointed(&engine, &volume);
         settle(&engine);
         let newer = stats(&engine, "v-0").checkpoint;
         assert!(newer > older, "a newer checkpoint ({pool})");
@@ -12246,11 +12266,6 @@ fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
             !given_back.is_empty(),
             "the give-back gave something back ({pool})"
         );
-        let below = u32::try_from(older / (256 * 1024)).expect("an ordinal");
-        assert!(
-            given_back.iter().all(|ordinal| *ordinal < below),
-            "all it gave back lies below the older slot's start, segment {below} ({pool}): {given_back:?}"
-        );
         drop(disk);
         let _ = engine.stop();
         drop(engine);
@@ -12259,6 +12274,14 @@ fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
         heads.sort_by_key(|(_, end)| *end);
         assert!(heads.len() >= 2, "both slots hold a checkpoint: {heads:?}");
         let older_end = heads[heads.len() - 2].1;
+        // Nothing went back that either slot's replay reads: all of it lies
+        // below the older slot's start (both slots' once the newest is
+        // copied into the other).
+        let below = u32::try_from(older_end / (256 * 1024)).expect("an ordinal");
+        assert!(
+            given_back.iter().all(|ordinal| *ordinal < below),
+            "all it gave back lies below the older slot's start, segment {below} ({pool}): {given_back:?}"
+        );
         let (newest_at, _) = *heads.last().expect("the newest");
         // Its body's first block zeroed where the bucket keeps it, or in the
         // file pool's file.
@@ -12292,6 +12315,109 @@ fn the_older_slot_replays_whole_after_the_newer_one_gave_back_what_it_freed() {
             stats(&other, "v-0").replayed_from,
             older_end,
             "replayed from the older checkpoint ({pool})"
+        );
+        model.check(&disk);
+        drop(disk);
+        let _ = other.stop();
+    }
+}
+
+/// The newest checkpoint copied into the other slot (something dead lay
+/// between the two): both slots begin where it does, and either one cut
+/// (its body zeroed) leaves the other, the same checkpoint, to open from on
+/// another worker, reading as written. On a bucket held in memory and on
+/// the file pool.
+#[test]
+fn a_checkpoint_copied_into_the_other_slot_opens_from_either() {
+    const WRITE: usize = 120 * 1024;
+    for (pool, cut) in [("file", 0usize), ("file", 1), ("plain", 0), ("plain", 1)] {
+        let (place, objects) = match pool {
+            "file" => {
+                let mut place = Place::new(512 * MIB, 256 * 1024, 128 * 1024);
+                place.bucket = None;
+                place.tally = None;
+                (place, None)
+            }
+            _ => {
+                let (place, objects) = Place::on_memory_of(256 * 1024, false);
+                (place, Some(objects))
+            }
+        };
+        let size = 32 * MIB;
+        let volume = VolumeName::from("v");
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(size);
+        let engine = place.worker("worker-0");
+        engine.hold_checkpoints(true);
+        let disk = engine.warm(&volume).expect("warm");
+        let mut writes = |at: u64, seed: u64, count: u64| {
+            for index in 0..count {
+                model.write(
+                    &disk,
+                    at + index * WRITE as u64,
+                    &pattern(seed + index, WRITE),
+                );
+            }
+            disk.flush().expect("a flush");
+            settle(&engine);
+        };
+        writes(0, 1, 4);
+        checkpointed(&engine, &volume);
+        // Written over past the first checkpoint, then the second: dead
+        // between the slots, so the second is copied into the other slot.
+        writes(0, 10, 4);
+        writes(MIB, 20, 4);
+        checkpointed(&engine, &volume);
+        let since = Instant::now();
+        while stats(&engine, "v-0").slot_copies == 0 {
+            assert!(engine.checkpoint_turn(&volume));
+            assert!(
+                since.elapsed() < Duration::from_secs(30),
+                "the newest is copied ({pool})"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let end = stats(&engine, "v-0").checkpoint;
+        drop(disk);
+        let _ = engine.stop();
+        drop(engine);
+        let mut heads = slot_heads(&place);
+        heads.sort();
+        assert!(
+            heads.len() == 2 && heads.iter().all(|(_, at)| *at == end),
+            "both slots hold the newest checkpoint ({pool}): {heads:?}"
+        );
+        let (cut_at, _) = heads[cut];
+        match &objects {
+            Some(objects) => {
+                let segment = 256 * 1024u64;
+                let key = format!("test/pool-a/{:08x}/00", cut_at / segment);
+                let mut piece = objects.piece(&key).expect("its piece").to_vec();
+                piece[2 * 4096..3 * 4096].fill(0);
+                objects.put_piece(&key, piece);
+            }
+            None => {
+                place
+                    .base()
+                    .write(cut_at + 2 * 4096, &vec![0; 4096])
+                    .expect("zeroed");
+                place.base().flush().expect("flushed");
+            }
+        }
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-1"));
+        let other = place.worker("worker-1");
+        other.asking_again_at_most(Duration::from_secs(1));
+        let disk = other.warm(&volume).unwrap_or_else(|error| {
+            panic!("opened from the other slot ({pool}, cut {cut}): {error}")
+        });
+        assert_eq!(
+            stats(&other, "v-0").replayed_from,
+            end,
+            "replayed from the same checkpoint ({pool}, cut {cut})"
         );
         model.check(&disk);
         drop(disk);

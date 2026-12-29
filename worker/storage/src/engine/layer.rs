@@ -183,6 +183,11 @@ pub struct Layer {
     /// Of those, lent to a checkpoint for its place.
     borrowed_for_checkpoints: std::sync::atomic::AtomicU64,
     escapes: std::sync::atomic::AtomicU64,
+    /// Checkpoint slots written, and of those copies of the newest into the
+    /// other slot; and the bytes of both.
+    slot_writes: std::sync::atomic::AtomicU64,
+    slot_copies: std::sync::atomic::AtomicU64,
+    slot_bytes: std::sync::atomic::AtomicU64,
     /// When each write that waits now began to (ms since the epoch), and how
     /// many began then: the oldest is the age a caller is told (see
     /// `waiting_for`). Each is kept by the write's `Stamp`, and gone with it.
@@ -431,6 +436,10 @@ struct Checkpoints {
     at: u64,
     replayed_from: u64,
     pending: Option<Snapshot>,
+    /// The newest checkpoint written, until it is written into the other
+    /// slot too: then both slots begin where it does, and what lies dead
+    /// below it goes back, as a single slot's give-back would.
+    copy: Option<Snapshot>,
     places: [BTreeMap<u32, PoolPlace>; 2],
     refs: [Option<Refs>; 2],
 }
@@ -635,6 +644,11 @@ pub struct LogStats {
     /// How many of the guest's writes waited the longest a write waits for
     /// the log to come within its bound, and went on over it.
     pub escapes: u64,
+    /// Checkpoint slots written so far, the copies among them, and their
+    /// bytes.
+    pub slot_writes: u64,
+    pub slot_copies: u64,
+    pub slot_bytes: u64,
     pub throttled: bool,
     /// Whether the last segment the push asked for was refused.
     pub short: bool,
@@ -840,6 +854,9 @@ impl Layer {
             borrowed: std::sync::atomic::AtomicU64::new(0),
             borrowed_for_checkpoints: std::sync::atomic::AtomicU64::new(0),
             escapes: std::sync::atomic::AtomicU64::new(0),
+            slot_writes: std::sync::atomic::AtomicU64::new(0),
+            slot_copies: std::sync::atomic::AtomicU64::new(0),
+            slot_bytes: std::sync::atomic::AtomicU64::new(0),
             waits_began: Mutex::new(BTreeMap::new()),
             queued: Mutex::new(Vec::new()),
             knows_all: std::sync::atomic::AtomicBool::new(false),
@@ -1739,6 +1756,9 @@ impl Layer {
             checkpoint_segments,
             pinned,
             escapes: self.escapes.load(std::sync::atomic::Ordering::Relaxed),
+            slot_writes: self.slot_writes.load(std::sync::atomic::Ordering::Relaxed),
+            slot_copies: self.slot_copies.load(std::sync::atomic::Ordering::Relaxed),
+            slot_bytes: self.slot_bytes.load(std::sync::atomic::Ordering::Relaxed),
             short: self.short.load(std::sync::atomic::Ordering::Acquire),
             owed: self.owed.load(std::sync::atomic::Ordering::Acquire),
             borrowed: self.borrowed.load(std::sync::atomic::Ordering::Acquire),
@@ -3666,6 +3686,7 @@ pub(super) fn checkpoint_turn_at_pushed(shared: &Arc<Shared>, layer: &Arc<Layer>
 
 /// One checkpoint's turn of `layer`, whose log is pushed to `pushed`.
 pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
+    copy_newest(shared, layer);
     let begun = {
         let log = layer.log();
         if log.phase != Phase::Live || log.dropped || log.released {
@@ -3696,17 +3717,12 @@ pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: 
         // has room to spare, and one per prefix or bucket is kept too.
         // Only a layer that wrote since: a fresh one that wrote nothing has
         // nothing to give back.
-        // While short, owing or over its log's bound, the other slot is
-        // brought to the same end too: what the layer gives back lies below
-        // both slots' start, so what it frees comes back with no write more.
-        let other_behind = held.at > BLOCK_U64
-            && held
-                .refs
-                .iter()
-                .any(|refs| refs.as_ref().is_none_or(|refs| refs.at < held.at));
+        // The other slot is brought to the newest checkpoint by copying it as
+        // it is (`copy_newest`), never by a checkpoint of its own: one taken
+        // afresh would be one more end the push must reach first, at a full
+        // pool the one it cannot.
         let wanted = log.end.saturating_sub(held.at) >= gap
-            || ((throttled || short) && log.end > held.at.max(BLOCK_U64))
-            || ((short || throttled) && other_behind && log.end >= held.at);
+            || ((throttled || short) && log.end > held.at.max(BLOCK_U64));
         let due = wanted;
         held.held_back = soon(shared, &held) && (wanted || held.pending.is_some());
         match (held.pending.is_none() && due, throttled) {
@@ -3778,10 +3794,72 @@ pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: 
             // this one while it waited: the idle look asks once more, and the
             // next is taken, or said not wanted.
             held.held_back = shared.pools.checkpoints_apart().is_some();
+            held.copy = Some(snapshot);
+            drop(held);
+            copy_newest(shared, layer);
         }
         Err(error) => {
             tracing::warn!(layer = %layer.name, %error, "a checkpoint of the layer's log was not written; trying again later");
             layer.checkpoints().pending = Some(snapshot);
+        }
+    }
+}
+
+/// Writes the newest checkpoint into the other slot as it is, once the
+/// pools' least time apart allows: then both slots begin where the newest
+/// does, and what is dead below it goes back now, as a single slot's
+/// give-back would free it, with no snapshot, no push past the log's end and
+/// no new place. Asked at every checkpoint turn and while the push waits for
+/// a segment.
+pub(super) fn copy_newest(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    {
+        let log = layer.log();
+        if log.phase != Phase::Live || log.dropped || log.released {
+            return;
+        }
+    }
+    let snapshot = {
+        let mut held = layer.checkpoints();
+        let Some(copy) = held.copy.as_ref() else {
+            return;
+        };
+        // One the log has a newer checkpoint than: nothing to copy.
+        if copy.end != held.at {
+            held.copy = None;
+            return;
+        }
+        if soon(shared, &held) {
+            held.held_back = true;
+            return;
+        }
+        held.begun = Some(Instant::now());
+        held.copy.take()
+    };
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    match write_checkpoint(shared, layer, &snapshot) {
+        Ok(slot) => {
+            tracing::debug!(layer = %layer.name, at = snapshot.end, slot, "the newest checkpoint is written into the other slot too");
+            layer
+                .slot_copies
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ordinals = referenced(&snapshot.extents, shared.segment);
+            let mut held = layer.checkpoints();
+            held.next_slot = 1 - slot;
+            held.refs[usize::from(slot)] = Some(Refs {
+                at: snapshot.end,
+                ordinals,
+            });
+            drop(held);
+            give_back(shared, layer);
+        }
+        Err(error) => {
+            tracing::warn!(layer = %layer.name, %error, "the newest checkpoint was not written into the other slot; trying again later");
+            let mut held = layer.checkpoints();
+            if held.copy.is_none() {
+                held.copy = Some(snapshot);
+            }
         }
     }
 }
@@ -3942,6 +4020,12 @@ fn write_checkpoint(
     layout.write(&places, 0, &stream, SegmentKind::Checkpoint)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
+    layer
+        .slot_writes
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    layer
+        .slot_bytes
+        .fetch_add(stream.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let path = local_slot(layer.store.dir(), slot);
     let temporary = layer.store.dir().join(format!("checkpoint-{slot}.new"));
     let local = fs::File::create(&temporary)
@@ -5040,6 +5124,12 @@ fn log_place(
             .starved
             .store(true, std::sync::atomic::Ordering::Release);
         layer.judge();
+        // While the push waits for a place, the newest checkpoint is copied
+        // into the other slot once it may be: what that frees may be the
+        // place it waits for.
+        if for_room {
+            copy_newest(shared, layer);
+        }
         let (stopped, room_back) = match for_room {
             true => shared.pause_for_room(rooms_seen, wait),
             false => (shared.pause(wait), false),
