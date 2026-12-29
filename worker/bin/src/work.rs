@@ -755,10 +755,13 @@ struct Running {
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
-    /// The workers that said they can never run the machine as it runs now
-    /// (CannotRunHere at a move's Expect or its switch), with why: a move to
-    /// one of them is called off before anything is held. Forgotten with the
-    /// run: at the machine's next start, and at this worker's own.
+    /// The workers that said, at a move's Expect, that they can never run the
+    /// machine as it runs now (CannotRunHere: their processors cannot show
+    /// it what it is shown), with why: a move to one of them is called off
+    /// before anything is held. Only the Expect's word is kept: a switch's
+    /// CannotRunHere may say a cause that passes (disks that could not be
+    /// opened). Forgotten with the run: at the machine's next start, and at
+    /// this worker's own.
     never_runs_on: BTreeMap<NodeName, String>,
     /// Whether the vmm may hold a run of the machine that the cluster no
     /// longer has: found at this worker's start, or resumed here since it
