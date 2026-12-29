@@ -1390,6 +1390,7 @@ fn on_a_real_network(
                     endpoint: None,
                     single_node: None,
                     owners: None,
+                    single_node_ingress: false,
                 })
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));

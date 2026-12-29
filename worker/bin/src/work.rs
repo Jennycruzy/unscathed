@@ -857,7 +857,9 @@ async fn moment_told(machine: &MachineId, after: &After, orders: &Orders) {
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
         wanted.begin.is_none()
-            || (self.begun.load(Ordering::Acquire) && self.after.borrow().heard())
+            || (!crate::services::library::checking(&self.socket)
+                && self.begun.load(Ordering::Acquire)
+                && self.after.borrow().heard())
     }
 }
 
@@ -3733,6 +3735,33 @@ async fn fetched_into(
             )
         })?;
     Ok(bytes)
+}
+
+/// A start or a restore the vmm refused because this host's KVM does not
+/// take a register the machine's state holds, named: no state of the machine
+/// runs on this host as it is, so a machine that moved here cannot run here.
+#[derive(Debug, thiserror::Error)]
+#[error("this host does not take the machine's {0}")]
+struct RegisterNotTaken(String);
+
+/// Why a start the vmm refused ends at its start, in the vmm's words: it
+/// cannot build the machine on this host, or this host's KVM does not take a
+/// register its state holds.
+fn ended_at_its_start(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<CannotBuild>()
+        .map(|cannot| cannot.0.clone())
+        .or_else(|| {
+            error
+                .downcast_ref::<RegisterNotTaken>()
+                .map(ToString::to_string)
+        })
+}
+
+/// The register a status of the vmm says this host does not take, if any.
+fn not_taken(status: &tonic::Status) -> Option<String> {
+    virtax_program::failure_detail::<vmm::NotTaken>(status, "virtax.vmm.NotTaken")
+        .map(|not| not.register)
 }
 
 /// A start the vmm refused because it cannot build the machine on this
@@ -8671,12 +8700,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 match lock(&self.unopened).get(id) {
                     Some(Unopened::Given { why, .. }) => {
                         return Err(anyhow::Error::new(CannotOpen(format!(
-                            "machine {id} cannot run here: its disks could not be opened ({why}), and all this worker had of them is let go"
+                            "machine {id} cannot run here: {why}, and all this worker had of its disks is let go"
                         ))));
                     }
                     Some(Unopened::GivingUp(why)) => {
                         return Err(anyhow!(
-                            "machine {id} does not run here yet: its disks could not be opened ({why}) and are being let go"
+                            "machine {id} does not run here yet: {why}, and its disks are being let go"
                         ));
                     }
                     None => {}
@@ -9938,18 +9967,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // Only a start of a machine the record has not seen run is an
                 // end at its start: one the record says runs (carried on here,
                 // or whose vmm went) fails as any work does, and is backed off.
+                // A register of the state this host's KVM does not take ends
+                // such a start too: no state of the machine runs here as it is.
                 match res {
                     Err(error)
-                        if error.downcast_ref::<CannotBuild>().is_some()
+                        if ended_at_its_start(&error).is_some()
                             && !matches!(wanted.phase, Phase::Running | Phase::Paused) =>
                     {
                         tracing::warn!(%id, "{error:#}");
                         waiting::over(id, waiting::Source::Worker);
-                        self.ended = Some(
-                            error
-                                .downcast_ref::<CannotBuild>()
-                                .map(|cannot| cannot.0.clone()),
-                        );
+                        self.ended = Some(ended_at_its_start(&error));
                     }
                     res => res?,
                 }
@@ -10508,6 +10535,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .library
             .clone()
             .filter(|_| !running.library_checked.load(Ordering::Acquire));
+        let first = library
+            .as_ref()
+            .filter(|_| from_another)
+            .map(|_| crate::services::library::Checking::begin(&running.socket));
+        let socket = running.socket.clone();
         let library_checked = Arc::clone(&running.library_checked);
         let replaced = Arc::clone(&running.replaced);
         let begun = Arc::clone(&running.begun);
@@ -10552,11 +10584,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // it is told (its nets' new addresses above all) is set by this
                 // worker's library, not by an older one that knows less of it.
                 let mut library = library;
-                if from_another && let Some(library) = library.take() {
+                if let Some(checking) = first
+                    && let Some(library) = library.take()
+                {
                     library_ensured(
                         &machine,
                         &mut told_orders,
                         &library,
+                        checking,
                         &replaced,
                         &library_checked,
                     )
@@ -10582,6 +10617,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         &machine,
                         &mut told_orders,
                         &library,
+                        crate::services::library::Checking::begin(&socket),
                         &replaced,
                         &library_checked,
                     )
@@ -11073,9 +11109,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             "this worker started again while the machine's disks were being taken over here"
         );
         if held_before {
-            lock(&self.shared.unopened)
-                .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
-            self.let_go_unopened(id, &volumes, wanted.arriving.clone(), &error)
+            let why = format!("its disks could not be opened ({error:#})");
+            lock(&self.shared.unopened).insert(id.clone(), Unopened::GivingUp(why.clone()));
+            self.let_go_unopened(id, &volumes, wanted.arriving.clone(), why)
                 .await;
             lock(&self.shared.unsettled).remove(id);
             bail!(
@@ -11098,7 +11134,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             lock(&self.shared.unopened).insert(
                 id.clone(),
                 Unopened::Given {
-                    why: format!("{error:#}"),
+                    why: format!("its disks could not be opened ({error:#})"),
                     from: wanted.arriving.clone(),
                 },
             );
@@ -11124,17 +11160,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         volumes: &[VolumeName],
         from: Option<NodeName>,
-        error: &anyhow::Error,
+        why: String,
     ) {
         if from.is_none() {
-            tracing::warn!(%id, "a machine whose disks could not be opened here does not say where it came from: that it cannot run here is forgotten at the next pass");
+            tracing::warn!(%id, "a machine that cannot run here does not say where it came from: that it cannot run here is forgotten at the next pass");
         }
-        let why = format!("{error:#}");
-        tracing::warn!(%id, "the disks of a machine that moved here could not be opened: it cannot run here, and they are given up again before it says so: {why}");
+        tracing::warn!(%id, "a machine that moved here cannot run here, and its disks are given up again before it says so: {why}");
         crate::waiting::says(
             id,
             crate::waiting::Source::Moved,
-            format!("its disks could not be opened here and are being let go: {why}"),
+            format!("it cannot run here ({why}), and its disks are being let go"),
         );
         while let Err(not) = self.give_up_disks(volumes).await {
             if !self.parts.cluster.state().machines.contains_key(id) {
@@ -11161,9 +11196,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         crate::waiting::says(
             id,
             crate::waiting::Source::Moved,
-            format!(
-                "it cannot run here: its disks could not be opened ({why}); the worker it moved from has it back"
-            ),
+            format!("it cannot run here: {why}; the worker it moved from has it back"),
         );
         tracing::info!(%id, "the disks this worker could not open are given up: it says it cannot run the machine");
     }
@@ -11180,9 +11213,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let why = match unopened {
                 Unopened::GivingUp(why) | Unopened::Given { why, .. } => why.clone(),
             };
-            bail!(
-                "its disks could not be opened here, and it is never started here from them: {why}"
-            );
+            bail!("it cannot run here, and it is never started here from its disks: {why}");
         }
         self.shared.may_run_here(id, &wanted.shape.nets)?;
         let seen = Instant::now();
@@ -11332,9 +11363,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             // The disks first, whatever becomes of giving the machine up: a
             // TakeOver ordered here may still land.
             if taken_over {
-                lock(&self.shared.unopened)
-                    .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
-                self.let_go_unopened(id, &volumes, wanted.arriving.clone(), &error)
+                let why = format!("its disks could not be opened ({error:#})");
+                lock(&self.shared.unopened).insert(id.clone(), Unopened::GivingUp(why.clone()));
+                self.let_go_unopened(id, &volumes, wanted.arriving.clone(), why)
                     .await;
             }
             if adopted.is_some() {
@@ -11399,6 +11430,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         if !self.shared.held_already(id) && !self.shared.announce(id).await {
             tracing::warn!(%id, at_most_s = self.shared.announcing_at_most.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
+        }
+        // A wake on the worker the machine slept on puts back the
+        // connections its hibernation kept, before its vmm runs; a wake on
+        // another forgets them, as before this build.
+        if let (Some(taken), Some(saved), Some(point)) = (&from, carried, &wanted.from)
+            && taken.on == self.shared.node()
+            && state
+                .points
+                .get(point)
+                .is_some_and(|found| found.of == *id && found.kept == Kept::ForTheMachineAlone)
+        {
+            self.carry_back(id, wanted, saved).await;
         }
         let restored = match (&prepared, carried) {
             (Some(Prepared::Ready), Some(state)) => match self.restore(id, wanted, state).await {
@@ -11491,6 +11534,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 durable::Window::ends(window);
                 self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
                     .await?;
+                // A machine that moved here whose state holds a register this
+                // host does not take can never run here: its disks are given
+                // back and that is said at once, so that the worker it came
+                // from has it back now, not once it gives up waiting.
+                if taken_over && let Some(not) = error.downcast_ref::<RegisterNotTaken>() {
+                    let why = not.to_string();
+                    lock(&self.shared.unopened).insert(id.clone(), Unopened::GivingUp(why.clone()));
+                    self.let_go_unopened(id, &volumes, wanted.arriving.clone(), why)
+                        .await;
+                }
                 Err(error)
             }
         }
@@ -11846,6 +11899,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             let busy = start_res
                 .map_err(|status| {
+                    if let Some(register) = not_taken(&status) {
+                        return anyhow::Error::new(RegisterNotTaken(register));
+                    }
                     match virtax_program::failure_detail::<machine::CannotStart>(
                         &status,
                         "virtax.machine.CannotStart",
@@ -12363,7 +12419,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             None => self.keep_held(durable::Keeping::InHeldStill),
         }
         waited?;
-        let taken = Taken {
+        let mut taken = Taken {
             on: self.shared.node(),
             state: Saved(saved.bytes),
             memory: held
@@ -12391,6 +12447,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect(),
             tops,
         };
+        // A hibernation keeps the machine's connections in its own state, read
+        // while the machine is held still: they are put back at its wake.
+        if *kept == Kept::ForTheMachineAlone {
+            self.keep_connections_in(id, &found, &mut taken);
+        }
         self.parts.cluster.register(Change::Taken {
             point: point.clone(),
             machine: id.clone(),
@@ -12421,6 +12482,99 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             });
         }
         Ok(taken)
+    }
+
+    /// Puts back the connections the hibernation's `saved` state keeps of
+    /// `id`, aged by its sleep, once the network names the machine its
+    /// addresses' owner again: until then, the forgetting of an address that
+    /// left its machine would take what is carried. Said, never failed: a
+    /// machine whose connections are not put back runs as one woken
+    /// elsewhere does.
+    async fn carry_back(&self, id: &MachineId, wanted: &Machine, saved: &Saved) {
+        let Some(connections) =
+            crate::hibernated::at_wake(saved, std::time::SystemTime::now(), LEFT_BEHIND)
+        else {
+            return;
+        };
+        let Some(network) = self.parts.network.clone() else {
+            return;
+        };
+        let addresses: Vec<std::net::Ipv4Addr> = wanted
+            .shape
+            .nets
+            .iter()
+            .filter(|net| crate::net::scope_of_net(net) == Some(virtax_network::Scope::Cluster))
+            .filter_map(|net| net.address.parse().ok())
+            .collect();
+        let began = Instant::now();
+        loop {
+            {
+                let mut network = network.lock().expect("the network is not poisoned");
+                if addresses
+                    .iter()
+                    .all(|address| network.owner_of(*address) == Some(id.0.as_str()))
+                {
+                    let (connections, left_out) = crate::hibernated::still_its_own(
+                        connections,
+                        &addresses,
+                        |flow| network.publishes(flow),
+                        |flow, answers| network.points(flow, answers),
+                    );
+                    match network.carry(&connections, LEFT_BEHIND) {
+                        Ok(()) => {
+                            tracing::info!(%id, public = connections.public.len(), outside = connections.outside.len(), left_out, "the connections the machine's hibernation kept are put back, but those no longer its own")
+                        }
+                        Err(error) => {
+                            tracing::warn!(%id, "the connections the machine's hibernation kept are not put back, so it runs as one woken elsewhere does: {error:#}")
+                        }
+                    }
+                    return;
+                }
+            }
+            if began.elapsed() >= CATCHING_UP {
+                tracing::warn!(%id, waited_s = CATCHING_UP.as_secs(), "the network did not name the woken machine its addresses' owner in time: the connections its hibernation kept are not put back, and it runs as one woken elsewhere does");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Keeps in `taken`'s state the connections of `machine`, held still
+    /// here, as they are now; a state that keeps some already, or that is no
+    /// vmm's, is left as it is. A connection that cannot be read keeps none:
+    /// they go with the hibernation then, as before this build, and it is said.
+    fn keep_connections_in(&self, id: &MachineId, machine: &Machine, taken: &mut Taken) {
+        let Some(network) = &self.parts.network else {
+            return;
+        };
+        let addresses: Vec<std::net::Ipv4Addr> = machine
+            .shape
+            .nets
+            .iter()
+            .filter_map(|net| net.address.parse().ok())
+            .collect();
+        let mut all = virtax_network::Connections::default();
+        {
+            let mut network = network.lock().expect("the network is not poisoned");
+            for address in addresses {
+                match network.connections(address) {
+                    Ok(found) => {
+                        all.public.extend(found.public);
+                        all.outside.extend(found.outside);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, %address, "the machine's connections are not read for its hibernation, so they go with it: {error:#}");
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(with) =
+            crate::hibernated::with_connections(&taken.state, &all, std::time::SystemTime::now())
+        {
+            tracing::info!(%id, public = all.public.len(), outside = all.outside.len(), "the machine's connections are kept with its hibernation");
+            taken.state = with;
+        }
     }
 
     async fn capture(&mut self, point: &PointId, found: &Point) -> anyhow::Result<Taken> {
@@ -12517,7 +12671,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         }
                     }
                 }
-                if !kept {
+                if kept {
+                    if crate::hibernated::kept(&taken.state).is_none() {
+                        tracing::info!(%id, %point, "the hibernation's state was kept before it took the machine's connections: they go with the hibernation, as before this build");
+                    }
+                } else {
+                    if let Some(machine) = state.machines.get(id) {
+                        self.keep_connections_in(id, machine, &mut taken);
+                    }
                     tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
                     let seen = match seen_now(self.running.as_ref()).await {
                         Ok(seen) => seen,
@@ -12693,7 +12854,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             bail!("no state was taken for it");
         }
         let kept = self.fetch_whole(Some(id), point).await?;
-        if kept != *sent {
+        // The vmm's part is what must come back whole; the connections the
+        // worker keeps with it may be of another look (a state taken again
+        // after a restart keeps none of its own).
+        if crate::hibernated::without_connections(&kept)
+            != crate::hibernated::without_connections(sent)
+        {
             bail!(
                 "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
                 kept.0.len(),
@@ -14482,15 +14648,16 @@ const ENDS_AGAIN: Duration = Duration::from_secs(1);
 const ENDS_AGAIN_AT_MOST: Duration = Duration::from_secs(30);
 
 /// Checks the machine's init library, replacing it with `library` when it is
-/// another, and counts a replace.
+/// another, while `checking` holds calls into it back, and counts a replace.
 async fn library_ensured(
     machine: &MachineId,
     orders: &mut crate::vmm::Orders,
     library: &crate::services::library::Library,
+    checking: crate::services::library::Checking,
     replaced: &std::sync::atomic::AtomicU64,
     checked: &AtomicBool,
 ) {
-    match crate::services::library::ensure(machine, orders, library).await {
+    match crate::services::library::ensure(machine, orders, library, checking).await {
         Ok(swapped) => {
             if swapped {
                 replaced.fetch_add(1, Ordering::AcqRel);

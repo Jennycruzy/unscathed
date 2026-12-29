@@ -100,6 +100,9 @@ pub(crate) struct State {
     path_changes: Mutex<HashMap<usize, u64>>,
     detached: Mutex<HashSet<(usize, u32)>>,
     down_paths: Mutex<HashSet<usize>>,
+    /// Paths whose new connections are taken and never answered, as a path
+    /// gone silent: one opened there waits out its time.
+    pub silent_paths: Mutex<HashSet<usize>>,
     refused_on: Mutex<HashMap<(usize, u32), u64>>,
     refusing: Mutex<HashMap<(usize, u32), u16>>,
     change: AtomicU64,
@@ -132,6 +135,9 @@ pub(crate) struct State {
     /// is sent on one connection.
     pub stall_next_data: AtomicBool,
     pub release_stall: AtomicBool,
+    /// New connections answer the initialization and then read nothing
+    /// more, as a target gone silent on a connection already made.
+    pub mute_after_ic: AtomicBool,
     /// Once the stalled queue is let go and its stream has ended: whether
     /// every PDU on it after the stall was whole on its own (a stream cut
     /// inside one is whole), or one ran on into another's bytes.
@@ -163,6 +169,7 @@ impl Fake {
             path_changes: Mutex::new(HashMap::new()),
             detached: Mutex::new(HashSet::new()),
             down_paths: Mutex::new(HashSet::new()),
+            silent_paths: Mutex::new(HashSet::new()),
             refused_on: Mutex::new(HashMap::new()),
             refusing: Mutex::new(HashMap::new()),
             change: AtomicU64::new(0),
@@ -183,6 +190,7 @@ impl Fake {
             hold_flushes: AtomicBool::new(false),
             stall_next_data: AtomicBool::new(false),
             release_stall: AtomicBool::new(false),
+            mute_after_ic: AtomicBool::new(false),
             stalled_framed: Mutex::new(None),
             flush_micros: AtomicU64::new(0),
             zeroes: AtomicU64::new(0),
@@ -206,6 +214,9 @@ impl Fake {
                     }
                     let state = state.clone();
                     thread::spawn(move || {
+                        while lock(&state.silent_paths).contains(&path) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
                         let _ = serve(&state, path, stream);
                     });
                 }
@@ -611,6 +622,9 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
     .encode(&mut answer);
     answer[12..16].copy_from_slice(&H2C_LARGEST.to_le_bytes());
     s.write_all(&answer)?;
+    while state.mute_after_ic.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
     let mut admin = false;
     let mut pending: HashMap<u16, Pending> = HashMap::new();
     loop {

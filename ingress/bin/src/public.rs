@@ -154,6 +154,7 @@ pub fn settings(
     pins: PathBuf,
     answered_from: &[String],
     largest_segments: &[(String, u16)],
+    single_node_ingress: bool,
 ) -> Result<Settings, Unopened> {
     let this: Ipv4Addr = this.parse().map_err(|_| Unopened::NotV4(this.to_owned()))?;
     let mut v4 = Vec::with_capacity(answered_from.len());
@@ -182,6 +183,7 @@ pub fn settings(
         endpoint: None,
         single_node: None,
         owners: None,
+        single_node_ingress,
     })
 }
 
@@ -453,6 +455,7 @@ mod tests {
             pins.clone(),
             &[],
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(settings.pins, pins);
@@ -476,6 +479,7 @@ mod tests {
                 PathBuf::from("/sys/fs/bpf/virtax-ingress"),
                 &[],
                 &[],
+                false,
             )
             .unwrap();
             assert_eq!(settings.gateway, gateway, "{addresses}");
@@ -765,6 +769,7 @@ mod tests {
             PathBuf::from(virtax_network::PIN_DIRECTORY),
             &[],
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(

@@ -183,6 +183,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         endpoint: None,
         single_node: None,
         owners: None,
+        single_node_ingress: false,
     })
 }
 

@@ -201,6 +201,7 @@ fn worker_settings(names: &Names) -> Settings {
         endpoint: None,
         single_node: Some(names.host_pins.clone()),
         owners: None,
+        single_node_ingress: false,
     }
 }
 
@@ -222,6 +223,7 @@ fn ingress_settings(names: &Names) -> Settings {
         endpoint: None,
         single_node: None,
         owners: None,
+        single_node_ingress: false,
     }
 }
 

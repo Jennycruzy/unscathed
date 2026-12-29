@@ -28,41 +28,40 @@ pub struct Read {
 
 /// What a certificate made elsewhere covers and when it runs out, read from
 /// it and its key; which check refused it, for the log, when they do not go together, when a certificate of
-/// its chain does not read, when it is not valid now, or when it names no
+/// its chain does not read, when it is not valid now ([`valid_now`]), or when it names no
 /// name in DNS among the names it says it is for (its subject alternative
 /// names): its subject's common name is never one, whatever it bears, as
 /// every ingress node serves it.
-pub fn read(certificate: &[u8], key: &[u8]) -> Result<Read, &'static str> {
-    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| "its key does not read")?;
+pub fn read(certificate: &[u8], key: &[u8]) -> Result<Read, String> {
+    let key =
+        PrivateKeyDer::from_pem_slice(key).map_err(|_| String::from("its key does not read"))?;
     let chain = CertificateDer::pem_slice_iter(certificate)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "its certificate does not read")?;
+        .map_err(|_| String::from("its certificate does not read"))?;
     let first = chain
         .first()
-        .ok_or("its certificate secret holds no certificate")?
+        .ok_or_else(|| String::from("its certificate secret holds no certificate"))?
         .clone();
-    let (_, parsed) =
-        x509_parser::parse_x509_certificate(&first).map_err(|_| "its certificate does not read")?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(&first)
+        .map_err(|_| String::from("its certificate does not read"))?;
     if !chain
         .iter()
         .skip(1)
         .all(|other| x509_parser::parse_x509_certificate(other).is_ok())
     {
-        return Err("a certificate of its chain does not read");
+        return Err(String::from("a certificate of its chain does not read"));
     }
-    if !parsed.validity().is_valid() {
-        return Err("it is not valid now");
-    }
+    valid_now(parsed.validity())?;
     let signing = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(key)
-        .map_err(|_| "its key is of no kind an ingress node serves")?;
+        .map_err(|_| String::from("its key is of no kind an ingress node serves"))?;
     CertifiedKey::new(vec![first.clone()], signing)
         .keys_match()
-        .map_err(|_| "its key is not its certificate's")?;
+        .map_err(|_| String::from("its key is not its certificate's"))?;
     let alternatives = parsed
         .subject_alternative_name()
-        .map_err(|_| "its alternative names do not read")?;
+        .map_err(|_| String::from("its alternative names do not read"))?;
     let hostnames: Vec<String> = alternatives
         .iter()
         .flat_map(|names| names.value.general_names.iter())
@@ -72,12 +71,57 @@ pub fn read(certificate: &[u8], key: &[u8]) -> Result<Read, &'static str> {
         })
         .collect();
     if hostnames.is_empty() {
-        return Err("it says no name in DNS it is for");
+        return Err(String::from("it says no name in DNS it is for"));
     }
     Ok(Read {
         hostnames,
         expires: parsed.validity().not_after.timestamp(),
     })
+}
+
+/// How far ahead of the judging node's clock a certificate's validity may
+/// begin and it still be valid now: a certificate issued a moment ago by an
+/// authority that does not backdate, judged by a node whose clock runs a
+/// little behind, is taken. When it runs out is judged to the second.
+pub const AHEAD: i64 = 5 * 60;
+
+/// Whether a certificate of `validity` is valid at `now`, in seconds since
+/// the epoch, as a pair given or renewed is judged: begun, or beginning
+/// within [`AHEAD`], and not yet run out; otherwise which way it is not, and
+/// since or until when, in the one wording both judgings say.
+pub fn valid_at(validity: &x509_parser::certificate::Validity, now: i64) -> Result<(), String> {
+    if validity.not_before.timestamp() > now.saturating_add(AHEAD) {
+        return Err(format!(
+            "its certificate is valid only from {}",
+            moment(validity.not_before.timestamp())
+        ));
+    }
+    if now > validity.not_after.timestamp() {
+        return Err(format!(
+            "its certificate has run out ({})",
+            moment(validity.not_after.timestamp())
+        ));
+    }
+    Ok(())
+}
+
+/// A moment, in seconds since the epoch, as a person reads it: in UTC, to the
+/// second.
+fn moment(seconds: i64) -> String {
+    jiff::Timestamp::from_second(seconds).map_or_else(
+        |_| format!("{seconds} s after the epoch"),
+        |at| at.to_string(),
+    )
+}
+
+/// [`valid_at`] this node's clock now.
+pub fn valid_now(validity: &x509_parser::certificate::Validity) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+    valid_at(validity, now)
 }
 
 impl Api {

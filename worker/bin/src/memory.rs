@@ -1524,7 +1524,9 @@ mod tests {
                 .write(&memory, page * PAGE, &page.to_le_bytes())
                 .expect("the worker writes through its mapping");
         }
-        let away = std::env::temp_dir().join(format!("virtax-selfcheck-away-{run}"));
+        // On the host's disk: a put-away file in memory (a tmpfs /tmp) is
+        // refused by the module.
+        let away = std::path::Path::new("/var/tmp").join(format!("virtax-selfcheck-away-{run}"));
         std::fs::File::create(&away)
             .and_then(|file| file.set_len(2 * SIZE))
             .expect("the put-away file is made");
@@ -1534,6 +1536,7 @@ mod tests {
                 Some(&virtax_machine::HostFile::from(away.clone())),
                 Some(Bytes(SIZE / 3)),
             )
+            .expect("the module takes the order")
             .expect("pages are put away");
         let mut by_region = ByRegion::try_new(putting_away, &[(made.name.clone(), 0, SIZE)])
             .expect("the module reads")

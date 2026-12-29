@@ -99,3 +99,48 @@ fn a_chain_is_taken_only_when_every_certificate_of_it_reads() {
         "a chain whose second does not read"
     );
 }
+
+/// A certificate whose validity begins within five minutes of the judging
+/// node's clock is valid now, as one just issued by an authority that does
+/// not backdate is, judged by a clock a little behind; one beginning later
+/// is not. When it runs out is judged to the second.
+#[test]
+fn a_certificate_beginning_within_five_minutes_is_valid_now() {
+    let mut params = for_names(&["app.example.com"]);
+    params.not_before = date_time_ymd(2030, 1, 1);
+    params.not_after = date_time_ymd(2031, 1, 1);
+    let (certificate, _) = made(params);
+    let der =
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+            certificate.as_bytes(),
+        )
+        .unwrap();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+    let validity = parsed.validity();
+    let begins = validity.not_before.timestamp();
+    let ends = validity.not_after.timestamp();
+    assert_eq!(
+        super::valid_at(validity, begins - 4 * 60),
+        Ok(()),
+        "begins in four minutes"
+    );
+    assert_eq!(
+        super::valid_at(validity, begins - 6 * 60),
+        Err(String::from(
+            "its certificate is valid only from 2030-01-01T00:00:00Z"
+        )),
+        "begins in six minutes"
+    );
+    assert_eq!(
+        super::valid_at(validity, ends),
+        Ok(()),
+        "the second it runs out"
+    );
+    assert_eq!(
+        super::valid_at(validity, ends + 1),
+        Err(String::from(
+            "its certificate has run out (2031-01-01T00:00:00Z)"
+        )),
+        "a second after"
+    );
+}
