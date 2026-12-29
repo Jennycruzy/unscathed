@@ -206,7 +206,7 @@ fn no_keep_or_no_memory_said_is_not_judged() {
 }
 
 /// What preflight refuses of the cluster's worker with `put_away.keep` set to
-/// `keep` (none when None) on a host with `memory`, of pages of 4 KiB.
+/// `keep` (none when None) on a host with `memory`.
 fn keep_refused(keep: Option<&str>, memory: Option<u64>) -> Vec<String> {
     let put_away = match keep {
         Some(keep) => format!(
@@ -248,8 +248,7 @@ addresses = ["203.0.113.10"]
         .map(|said| ("worker-0".to_owned(), said))
         .into_iter()
         .collect();
-    let pages = BTreeMap::from([("worker-0".to_owned(), 4096)]);
-    crate::up::keep_refused(&spec, &memory, &pages)
+    crate::up::keep_refused(&spec, &memory)
 }
 
 #[test]
@@ -257,7 +256,7 @@ fn a_host_of_two_gib_with_put_away_and_no_keep_is_refused_with_its_memory_and_th
     assert_eq!(
         keep_refused(None, Some(2 * GIB)),
         [
-            "worker 'worker-0' (root@w) has put_away and no keep on a host with 2 GiB of memory, which leaves its machines a keep of 0 B (the host's memory less 2 GiB, or a sixteenth of it where that is more): that is under two of the host's pages (8 KiB), which one touch of a machine may take, so every touch would wait for room that never comes; give the host more memory, or take put_away off this worker"
+            "worker 'worker-0' (root@w): put_away is set with no keep on a host with 2 GiB of memory, which the host needs for itself (2 GiB: 2 GiB, or a sixteenth of its memory where that is more), so this host is too small for put_away: give it more memory, or set put_away.keep; the installer changes nothing"
         ]
     );
     assert_eq!(
@@ -278,9 +277,18 @@ fn a_host_of_two_gib_with_put_away_and_no_keep_is_refused_with_its_memory_and_th
 #[test]
 fn a_keep_under_two_pages_is_refused_and_one_of_two_pages_or_more_goes_on() {
     assert_eq!(
+        keep_refused(None, Some(2 * GIB + 4096)).len(),
+        1,
+        "a host that leaves its machines one page"
+    );
+    assert!(
+        keep_refused(None, Some(2 * GIB + 8192)).is_empty(),
+        "a host that leaves its machines two pages"
+    );
+    assert_eq!(
         keep_refused(Some("4KiB"), Some(16 * GIB)),
         [
-            "worker 'worker-0' (root@w) has put_away.keep 4 KiB on a host with 16 GiB of memory: that is under two of the host's pages (8 KiB), which one touch of a machine may take, so every touch would wait for room that never comes; give it a keep of at least 8 KiB"
+            "worker 'worker-0' (root@w): put_away.keep is 4096 bytes on a host with 16 GiB of memory, under the 8192 bytes the host module takes at the least (two pages: one touch of a machine's memory may take two, and with less every touch would wait for room for ever): give it a larger keep; the installer changes nothing"
         ]
     );
     assert_eq!(
@@ -305,8 +313,4 @@ fn a_keep_under_two_pages_is_among_the_refusals_that_stop_the_run_before_any_hos
         .find("preflight_refusal(failed)")
         .expect("the preflight's refusals stop the run");
     assert!(refused < stops);
-    assert!(
-        preflight.contains("getconf PAGESIZE") || up.contains("getconf PAGESIZE"),
-        "the host says its pages"
-    );
 }
