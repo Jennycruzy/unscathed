@@ -35,6 +35,8 @@ pub use disk::{Chunks, Disk};
 #[cfg(feature = "testing")]
 pub use engine::given_up_lingers;
 #[cfg(feature = "testing")]
+pub use engine::lose_untold;
+#[cfg(feature = "testing")]
 pub use engine::removals_fail_under;
 #[cfg(feature = "testing")]
 pub use engine::warm_paused;

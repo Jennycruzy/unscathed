@@ -249,7 +249,12 @@ pub fn fourteenth_number(rules: u32) -> bool {
 /// a start or a wake that ends an arrival from it; not the next change that
 /// happens to settle drains. And a start given up ends the arrival it was,
 /// so a draining worker does not wait for someone to start, wake or stop
-/// that machine.
+/// that machine. The cluster keeps the build of a node that is no member
+/// only as a control node says it of itself: a member's build agreed after
+/// it left keeps nothing. And the raise to them does not count the build
+/// kept of a name that is neither a member nor a control node (one its
+/// leader's configuration names, or a voter of the cluster's raft), and
+/// forgets it and the rules it said, and what that name held.
 pub const FIFTEENTH: u32 = 15;
 
 /// Whether `state` applies changes by the fifteenth rules or newer.
@@ -301,6 +306,27 @@ fn said(state: &State, controls: Option<&[String]>) -> Vec<(String, Option<Appli
 /// left, below the fifteenth rules.
 fn left(state: &State, controls: &[String], node: &String) -> bool {
     state.table::<Members>().get(node).is_none() && !controls.contains(node)
+}
+
+/// The control nodes a leader judges and names a raise by: those its
+/// configuration names, `configured`, and every node whose build the record
+/// keeps as a control node's and that is a voter of the cluster's raft,
+/// `voters` (their ids, [`crate::raft::voters`]). A control node one
+/// configuration names before another's does, and which runs, is so never
+/// taken for a build left behind: its build is counted, and kept.
+pub fn controls_at_the_raise(
+    state: &State,
+    configured: &[String],
+    voters: &std::collections::BTreeSet<u64>,
+) -> Vec<String> {
+    let mut controls = configured.to_vec();
+    for known in state.table::<ControlBuilds>().in_order() {
+        let id = crate::raft::id(&crate::NodeName::from(known.node.clone()));
+        if voters.contains(&id) && !controls.contains(&known.node) {
+            controls.push(known.node.clone());
+        }
+    }
+    controls
 }
 
 /// The builds the record keeps of names that are neither members nor one of

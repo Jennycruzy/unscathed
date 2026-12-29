@@ -397,6 +397,11 @@ struct Refused {
     why: String,
 }
 
+/// The workers, by their held.json, whose passes say nothing lost for now:
+/// for a test that orders a removal before the mark.
+#[cfg(test)]
+pub(crate) static SAYING_LOST_HELD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 /// How long the storage server may say nothing at all while work waits on
 /// its orders: for a save or a bring of memory, which say nothing until the
 /// layer is whole in the pool or here, and for anything else.
@@ -490,6 +495,10 @@ pub(crate) enum LettingGo {
     /// Never, but by the removal of its machine: a disk the storage server
     /// does not serve.
     Kept,
+    /// Not yet: from the twelfth rules, a disk the storage server does not
+    /// serve, its machine removed, is let go only once the record marks it
+    /// lost by this worker, so that it stays this worker's under the mark.
+    AwaitsMark,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +755,14 @@ struct Running {
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
+    /// The workers that said, at a move's Expect, that they can never run the
+    /// machine as it runs now (CannotRunHere: their processors cannot show
+    /// it what it is shown), with why: a move to one of them is called off
+    /// before anything is held. Only the Expect's word is kept: a switch's
+    /// CannotRunHere may say a cause that passes (disks that could not be
+    /// opened). Forgotten with the run: at the machine's next start, and at
+    /// this worker's own.
+    never_runs_on: BTreeMap<NodeName, String>,
     /// Whether the vmm may hold a run of the machine that the cluster no
     /// longer has: found at this worker's start, or resumed here since it
     /// was made. A start or a wake whose resume has not gone through holds
@@ -2578,6 +2595,7 @@ fn found_running(
         ends: None,
         told_begin: Arc::default(),
         replaced: Arc::default(),
+        never_runs_on: BTreeMap::new(),
     }
 }
 
@@ -2997,6 +3015,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if behind && !removed {
             return LettingGo::Kept;
         }
+        if behind && removed && !self.marked_lost_here(volume) {
+            return LettingGo::AwaitsMark;
+        }
         if refused {
             return LettingGo::By(Order::Drop {
                 volume: volume.clone(),
@@ -3021,6 +3042,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 removed,
             }),
         }
+    }
+
+    /// Whether a disk this worker's storage server does not serve may be let
+    /// go at its machine's removal: below the twelfth rules always (there is
+    /// no mark, as for a store that is new); from them, once the record marks
+    /// it lost by this worker, or has no such disk any more.
+    fn marked_lost_here(&self, volume: &VolumeName) -> bool {
+        let cluster = &self.parts.cluster;
+        if !virtax_cluster::rules::twelfth_number(cluster.rules()) {
+            return true;
+        }
+        let node = self.node();
+        cluster
+            .state()
+            .volumes
+            .get(volume)
+            .is_none_or(|found| found.lost.as_ref() == Some(&node))
     }
 
     /// From the ninth rules, the order that lets go of `volume`, whose record
@@ -6034,6 +6072,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if !virtax_cluster::rules::twelfth_number(self.shared.parts.cluster.rules()) {
             return;
         }
+        #[cfg(test)]
+        if lock(&SAYING_LOST_HELD).contains(&self.shared.parts.paths.held) {
+            return;
+        }
         let node = self.shared.node();
         let behind = self
             .shared
@@ -7628,6 +7670,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             });
         let mut awaiting = Vec::new();
         let mut kept = Vec::new();
+        let mut unmarked = Vec::new();
         let mut let_go: Vec<LayerName> = Vec::new();
         let mut order = |order: Order| {
             if let Order::LetGo { volume, layers } = &order {
@@ -7641,6 +7684,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 LettingGo::By(given) => order(given),
                 LettingGo::AwaitsWord => awaiting.push(volume.clone()),
                 LettingGo::Kept => kept.push(volume.clone()),
+                LettingGo::AwaitsMark => unmarked.push(volume.clone()),
                 LettingGo::Already => {}
             }
         }
@@ -7672,12 +7716,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 match self.letting_go(volume, removed) {
                     LettingGo::By(given) => order(given),
                     LettingGo::Kept => kept.push(volume.clone()),
+                    LettingGo::AwaitsMark => unmarked.push(volume.clone()),
                     LettingGo::AwaitsWord | LettingGo::Already => {}
                 }
             }
         }
         if !kept.is_empty() {
             tracing::info!(%id, disks = ?kept, "disks the storage server does not serve stay held here until their machine is removed");
+        }
+        if !unmarked.is_empty() {
+            bail!(
+                "its disks {unmarked:?} are not let go yet: this worker's storage server serves them no longer, and they are let go only once the record marks them lost by this worker (said each pass, asked again)"
+            );
         }
         // A machine that never ran here, a move to which was undone, is no
         // longer this worker's to let go of once the cluster has it on
@@ -9288,6 +9338,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     running.ends = None;
                     running.given = Given::default();
                     running.altered = alter::Altered::default();
+                    running.never_runs_on.clear();
                 }
             }
             Ok(_) => {
@@ -11802,6 +11853,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             ends: None,
             told_begin: Arc::default(),
             replaced: Arc::default(),
+            never_runs_on: BTreeMap::new(),
         })
     }
 
@@ -11941,6 +11993,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ends: None,
                 told_begin: Arc::default(),
                 replaced: Arc::default(),
+                never_runs_on: BTreeMap::new(),
             }),
             Err(error) => {
                 socket.end().await?;
@@ -12973,6 +13026,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Keeps that `to` can never run the machine in this run of it.
+    fn never_runs_on(&mut self, to: &NodeName, why: &str) {
+        if let Some(running) = self.running.as_mut() {
+            running.never_runs_on.insert(to.clone(), why.to_owned());
+        }
+    }
+
     async fn move_out(
         &mut self,
         id: &MachineId,
@@ -12987,6 +13047,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .as_ref()
             .and_then(|running| alter::change_under_way(&running.has, running.phase, wanted))
         {
+            tracing::warn!(%id, %to, "the move is called off: {why}");
+            self.stay(id, wanted, to, &why, None).await;
+            return Ok(());
+        }
+        // A worker that said it can never run the machine, in this run of it,
+        // is not asked again: a drain that picks it again would hold the
+        // machine still for each try, to be refused each time.
+        if let Some(why) = self
+            .running
+            .as_ref()
+            .and_then(|running| running.never_runs_on.get(to))
+            .cloned()
+        {
+            let why = format!(
+                "{to} can never run the machine, as it said before in this run of it: {why}"
+            );
             tracing::warn!(%id, %to, "the move is called off: {why}");
             self.stay(id, wanted, to, &why, None).await;
             return Ok(());
@@ -13059,7 +13135,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             if let Err(status) = expected {
                 let why = match cannot_run_there(&status) {
-                    Some(why) => format!("{to} can never run the machine: {why}"),
+                    Some(why) => {
+                        self.never_runs_on(to, &why);
+                        format!("{to} can never run the machine: {why}")
+                    }
                     None => format!("{to} does not expect the machine: {}", status.message()),
                 };
                 tracing::warn!(%id, %to, "the move is called off: {why}");
