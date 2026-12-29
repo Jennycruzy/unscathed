@@ -14,6 +14,17 @@ use crate::proto::saved;
 const CHUNK: usize = 128;
 const TSC: u32 = 0x10;
 const TSC_DEADLINE: u32 = 0x6e0;
+/// AMD's TSC ratio, whose reset value is 1.0 in its fixed point.
+const TSC_RATIO: u32 = 0xc000_0104;
+
+/// What MSR `index` holds on a processor made anew: 0 for all but AMD's TSC
+/// ratio, among those one host's KVM lists and another's may not.
+fn reset_value(index: u32) -> u64 {
+    match index {
+        TSC_RATIO => 1 << 32,
+        _ => 0,
+    }
+}
 const CHIPS: [u32; 3] = [
     KVM_IRQCHIP_PIC_MASTER,
     KVM_IRQCHIP_PIC_SLAVE,
@@ -308,9 +319,26 @@ pub fn restore_processor(
         .context("this host does not take the machine's debug registers")?;
     vcpu.set_lapic(&read(&saved.lapic, "local APIC")?)
         .context("this host does not take the machine's local APIC")?;
-    let mut msrs: Vec<_> = saved
+    // A state carries every MSR its host's KVM let be read, of features the
+    // machine was shown or not. One this host's KVM does not list is left out
+    // while it holds what a processor made anew holds: it can carry nothing
+    // the machine reads. One that holds anything else refuses the restore.
+    let (lacked, carried): (Vec<&saved::Msr>, Vec<&saved::Msr>) = saved
         .msrs
         .iter()
+        .partition(|msr| !host.msrs.contains(&msr.index) && msr.data == reset_value(msr.index));
+    if !lacked.is_empty() {
+        let indices: Vec<String> = lacked
+            .iter()
+            .map(|msr| format!("{:#x}", msr.index))
+            .collect();
+        tracing::info!(
+            msrs = %indices.join(", "),
+            "MSRs of the machine's state that this host's KVM does not take hold their reset value and are left out"
+        );
+    }
+    let mut msrs: Vec<_> = carried
+        .into_iter()
         .map(|msr| kvm_msr_entry {
             index: msr.index,
             data: msr.data,
@@ -1706,6 +1734,62 @@ mod tests {
     fn a_saved_structure_of_the_wrong_size_is_refused() {
         let wrong = read::<kvm_clock_data>(&[0; 12], "clock").expect_err("12 bytes are no clock");
         assert!(wrong.to_string().contains("48"), "{wrong}");
+    }
+
+    /// An MSR another host's KVM lists and this one's does not: Intel's
+    /// feature control, AMD's TSC ratio, AMD's host save area.
+    fn an_msr_this_host_lacks(host: &Host) -> u32 {
+        [0x3a, TSC_RATIO, 0xc001_0117]
+            .into_iter()
+            .find(|msr| !host.msrs.contains(msr))
+            .expect("this host's KVM lists none of Intel's and AMD's own")
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_an_msr_this_host_lacks_is_left_out_at_its_reset_value_and_refuses_at_any_other() {
+        let kvm = Kvm::new().expect("KVM");
+        let host = Host::new(&kvm).expect("the host");
+        let lacked = an_msr_this_host_lacks(&host);
+        let made = || {
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
+            vm
+        };
+        let saving = made();
+        let first = saving.create_vcpu(0).expect("processor 0");
+        first
+            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .expect("KVM takes it");
+        let saved = save_processor(&first, &host).expect("processor 0 is saved");
+        let with = |data: u64| {
+            let mut saved = saved.clone();
+            saved.msrs.push(saved::Msr {
+                index: lacked,
+                data,
+            });
+            saved
+        };
+        let restoring = made();
+        let zero = restoring.create_vcpu(0).expect("processor 0");
+        restore_processor(&zero, &with(reset_value(lacked)), &host)
+            .expect("an MSR this host lacks, at its reset value, is left out");
+        let restoring = made();
+        let zero = restoring.create_vcpu(0).expect("processor 0");
+        let refused = restore_processor(&zero, &with(reset_value(lacked) ^ 5), &host)
+            .expect_err("one that holds anything else refuses the restore");
+        assert_eq!(
+            refused.to_string(),
+            format!("this host does not take the machine's MSR {lacked:#x}")
+        );
+    }
+
+    #[test]
+    fn an_msr_s_reset_value_is_0_but_for_amd_s_tsc_ratio() {
+        assert_eq!(reset_value(0x3a), 0);
+        assert_eq!(reset_value(0x48), 0);
+        assert_eq!(reset_value(TSC_RATIO), 1 << 32);
     }
 
     #[test]
