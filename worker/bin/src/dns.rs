@@ -391,6 +391,9 @@ async fn forward(
     transport: Transport,
 ) -> Option<Vec<u8>> {
     let id = question.get(..2)?;
+    // The first answer that says its server cannot answer the question, kept
+    // for the machine should no later server answer it.
+    let mut cannot = None;
     for server in upstream {
         let asked = match transport {
             Transport::Udp => tokio::time::timeout(UPSTREAM, over_udp(question, id, *server)).await,
@@ -398,9 +401,16 @@ async fn forward(
         };
         match asked {
             Ok(Ok(answer)) => {
+                // It answers, whatever it says: it is not one that cannot be
+                // asked.
                 let again = failing().remove(&(*server, transport));
                 if again {
                     tracing::info!(%server, ?transport, "a name server that could not be asked answers again");
+                }
+                if says_it_cannot_answer(&answer) {
+                    tracing::debug!(%server, ?transport, "a name server says it cannot answer the question: the next is asked");
+                    cannot.get_or_insert(answer);
+                    continue;
                 }
                 return Some(answer);
             }
@@ -418,7 +428,19 @@ async fn forward(
             Err(_) => tracing::debug!(%server, "a name server did not answer in time"),
         }
     }
-    unanswered(question)
+    cannot.or_else(|| unanswered(question))
+}
+
+/// Whether `answer` says its server cannot answer the question (a server
+/// failure, a refusal, not implemented), not what the answer is: the next
+/// server is asked then. That there is no such name is an answer.
+fn says_it_cannot_answer(answer: &[u8]) -> bool {
+    const SERVER_FAILURE: u8 = 2;
+    const NOT_IMPLEMENTED: u8 = 4;
+    const REFUSED: u8 = 5;
+    answer
+        .get(3)
+        .is_some_and(|flags| matches!(flags & 0x0f, SERVER_FAILURE | NOT_IMPLEMENTED | REFUSED))
 }
 
 /// The name servers that could not be asked, by how, since they last
@@ -1432,6 +1454,119 @@ mod tests {
         answer.metadata.response_code = ResponseCode::NXDomain;
         answer.add_queries(asked.queries.iter().cloned());
         answer.to_vec().unwrap()
+    }
+
+    /// An answer to `asked` that says `code`.
+    fn said(asked: &[u8], code: ResponseCode) -> Vec<u8> {
+        let asked = Message::from_vec(asked).unwrap();
+        let mut answer = Message::new(
+            asked.metadata.id,
+            MessageType::Response,
+            asked.metadata.op_code,
+        );
+        answer.metadata.response_code = code;
+        answer.add_queries(asked.queries.iter().cloned());
+        answer.to_vec().unwrap()
+    }
+
+    /// A name server on loopback that says `code` to every question, over
+    /// `transport`.
+    async fn saying(
+        code: ResponseCode,
+        transport: Transport,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        match transport {
+            Transport::Udp => {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let at = socket.local_addr().unwrap();
+                let serving = tokio::spawn(async move {
+                    let mut buffer = vec![0; LARGEST];
+                    loop {
+                        let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                        socket
+                            .send_to(&said(&buffer[..length], code), from)
+                            .await
+                            .unwrap();
+                    }
+                });
+                (at, serving)
+            }
+            Transport::Tcp => {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let at = listener.local_addr().unwrap();
+                let serving = tokio::spawn(async move {
+                    loop {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let length = stream.read_u16().await.unwrap();
+                        let mut asked = vec![0; usize::from(length)];
+                        stream.read_exact(&mut asked).await.unwrap();
+                        let answer = said(&asked, code);
+                        stream
+                            .write_all(&u16::try_from(answer.len()).unwrap().to_be_bytes())
+                            .await
+                            .unwrap();
+                        stream.write_all(&answer).await.unwrap();
+                    }
+                });
+                (at, serving)
+            }
+        }
+    }
+
+    /// What `forward` passes back from name servers saying `codes` in turn.
+    async fn passed_back(codes: &[ResponseCode], transport: Transport) -> ResponseCode {
+        let mut servers = Vec::new();
+        let mut serving = Vec::new();
+        for code in codes {
+            let (at, serves) = saying(*code, transport).await;
+            servers.push(at);
+            serving.push(serves);
+        }
+        let reply = forward(
+            &question("example.com.", RecordType::A),
+            &servers,
+            transport,
+        )
+        .await
+        .unwrap();
+        for serves in serving {
+            serves.abort();
+        }
+        Message::from_vec(&reply).unwrap().metadata.response_code
+    }
+
+    /// A name server that says it cannot answer the question (a server
+    /// failure, a refusal, not implemented) is passed over for the next;
+    /// that there is no such name is an answer and ends the search; when
+    /// none answers it, the machine hears what the first of them said. Over
+    /// UDP and over TCP alike.
+    #[tokio::test]
+    async fn a_name_server_that_cannot_answer_is_passed_over_for_the_next() {
+        use ResponseCode::{NXDomain, NoError, NotImp, Refused, ServFail};
+        for transport in [Transport::Udp, Transport::Tcp] {
+            for cannot in [ServFail, Refused, NotImp] {
+                assert_eq!(
+                    passed_back(&[cannot, NoError], transport).await,
+                    NoError,
+                    "{cannot:?} first, over {transport:?}"
+                );
+            }
+            assert_eq!(
+                passed_back(&[ServFail, NXDomain], transport).await,
+                NXDomain,
+                "no such name is an answer, over {transport:?}"
+            );
+            assert_eq!(
+                passed_back(&[NXDomain, NoError], transport).await,
+                NXDomain,
+                "no such name first ends it, over {transport:?}"
+            );
+            assert_eq!(
+                passed_back(&[Refused, ServFail, NotImp], transport).await,
+                Refused,
+                "none answers: the first's word, as it was said, over {transport:?}"
+            );
+        }
     }
 
     async fn fake_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
