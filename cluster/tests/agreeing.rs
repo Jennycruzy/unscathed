@@ -1147,6 +1147,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                     build: String::from("b"),
                     applies: Some(proto::Applies { from: 1, to: 4 }),
                     size: None,
+                    of_itself: false,
                 })),
             },
         )

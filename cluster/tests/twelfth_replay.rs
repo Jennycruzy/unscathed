@@ -90,6 +90,7 @@ fn made(seed: u64) -> (Vec<proto::Change>, usize) {
                 build: String::from("build12"),
                 applies: Some(proto::Applies { from: 5, to: 12 }),
                 size: None,
+                of_itself: false,
             })),
         });
     }

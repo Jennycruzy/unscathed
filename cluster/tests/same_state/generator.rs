@@ -959,6 +959,7 @@ fn logged(
                 to: newest,
             }),
             size: None,
+            of_itself: false,
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -1151,6 +1152,7 @@ impl Log {
                     },
                 }),
                 size: None,
+                of_itself: false,
             })),
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
@@ -2674,6 +2676,7 @@ impl Log {
                 build: String::from("build8"),
                 applies: Some(proto::Applies { from: 5, to: 8 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.raised = Some(self.changes.len());
@@ -2937,6 +2940,7 @@ impl Log {
                 build: String::from("build7"),
                 applies: Some(proto::Applies { from: 1, to: 7 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.raised = Some(self.changes.len());
@@ -2970,6 +2974,7 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.raised = Some(self.changes.len());
@@ -3848,6 +3853,7 @@ impl Log {
             build: String::from("build0"),
             applies: None,
             size: None,
+            of_itself: false,
         }));
         self.push(C::HoldAddresses(proto::HoldAddresses {
             node: String::new(),
@@ -3955,6 +3961,7 @@ impl Log {
                 build,
                 applies,
                 size: None,
+                of_itself: false,
             }));
         }
         if round + 1 == ROUNDS {
@@ -3966,6 +3973,7 @@ impl Log {
                     to: self.newest(),
                 }),
                 size: None,
+                of_itself: false,
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));

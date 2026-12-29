@@ -46,6 +46,7 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             build: String::from(virtax_cluster::BUILD),
             applies: told,
             size,
+            of_itself: true,
         });
         if let Err(status) = api.propose::<Noted>(change).await {
             tracing::debug!(%status, "this control node's build is not recorded yet");
@@ -319,6 +320,41 @@ fn named_at_the_raise(to: u32, controls: &[String]) -> Vec<String> {
     }
 }
 
+/// The builds the record keeps as control nodes' under a name that is no
+/// member and none of the control nodes `controls` names, by name: a node
+/// whose build as a member was agreed after it left. Each holds every raise
+/// to rules its build cannot apply, and the name may not join again. The
+/// same reckoning as the raise's ([`virtax_cluster::rules::left_behind`]),
+/// so that this warning and the raise never name different builds.
+pub fn phantoms(state: &State, controls: &[String]) -> BTreeMap<String, String> {
+    virtax_cluster::rules::left_behind(state, controls)
+        .into_iter()
+        .collect()
+}
+
+/// Says, at warn, each name [`phantoms`] finds: once when it is first seen,
+/// and once every [`virtax_cluster::proposer::SAID_AGAIN`] while it is there.
+fn say_phantoms(
+    said: &mut BTreeMap<String, Instant>,
+    phantoms: &BTreeMap<String, String>,
+    now: Instant,
+) {
+    said.retain(|node, _| phantoms.contains_key(node));
+    for (node, build) in phantoms {
+        if said.get(node).is_some_and(|at| {
+            now.saturating_duration_since(*at) < virtax_cluster::proposer::SAID_AGAIN
+        }) {
+            continue;
+        }
+        tracing::warn!(
+            node,
+            build,
+            "the record keeps a build of this name as a control node's, but it is no member and no control node of this cluster: it holds back every raise of the rules its build cannot apply, and the name cannot join again; the raise to rules 15 forgets it"
+        );
+        said.insert(node.clone(), now);
+    }
+}
+
 /// Says that the leader watches newer rules every node can apply.
 fn begins(to: u32, after: Duration) {
     tracing::info!(
@@ -376,6 +412,7 @@ pub fn answer_raise_due(cluster: &Arc<Cluster>, raise: &Arc<Watch>) {
 pub async fn raise(api: Api, stop: CancellationToken) {
     let after = Duration::from_secs(api.cluster.common().raise_after.0);
     let mut said: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut said_phantoms: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -420,6 +457,14 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             Some(_) => holders_of(&api.cluster, &state),
             None => BTreeMap::new(),
         };
+        match leading {
+            true => say_phantoms(
+                &mut said_phantoms,
+                &phantoms(&state, &controls),
+                Instant::now(),
+            ),
+            false => said_phantoms.clear(),
+        }
         let held_back = to.is_some() && raise_to(&state, to, &holders).is_none();
         match held_back {
             true => say_holders(&mut said, &holders, Instant::now()),

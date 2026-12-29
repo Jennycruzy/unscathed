@@ -1245,6 +1245,8 @@ pub(crate) fn built_told(
         build: build.to_owned(),
         applies,
         size,
+        // A member's build: never told as a control node's of itself.
+        of_itself: false,
     })
 }
 

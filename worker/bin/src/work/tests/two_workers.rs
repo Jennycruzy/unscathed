@@ -372,6 +372,7 @@ impl Bench {
                     build: virtax_cluster::BUILD.to_owned(),
                     applies: Some(virtax_cluster::APPLIES),
                     size: None,
+                    of_itself: false,
                 }))
                 .await;
         }
