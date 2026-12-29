@@ -6272,7 +6272,7 @@ fn a_kept_public_flow_is_its_machine_s_only_while_its_port_points_at_it() {
         assert!(
             !network.publishes(&crate::Flow {
                 machine_port: 8444,
-                ..flow.clone()
+                ..flow
             }),
             "another port"
         );
