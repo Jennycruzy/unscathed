@@ -46,21 +46,19 @@ fn logs() {
 }
 
 /// What reaches the pool, from the environment: its first address, its
-/// subsystem and this host's NQN and id. None, said with what to set, when
-/// any is not given: a test that needs the pool then does nothing.
-fn target() -> Option<Target> {
-    let given = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let (Some(addr), Some(subsystem), Some(host_nqn), Some(host_id)) = (
-        given("VIRTAX_TRY_POOL_ADDR"),
-        given("VIRTAX_TRY_POOL_SUBSYSTEM"),
-        given("VIRTAX_TRY_POOL_HOST_NQN"),
-        given("VIRTAX_POOL_HOST_ID"),
-    ) else {
-        eprintln!(
-            "skipped: set VIRTAX_TRY_POOL_ADDR (the pool's first address), VIRTAX_TRY_POOL_SUBSYSTEM, VIRTAX_TRY_POOL_HOST_NQN and VIRTAX_POOL_HOST_ID to run it on a pool"
-        );
-        return None;
+/// subsystem and this host's NQN and id, each named by the variable that
+/// gives it when it is missing.
+fn target() -> Target {
+    let given = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| panic!("{name} is not set: this test needs the pool"))
     };
+    let addr = given("VIRTAX_TRY_POOL_ADDR");
+    let subsystem = given("VIRTAX_TRY_POOL_SUBSYSTEM");
+    let host_nqn = given("VIRTAX_TRY_POOL_HOST_NQN");
+    let host_id = given("VIRTAX_POOL_HOST_ID");
     let hex: Vec<u8> = host_id.bytes().filter(|c| *c != b'-').collect();
     assert_eq!(hex.len(), 32, "the host id is a UUID");
     let mut id = [0u8; 16];
@@ -71,18 +69,18 @@ fn target() -> Option<Target> {
         addr.parse::<Ipv4Addr>()
             .expect("VIRTAX_TRY_POOL_ADDR is an IPv4 address"),
     );
-    Some(Target {
+    Target {
         paths: (0..16)
             .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(base + i), 4420)))
             .collect(),
         subsystem,
         host_nqn,
         host_id: id,
-    })
+    }
 }
 
-fn open(nguid: [u8; 16], connections: usize, first_path: usize) -> Option<PoolVolume> {
-    let mut target = target()?;
+fn open(nguid: [u8; 16], connections: usize, first_path: usize) -> PoolVolume {
+    let mut target = target();
     target.paths.rotate_left(first_path);
     let started = Instant::now();
     let v = PoolVolume::connect(&Config {
@@ -100,7 +98,7 @@ fn open(nguid: [u8; 16], connections: usize, first_path: usize) -> Option<PoolVo
         v.block(),
         v.largest_command() >> 10
     );
-    Some(v)
+    v
 }
 
 fn ours(at: u64, len: u64) -> u64 {
@@ -135,7 +133,7 @@ fn seed() -> u64 {
 #[ignore = "needs the pool"]
 fn identify_both_volumes() {
     logs();
-    let Some(target) = target() else { return };
+    let target = target();
     let id =
         crate::identify(&target, target.paths[0], Duration::from_secs(10)).expect("identifies");
     let c = &id.controller;
@@ -166,7 +164,7 @@ fn identify_both_volumes() {
             n.bytes() >> 30,
             1u64 << n.block_shift
         );
-        let Some(v) = open(nguid, 2, 0) else { return };
+        let v = open(nguid, 2, 0);
         assert_eq!(v.size(), n.bytes());
         assert_eq!(v.connections_up(), 4);
     }
@@ -178,9 +176,7 @@ fn writes_flush_and_read_back_over_several_connections() {
     logs();
     let seed = seed();
     let base = ours(0, GIB);
-    let Some(v) = open(STORAGE_2, 8, 0) else {
-        return;
-    };
+    let v = open(STORAGE_2, 8, 0);
     let started = Instant::now();
     thread::scope(|s| {
         for t in 0..16u64 {
@@ -204,9 +200,7 @@ fn writes_flush_and_read_back_over_several_connections() {
         started.elapsed().as_secs_f64() * 1e3
     );
     drop(v);
-    let Some(other) = open(STORAGE_2, 4, 8) else {
-        return;
-    };
+    let other = open(STORAGE_2, 4, 8);
     let mut bad = 0;
     for n in 0..256u64 {
         let at = base + n * 2 * MIB;
@@ -225,9 +219,7 @@ fn a_connection_killed_mid_run_is_made_again_and_the_io_completes() {
     logs();
     let seed = seed();
     let base = ours(GIB, GIB);
-    let Some(v) = open(STORAGE_2, 2, 2) else {
-        return;
-    };
+    let v = open(STORAGE_2, 2, 2);
     let total = 512u64;
     let size = 256 << 10;
     let (tx, rx) = mpsc::channel();
@@ -301,9 +293,7 @@ fn commands_over_1_mib_are_split() {
     logs();
     let seed = seed();
     let at = ours(2 * GIB, 16 * MIB);
-    let Some(v) = open(STORAGE_2, 2, 4) else {
-        return;
-    };
+    let v = open(STORAGE_2, 2, 4);
     assert!(v.largest_command() <= MIB);
     let data = pattern(seed, at, (16 * MIB) as usize);
     v.write(at, &data).expect("writes 16 MiB in one call");
