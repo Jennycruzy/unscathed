@@ -37,7 +37,19 @@ struct Seen {
     /// connection is: what comes then, in order.
     cuts: bool,
     after_replace: Option<Vec<String>>,
+    slow: Slowed,
 }
+
+/// What every stand-in vmm of a trial does slowly, and whether its calls are
+/// refused while it holds its machine paused, as the real vmm's are.
+#[derive(Default)]
+struct Slow {
+    which: Option<Duration>,
+    save: Option<Duration>,
+    refuses_paused: bool,
+}
+
+type Slowed = Arc<Mutex<Slow>>;
 
 /// A moment init answers only after a while, and what it was asked and
 /// answered, in order.
@@ -172,6 +184,10 @@ impl Vmm for ServicesVmm {
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
+        let slow = self.0.lock().unwrap().slow.lock().unwrap().save;
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         Ok(Response::new(vmm::Saved {
             bytes: vec![7, 7, 7],
         }))
@@ -195,7 +211,28 @@ impl Vmm for ServicesVmm {
             .await?
             .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
         let bytes = said.said.unwrap_or_default().bytes;
-        let machine = self.0.lock().unwrap().holding.clone().unwrap_or_default().0;
+        let (machine, phase) = self.0.lock().unwrap().holding.clone().unwrap_or_default();
+        let (refuses_paused, slow_which) = {
+            let seen = self.0.lock().unwrap();
+            let slow = seen.slow.lock().unwrap();
+            (slow.refuses_paused, slow.which)
+        };
+        if refuses_paused && phase == i32::from(machine::Phase::Paused) {
+            return Err(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                "the machine is paused",
+                "virtax.machine.WrongPhase",
+                &machine::WrongPhase {
+                    phase: machine::Phase::Paused.into(),
+                    toward: None,
+                },
+            ));
+        }
+        if said.method == "/virtax.init.Root/Which"
+            && let Some(slow) = slow_which
+        {
+            tokio::time::sleep(slow).await;
+        }
         if self.0.lock().unwrap().before {
             if said.method == "/virtax.init.Root/Replace"
                 && std::mem::take(&mut self.0.lock().unwrap().replace_fails_once)
@@ -393,6 +430,7 @@ struct ServicesProcesses {
     replace_fails_once: bool,
     /// The first call after a replacement of init's library is cut.
     cuts: bool,
+    slow: Slowed,
 }
 
 impl ServicesProcesses {
@@ -463,6 +501,7 @@ impl Processes for ServicesProcesses {
                 ends: self.ends.clone(),
                 replace_fails_once: self.replace_fails_once,
                 cuts: self.cuts,
+                slow: Arc::clone(&self.slow),
                 ..Seen::default()
             })),
             self.begun.clone(),
@@ -536,6 +575,7 @@ struct Trial {
     stop: CancellationToken,
     serving: tokio::task::JoinHandle<Result<(), virtax_program::Error>>,
     link_at: PathBuf,
+    sockets: Sockets,
 }
 
 impl Trial {
@@ -578,6 +618,7 @@ impl Trial {
             stop,
             serving,
             link_at,
+            sockets: Sockets::default(),
         }
     }
 
@@ -601,7 +642,7 @@ impl Trial {
                 taps: "vx".into(),
             },
             spare: 1,
-            sockets: Sockets::default(),
+            sockets: self.sockets.clone(),
             maker,
             network: None,
             nets: nets(),
@@ -1291,6 +1332,170 @@ async fn a_call_waits_for_its_machines_library_check_only_while_the_machine_runs
     tokio::time::timeout(Duration::from_millis(300), passed(&socket))
         .await
         .expect("a call into a paused machine waits for no check");
+}
+
+/// The worker's reach, as its program serves it, on a socket of its own.
+async fn reach_of(
+    trial: &Trial,
+) -> crate::proto::reach_client::ReachClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        virtax_cluster::proof::Carry,
+    >,
+> {
+    let proof = virtax_cluster::proof::NodeProof::new(None).unwrap();
+    let at = trial.directory.path().join("reach.sock");
+    let served = tonic::transport::Server::builder().add_service(crate::reach::reach(
+        trial.sockets.clone(),
+        crate::work::Landing::default(),
+        crate::work::runs::Runs::default(),
+        proof.check(),
+    ));
+    let (serving, stop) = (at.clone(), trial.stop.clone());
+    tokio::spawn(async move { virtax_program::serve_unix(served, &serving, stop).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !at.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reach listens");
+    crate::proto::reach_client::ReachClient::with_interceptor(
+        virtax_program::unix_channel(&at),
+        proof.carry(),
+    )
+}
+
+/// What a call into `machine` through `reach` came to.
+async fn called_through(
+    reach: &mut crate::proto::reach_client::ReachClient<
+        tonic::service::interceptor::InterceptedService<
+            tonic::transport::Channel,
+            virtax_cluster::proof::Carry,
+        >,
+    >,
+    machine: &str,
+    method: &str,
+) -> Result<(), Status> {
+    use crate::proto::{CallRequest, CallStart, call_request};
+    let said = tokio_stream::iter([CallRequest {
+        request: Some(call_request::Request::Start(CallStart {
+            machine: machine.to_owned(),
+            method: method.to_owned(),
+        })),
+    }]);
+    let mut answers = reach.call(said).await?.into_inner();
+    while answers.message().await?.is_some() {}
+    Ok(())
+}
+
+/// A call into a machine held still for a capture while its library is
+/// checked is refused as fast as before: the hold is the vmm's pause, which
+/// the gate sees and lets the call through to the vmm's own refusal.
+#[tokio::test]
+async fn a_call_into_a_machine_held_still_for_a_capture_while_its_library_is_checked_is_refused_at_once()
+ {
+    let trial = Trial::new(vec![Stretch {
+        on: "pool".into(),
+        from: 0,
+        to: 1 << 30,
+    }]);
+    let processes = Arc::new(ServicesProcesses::default());
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", Some("/assets".into())).await;
+    begin(&trial.local, "m", &[]);
+    let library = crate::services::library::Library::in_assets(Path::new("/assets"), "init-new");
+    let worker = trial
+        .worker(
+            &processes,
+            FakeMemory::default(),
+            Some(Arc::new(FakeMaker)),
+            crate::services::Guests::default(),
+        )
+        .with_library(Some(library));
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    let mut reach = reach_of(&trial).await;
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    for phase in [Phase::Hibernated, Phase::Running] {
+        if phase == Phase::Running {
+            *processes.slow.lock().unwrap() = Slow {
+                which: Some(Duration::from_secs(4)),
+                save: Some(Duration::from_secs(2)),
+                refuses_paused: true,
+            };
+        }
+        want(
+            &trial.local,
+            Want::Want {
+                machine: "m".into(),
+                phase,
+            },
+        )
+        .await;
+        want(&trial.local, phase_of("m", phase)).await;
+    }
+    let socket = processes.socket_of("m").expect("m has a vmm");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::services::library::checking(&socket) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the woken machine's library is checked");
+
+    want(
+        &trial.local,
+        Want::Capture {
+            machine: "m".into(),
+            point: "p".into(),
+        },
+    )
+    .await;
+    let paused = || {
+        processes.running.lock().unwrap()[&socket]
+            .1
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .is_some_and(|(_, phase)| *phase == i32::from(machine::Phase::Paused))
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !paused() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the capture holds the machine still");
+    assert!(
+        crate::services::library::checking(&socket),
+        "the check is still in flight during the hold"
+    );
+
+    let since = Instant::now();
+    let called = called_through(&mut reach, "m", "/virtax.init.Root/Which").await;
+    let took = since.elapsed();
+    assert!(paused(), "the call was made during the hold");
+    assert_eq!(
+        called.as_ref().map_err(Status::code).err(),
+        Some(tonic::Code::FailedPrecondition),
+        "{called:?}"
+    );
+    assert!(
+        took < Duration::from_millis(500),
+        "a call into a machine held still waited {took:?}"
+    );
+    want(&trial.local, until(Awaited::Ready { point: "p".into() })).await;
+    trial.end(working).await;
 }
 
 /// A machine whose init is the build before's (its proto as release/before has
