@@ -2143,6 +2143,13 @@ impl Network {
         Ok(Connections { public, outside })
     }
 
+    /// The machine whose address `address` is, as the routes last applied
+    /// say: once it is, nothing the forgetting of an address that left its
+    /// machine does takes what is carried for it.
+    pub fn owner_of(&self, address: Ipv4Addr) -> Option<&str> {
+        self.owners.get(&address).map(String::as_str)
+    }
+
     pub fn carry(&mut self, connections: &Connections, left_behind: Duration) -> Result<(), Error> {
         self.carry_for(&[], connections, left_behind).map(drop)
     }

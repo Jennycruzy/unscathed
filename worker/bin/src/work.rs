@@ -11411,6 +11411,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if !self.shared.held_already(id) && !self.shared.announce(id).await {
             tracing::warn!(%id, at_most_s = self.shared.announcing_at_most.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
         }
+        // A wake on the worker the machine slept on puts back the
+        // connections its hibernation kept, before its vmm runs; a wake on
+        // another forgets them, as before this build.
+        if let (Some(taken), Some(saved), Some(point)) = (&from, carried, &wanted.from)
+            && taken.on == self.shared.node()
+            && state
+                .points
+                .get(point)
+                .is_some_and(|found| found.of == *id && found.kept == Kept::ForTheMachineAlone)
+        {
+            self.carry_back(id, wanted, saved).await;
+        }
         let restored = match (&prepared, carried) {
             (Some(Prepared::Ready), Some(state)) => match self.restore(id, wanted, state).await {
                 Ok(running) => Some(running),
@@ -12437,6 +12449,55 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             });
         }
         Ok(taken)
+    }
+
+    /// Puts back the connections the hibernation's `saved` state keeps of
+    /// `id`, aged by its sleep, once the network names the machine its
+    /// addresses' owner again: until then, the forgetting of an address that
+    /// left its machine would take what is carried. Said, never failed: a
+    /// machine whose connections are not put back runs as one woken
+    /// elsewhere does.
+    async fn carry_back(&self, id: &MachineId, wanted: &Machine, saved: &Saved) {
+        let Some(connections) =
+            crate::hibernated::at_wake(saved, std::time::SystemTime::now(), LEFT_BEHIND)
+        else {
+            return;
+        };
+        let Some(network) = self.parts.network.clone() else {
+            return;
+        };
+        let addresses: Vec<std::net::Ipv4Addr> = wanted
+            .shape
+            .nets
+            .iter()
+            .filter(|net| crate::net::scope_of_net(net) == Some(virtax_network::Scope::Cluster))
+            .filter_map(|net| net.address.parse().ok())
+            .collect();
+        let began = Instant::now();
+        loop {
+            {
+                let mut network = network.lock().expect("the network is not poisoned");
+                if addresses
+                    .iter()
+                    .all(|address| network.owner_of(*address) == Some(id.0.as_str()))
+                {
+                    match network.carry(&connections, LEFT_BEHIND) {
+                        Ok(()) => {
+                            tracing::info!(%id, public = connections.public.len(), outside = connections.outside.len(), "the connections the machine's hibernation kept are put back")
+                        }
+                        Err(error) => {
+                            tracing::warn!(%id, "the connections the machine's hibernation kept are not put back, so it runs as one woken elsewhere does: {error:#}")
+                        }
+                    }
+                    return;
+                }
+            }
+            if began.elapsed() >= CATCHING_UP {
+                tracing::warn!(%id, waited_s = CATCHING_UP.as_secs(), "the network did not name the woken machine its addresses' owner in time: the connections its hibernation kept are not put back, and it runs as one woken elsewhere does");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Keeps in `taken`'s state the connections of `machine`, held still

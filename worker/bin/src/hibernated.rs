@@ -136,6 +136,20 @@ fn skip(body: &[u8], at: &mut usize, wire: u8) -> Option<()> {
     Some(())
 }
 
+/// What a wake on the worker the machine slept on carries back of what its
+/// hibernation's `state` keeps, at `now`: the connections kept, each aged by
+/// the sleep ([`aged`]), an outside flow lasting `lasts`; none when it keeps
+/// none. A clock that went back meanwhile counts no sleep.
+pub fn at_wake(
+    state: &Saved,
+    now: SystemTime,
+    lasts: Duration,
+) -> Option<virtax_network::Connections> {
+    let (connections, at) = kept(state)?;
+    let slept = now.duration_since(at).unwrap_or_default();
+    Some(aged(connections, slept, lasts))
+}
+
 /// `connections` as they are `slept` later, the machine having sent nothing
 /// meanwhile: each outside flow idle for that much longer, and a flow left on
 /// another worker with that much less of its time; one whose time ran out is
@@ -250,6 +264,26 @@ mod tests {
             saved,
             "a state with none is as it is"
         );
+    }
+
+    /// A wake carries back what the state keeps, aged by the time since it
+    /// was kept; a state that keeps nothing carries nothing, and a clock that
+    /// went back counts no sleep.
+    #[test]
+    fn a_wake_carries_back_what_the_state_keeps_aged_by_the_sleep() {
+        let (_, saved) = a_vmms_state();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_766_900_000);
+        let lasts = Duration::from_secs(3600);
+        let with = with_connections(&saved, &connections(), at).expect("a vmm's state");
+        let woken = at_wake(&with, at + Duration::from_secs(60), lasts).expect("kept");
+        assert_eq!(woken, aged(connections(), Duration::from_secs(60), lasts));
+        assert_eq!(woken.outside[0].idle, Duration::from_secs(65));
+        assert_eq!(
+            at_wake(&with, at - Duration::from_secs(30), lasts),
+            Some(connections()),
+            "a clock that went back"
+        );
+        assert_eq!(at_wake(&saved, at, lasts), None, "nothing kept");
     }
 
     /// Put back after a sleep, an outside flow is idle for the sleep longer
