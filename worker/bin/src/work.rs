@@ -692,6 +692,22 @@ impl Held {
         };
         let mut changed = false;
         for (id, machine) in &mut self.0 {
+            // A region is this machine's only while the module has it with an
+            // own layer made for this machine: the one recorded, or one a
+            // freeze of it made since. The module names regions afresh when
+            // it is loaded anew, so a name recorded before may be another
+            // machine's now; such a region is dropped from the record, and
+            // nothing of this machine freezes, reads or removes it.
+            machine.regions.retain(|region| {
+                let theirs = listed
+                    .get(&region.name)
+                    .is_some_and(|own| !its_own(id, region, own));
+                if theirs {
+                    tracing::warn!(%id, region = %region.name, "a region recorded for the machine is another machine's now, as after the host module was loaded anew: it is dropped from the record, and nothing of it is frozen, read or removed for this machine");
+                    changed = true;
+                }
+                !theirs
+            });
             for region in &mut machine.regions {
                 let Some(own) = listed.get(&region.name) else {
                     // The listing goes page by page and may miss a region made
@@ -3604,6 +3620,28 @@ pub(crate) fn cannot_run_there(status: &tonic::Status) -> Option<String> {
         crate::peers::CANNOT_RUN_HERE,
     )
     .map(|refused| refused.why)
+}
+
+/// Whether `own`, the own layer the host module has for `region`, is one this
+/// worker made for machine `id`: the one its record names, or one named for
+/// the machine as [`fresh`] names every own layer it makes for it (a freeze
+/// cut before it was recorded leaves the module one of those). Layer names
+/// are never given twice in a cluster, so a region the module made for
+/// another machine has an own layer of that machine's.
+fn its_own(id: &MachineId, region: &HeldRegion, own: &MemoryLayerName) -> bool {
+    *own == region.own || named_for(id, own)
+}
+
+/// Whether `layer` has the name [`fresh`] gives a layer made for `id`.
+fn named_for(id: &MachineId, layer: &MemoryLayerName) -> bool {
+    layer
+        .0
+        .as_str()
+        .strip_prefix(id.0.as_str())
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|stamp| {
+            !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 fn fresh(of: &str) -> String {
@@ -11713,8 +11751,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// otherwise read their layers, which are gone with them. A module that
     /// cannot list its regions leaves the record as it is.
     fn drop_regions_gone(&self, id: &MachineId) {
-        let listed: BTreeSet<RegionName> = match self.parts.memory.regions() {
-            Ok(Some(listed)) => listed.into_iter().map(|(name, _)| name).collect(),
+        let listed: BTreeMap<RegionName, MemoryLayerName> = match self.parts.memory.regions() {
+            Ok(Some(listed)) => listed.into_iter().collect(),
             Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
@@ -11725,12 +11763,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(machine) = held.0.get_mut(id) else {
             return;
         };
-        machine.regions.retain(|region| {
-            let there = listed.contains(&region.name);
-            if !there {
+        machine.regions.retain(|region| match listed.get(&region.name) {
+            None => {
                 tracing::warn!(%id, region = %region.name, "a region held for the machine is no longer the host module's, as after the host started again: it is dropped from the record");
+                false
             }
-            there
+            Some(own) if !its_own(id, region, own) => {
+                tracing::warn!(%id, region = %region.name, "a region recorded for the machine is another machine's now, as after the host module was loaded anew: it is dropped from the record, and nothing of it is removed for this machine");
+                false
+            }
+            Some(_) => true,
         });
     }
 
