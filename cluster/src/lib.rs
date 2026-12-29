@@ -471,21 +471,22 @@ impl Cluster {
         &self.common.controls
     }
 
-    /// The nodes of the cluster as this node's raft has them, voters and
-    /// learners, by their ids: a control node is among them whether or not
-    /// this node's configuration names it. None on a node with no raft.
-    pub fn in_membership(&self) -> std::collections::BTreeSet<u64> {
+    /// The control nodes of the cluster as this node's raft has them: its
+    /// voters, by their ids ([`raft::voters`]). A control node is among them
+    /// whether or not this node's configuration names it; a worker or an
+    /// ingress node never is, nor a member that left. None on a node with no
+    /// raft.
+    pub fn voters(&self) -> std::collections::BTreeSet<u64> {
         use openraft::async_runtime::watch::WatchReceiver;
         self.raft
             .as_ref()
             .map(|raft| {
-                raft.metrics()
-                    .borrow_watched()
-                    .membership_config
-                    .membership()
-                    .nodes()
-                    .map(|(id, _)| *id)
-                    .collect()
+                raft::voters(
+                    raft.metrics()
+                        .borrow_watched()
+                        .membership_config
+                        .membership(),
+                )
             })
             .unwrap_or_default()
     }

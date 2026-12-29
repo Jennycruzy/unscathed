@@ -366,7 +366,7 @@ fn begins(to: u32, after: Duration) {
 }
 
 /// The control nodes `cluster` judges and names a raise by: those its
-/// configuration names, and every node of its raft membership whose build
+/// configuration names, and every voter of its raft, a control node, whose build
 /// the record keeps as a control node's
 /// ([`virtax_cluster::rules::controls_at_the_raise`]).
 fn controls_of(cluster: &Cluster, state: &State) -> Vec<String> {
@@ -375,7 +375,7 @@ fn controls_of(cluster: &Cluster, state: &State) -> Vec<String> {
         .iter()
         .map(|control| control.name.to_string())
         .collect();
-    virtax_cluster::rules::controls_at_the_raise(state, &configured, &cluster.in_membership())
+    virtax_cluster::rules::controls_at_the_raise(state, &configured, &cluster.voters())
 }
 
 /// When `cluster`, leading, raises the rules: the newest rules every node can

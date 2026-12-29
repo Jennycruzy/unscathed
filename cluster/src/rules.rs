@@ -305,19 +305,19 @@ fn left(state: &State, controls: &[String], node: &String) -> bool {
 
 /// The control nodes a leader judges and names a raise by: those its
 /// configuration names, `configured`, and every node whose build the record
-/// keeps as a control node's and that is in the cluster's raft membership,
-/// `in_membership` (the nodes' ids, [`crate::raft::id`]). A control node one
+/// keeps as a control node's and that is a voter of the cluster's raft,
+/// `voters` (their ids, [`crate::raft::voters`]). A control node one
 /// configuration names before another's does, and which runs, is so never
 /// taken for a build left behind: its build is counted, and kept.
 pub fn controls_at_the_raise(
     state: &State,
     configured: &[String],
-    in_membership: &std::collections::BTreeSet<u64>,
+    voters: &std::collections::BTreeSet<u64>,
 ) -> Vec<String> {
     let mut controls = configured.to_vec();
     for known in state.table::<ControlBuilds>().in_order() {
         let id = crate::raft::id(&crate::NodeName::from(known.node.clone()));
-        if in_membership.contains(&id) && !controls.contains(&known.node) {
+        if voters.contains(&id) && !controls.contains(&known.node) {
             controls.push(known.node.clone());
         }
     }
