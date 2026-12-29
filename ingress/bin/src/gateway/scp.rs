@@ -54,11 +54,14 @@ enum Direction {
     From,
 }
 
-pub fn parse(command: &str) -> Option<Scp> {
-    let words = shell_words(command)?;
+/// The scp a command line asks for, its words read as the shell would read
+/// them, each a word of bytes: a path is the client's bytes, UTF-8 or not;
+/// only `scp` and its flags are words of ASCII.
+pub fn parse(command: impl AsRef<[u8]>) -> Option<Scp> {
+    let words = shell_words(command.as_ref())?;
     let (program, rest) = words.split_first()?;
-    let name = program.rsplit('/').next()?;
-    if name != "scp" {
+    let name = program.rsplit(|byte| *byte == b'/').next()?;
+    if name != b"scp" {
         return None;
     }
     let mut direction = None;
@@ -68,19 +71,19 @@ pub fn parse(command: &str) -> Option<Scp> {
     let mut paths = Vec::new();
     let mut words = rest.iter();
     while let Some(word) = words.next() {
-        match word.strip_prefix('-') {
-            Some("-") => {
+        match word.strip_prefix(b"-") {
+            Some(b"-") => {
                 paths.extend(words.by_ref().map(|path| in_machine(path)));
             }
             Some(flags) if !flags.is_empty() => {
-                for flag in flags.chars() {
+                for flag in flags {
                     match flag {
-                        't' => direction = Some(Direction::To),
-                        'f' => direction = Some(Direction::From),
-                        'r' => recursive = Recursive::Yes,
-                        'p' => times = Times::Kept,
-                        'd' => must_be = Target::Directory,
-                        'v' => {}
+                        b't' => direction = Some(Direction::To),
+                        b'f' => direction = Some(Direction::From),
+                        b'r' => recursive = Recursive::Yes,
+                        b'p' => times = Times::Kept,
+                        b'd' => must_be = Target::Directory,
+                        b'v' => {}
                         _ => return None,
                     }
                 }
@@ -106,55 +109,59 @@ pub fn parse(command: &str) -> Option<Scp> {
     }
 }
 
-fn in_machine(word: &str) -> FilePath {
+fn in_machine(word: &[u8]) -> FilePath {
     match word {
-        "~" => b".".to_vec(),
-        _ => word.strip_prefix("~/").unwrap_or(word).as_bytes().to_vec(),
+        b"~" => b".".to_vec(),
+        _ => word.strip_prefix(b"~/").unwrap_or(word).to_vec(),
     }
 }
 
-fn shell_words(command: &str) -> Option<Vec<String>> {
+/// `command`'s words as a shell reads them, quotes and escapes taken away;
+/// none when it asks the shell for more than words (a pipe, a substitution,
+/// a glob). What is no ASCII is a byte of its word as it came.
+fn shell_words(command: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut words = Vec::new();
-    let mut word: Option<String> = None;
-    let mut chars = command.chars();
-    while let Some(next) = chars.next() {
+    let mut word: Option<Vec<u8>> = None;
+    let mut bytes = command.iter().copied();
+    while let Some(next) = bytes.next() {
         match next {
-            ' ' | '\t' | '\n' => words.extend(word.take()),
-            '\'' => {
-                let quoted = word.get_or_insert_with(String::new);
+            b' ' | b'\t' | b'\n' => words.extend(word.take()),
+            b'\'' => {
+                let quoted = word.get_or_insert_with(Vec::new);
                 loop {
-                    match chars.next()? {
-                        '\'' => break,
+                    match bytes.next()? {
+                        b'\'' => break,
                         other => quoted.push(other),
                     }
                 }
             }
-            '"' => {
-                let quoted = word.get_or_insert_with(String::new);
+            b'"' => {
+                let quoted = word.get_or_insert_with(Vec::new);
                 loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => match chars.next()? {
-                            escaped @ ('"' | '\\' | '$' | '`') => quoted.push(escaped),
-                            '\n' => {}
+                    match bytes.next()? {
+                        b'"' => break,
+                        b'\\' => match bytes.next()? {
+                            escaped @ (b'"' | b'\\' | b'$' | b'`') => quoted.push(escaped),
+                            b'\n' => {}
                             other => {
-                                quoted.push('\\');
+                                quoted.push(b'\\');
                                 quoted.push(other);
                             }
                         },
-                        '$' | '`' => return None,
+                        b'$' | b'`' => return None,
                         other => quoted.push(other),
                     }
                 }
             }
-            '\\' => match chars.next()? {
-                '\n' => {}
-                escaped => word.get_or_insert_with(String::new).push(escaped),
+            b'\\' => match bytes.next()? {
+                b'\n' => {}
+                escaped => word.get_or_insert_with(Vec::new).push(escaped),
             },
-            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | '{' => {
+            b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'$' | b'`' | b'*' | b'?' | b'['
+            | b'{' => {
                 return None;
             }
-            other => word.get_or_insert_with(String::new).push(other),
+            other => word.get_or_insert_with(Vec::new).push(other),
         }
     }
     words.extend(word);
@@ -847,6 +854,57 @@ mod tests {
         assert_eq!(parse("scp -t"), None);
         assert_eq!(parse("ls -t a"), None);
         assert_eq!(parse("scp -x -t a"), None);
+    }
+
+    #[tokio::test]
+    async fn paths_that_are_not_utf8_are_taken_as_their_bytes_both_ways() {
+        use std::os::unix::ffi::OsStrExt;
+        let named = |bytes: &[u8]| std::ffi::OsStr::from_bytes(bytes).to_owned();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(named(b"caf\xe8"))).unwrap();
+        std::fs::create_dir(root.path().join(named(b"caf\xe9"))).unwrap();
+        std::fs::write(root.path().join(named(b"caf\xe9/f\xff")), b"theirs").unwrap();
+
+        let files = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse(b"scp -t /caf\xe8").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&files, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        for sent in [&b""[..], b"C0644 4 a.txt\n", b"mine\0"] {
+            writes.write_all(sent).await.unwrap();
+            reads.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [0], "after {sent:?}");
+        }
+        writes.shutdown().await.unwrap();
+        assert_eq!(serving.await.unwrap(), 0);
+        assert_eq!(
+            std::fs::read(root.path().join(named(b"caf\xe8/a.txt"))).unwrap(),
+            b"mine",
+            "written into its own directory"
+        );
+
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse(b"scp -f '/caf\xe9/f\xff'").unwrap();
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let (mut reads, mut writes) = tokio::io::split(client);
+        writes.write_all(&[0]).await.unwrap();
+        let mut reads = BufReader::new(&mut reads);
+        let mut line = Vec::new();
+        reads.read_until(b'\n', &mut line).await.unwrap();
+        assert!(line.ends_with(b" 6 f\xff\n"), "the record: {line:?}");
+        writes.write_all(&[0]).await.unwrap();
+        let mut sent = [0u8; 7];
+        reads.read_exact(&mut sent).await.unwrap();
+        assert_eq!(&sent, b"theirs\0");
+        writes.write_all(&[0]).await.unwrap();
+        writes.shutdown().await.unwrap();
+        assert_eq!(serving.await.unwrap(), 0);
     }
 
     #[tokio::test]
