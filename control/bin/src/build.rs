@@ -423,6 +423,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
     let after = Duration::from_secs(api.cluster.common().raise_after.0);
     let mut said: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said_phantoms: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut said_borrowed: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -454,6 +455,14 @@ pub async fn raise(api: Api, stop: CancellationToken) {
                 Err(status) => tracing::warn!(%status, to, "a new cluster is not raised yet"),
             }
             continue;
+        }
+        match leading {
+            true => crate::borrowed::say(
+                &mut said_borrowed,
+                &crate::borrowed::borrowed(&state),
+                Instant::now(),
+            ),
+            false => said_borrowed.clear(),
         }
         let to = leading
             .then(|| virtax_cluster::rules::raisable(&state, &controls))
