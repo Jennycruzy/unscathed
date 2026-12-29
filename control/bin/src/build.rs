@@ -365,6 +365,19 @@ fn begins(to: u32, after: Duration) {
     );
 }
 
+/// The control nodes `cluster` judges and names a raise by: those its
+/// configuration names, and every voter of its raft, a control node, whose build
+/// the record keeps as a control node's
+/// ([`virtax_cluster::rules::controls_at_the_raise`]).
+fn controls_of(cluster: &Cluster, state: &State) -> Vec<String> {
+    let configured: Vec<String> = cluster
+        .controls()
+        .iter()
+        .map(|control| control.name.to_string())
+        .collect();
+    virtax_cluster::rules::controls_at_the_raise(state, &configured, &cluster.voters())
+}
+
 /// When `cluster`, leading, raises the rules: the newest rules every node can
 /// apply, and the time its watch `raise` says, which this starts when it
 /// watches nothing for them yet. Nothing when it does not lead, or when no
@@ -374,11 +387,7 @@ pub fn due_here(cluster: &Cluster, raise: &Watch) -> Option<(u32, SystemTime)> {
         return None;
     }
     let state = cluster.repository().merged();
-    let controls: Vec<String> = cluster
-        .controls()
-        .iter()
-        .map(|control| control.name.to_string())
-        .collect();
+    let controls = controls_of(cluster, &state);
     let to = virtax_cluster::rules::raisable(&state, &controls);
     let to = raise_to(&state, to, &holders_of(cluster, &state))?;
     let heard = heard_within(Duration::from_secs(cluster.common().dead_after.0));
@@ -422,12 +431,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         let read = Instant::now();
         let leading = api.cluster.is_leader();
         let state = api.state();
-        let controls: Vec<String> = api
-            .cluster
-            .controls()
-            .iter()
-            .map(|control| control.name.to_string())
-            .collect();
+        let controls = controls_of(&api.cluster, &state);
         if leading && virtax_cluster::rules::founding(&state) {
             let to = virtax_cluster::APPLIES.to;
             let judged = api.judged_at_the_raise(&state, to);
