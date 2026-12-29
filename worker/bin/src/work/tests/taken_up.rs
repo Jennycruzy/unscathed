@@ -357,6 +357,12 @@ fn module_with(regions: &[(&str, &[&str], &str)]) -> FakeMemory {
                 RegionName::from(*name),
                 (under, MemoryLayerName::from(*own)),
             );
+            // Made for the memory of the machine its own layer is named for.
+            let machine = own.split_once('.').map_or("m", |(machine, _)| machine);
+            module.mapped.insert(
+                RegionName::from(*name),
+                super::super::memory_name(&MachineId::from(machine)),
+            );
         }
     }
     memory
@@ -644,10 +650,18 @@ async fn took_after_the_module_named_another_machine_s_region(took: Took) {
         let mut module = memory.0.lock().unwrap();
         let mine = module.regions.remove(&recorded_name).expect("m's region");
         module.regions.insert(RegionName::from("region-9"), mine);
+        module.mapped.insert(
+            RegionName::from("region-9"),
+            super::super::memory_name(&MachineId::from("m")),
+        );
         module.layers.insert(under_theirs.clone());
         module.regions.insert(
             recorded_name.clone(),
             (vec![under_theirs.clone()], theirs.clone()),
+        );
+        module.mapped.insert(
+            recorded_name.clone(),
+            super::super::memory_name(&MachineId::from("other")),
         );
     }
     let second = start(

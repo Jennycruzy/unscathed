@@ -966,7 +966,7 @@ impl Memory for FakeMemory {
         Ok(holds)
     }
 
-    fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
+    fn regions(&self) -> anyhow::Result<Option<Vec<crate::memory::Listed>>> {
         let module = self.0.lock().unwrap();
         match module.listing {
             Listing::Lists => {}
@@ -979,7 +979,11 @@ impl Memory for FakeMemory {
             module
                 .regions
                 .iter()
-                .map(|(region, (_, own))| (region.clone(), own.clone()))
+                .map(|(region, (_, own))| crate::memory::Listed {
+                    name: region.clone(),
+                    own: own.clone(),
+                    memory: module.mapped.get(region).cloned(),
+                })
                 .collect(),
         ))
     }

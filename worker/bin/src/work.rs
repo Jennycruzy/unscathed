@@ -676,7 +676,10 @@ impl Held {
             return false;
         }
         let listed = match memory.regions() {
-            Ok(Some(listed)) => listed.into_iter().collect::<BTreeMap<_, _>>(),
+            Ok(Some(listed)) => listed
+                .into_iter()
+                .map(|listed| (listed.name.clone(), listed))
+                .collect::<BTreeMap<_, _>>(),
             Ok(None) => {
                 tracing::warn!(
                     "the host module cannot list its regions: the regions held are taken up as recorded and marked unsure, so that the next move of each machine sends its whole memory; a move through its rounds could otherwise miss pages a hold cut before it was kept left in a layer the record does not name"
@@ -715,7 +718,7 @@ impl Held {
                 Some(_) => true,
             });
             for region in &mut machine.regions {
-                let Some(own) = listed.get(&region.name) else {
+                let Some(own) = listed.get(&region.name).map(|listed| &listed.own) else {
                     continue;
                 };
                 if *own == region.own {
@@ -3622,26 +3625,14 @@ pub(crate) fn cannot_run_there(status: &tonic::Status) -> Option<String> {
     .map(|refused| refused.why)
 }
 
-/// Whether `own`, the own layer the host module has for `region`, is one this
-/// worker made for machine `id`: the one its record names, or one named for
-/// the machine as [`fresh`] names every own layer it makes for it (a freeze
-/// cut before it was recorded leaves the module one of those). Layer names
-/// are never given twice in a cluster, so a region the module made for
-/// another machine has an own layer of that machine's.
-fn its_own(id: &MachineId, region: &HeldRegion, own: &MemoryLayerName) -> bool {
-    *own == region.own || named_for(id, own)
-}
-
-/// Whether `layer` has the name [`fresh`] gives a layer made for `id`.
-fn named_for(id: &MachineId, layer: &MemoryLayerName) -> bool {
-    layer
-        .0
-        .as_str()
-        .strip_prefix(id.0.as_str())
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(|stamp| {
-            !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+/// Whether the region the host module lists as `listed` is the one this
+/// worker recorded as `region` for machine `id`: its own layer is the one
+/// recorded, or it lies in the machine's memory (a freeze cut before it was
+/// recorded leaves the module a fresh own layer in that memory). A region the
+/// module made for another machine lies in that machine's memory, under an
+/// own layer of that machine's.
+fn its_own(id: &MachineId, region: &HeldRegion, listed: &crate::memory::Listed) -> bool {
+    listed.own == region.own || listed.memory.as_deref() == Some(memory_name(id).as_str())
 }
 
 fn fresh(of: &str) -> String {
@@ -11751,8 +11742,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// otherwise read their layers, which are gone with them. A module that
     /// cannot list its regions leaves the record as it is.
     fn drop_regions_gone(&self, id: &MachineId) {
-        let listed: BTreeMap<RegionName, MemoryLayerName> = match self.parts.memory.regions() {
-            Ok(Some(listed)) => listed.into_iter().collect(),
+        let listed: BTreeMap<RegionName, crate::memory::Listed> = match self.parts.memory.regions()
+        {
+            Ok(Some(listed)) => listed
+                .into_iter()
+                .map(|listed| (listed.name.clone(), listed))
+                .collect(),
             Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
