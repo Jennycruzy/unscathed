@@ -135,12 +135,15 @@ impl Arrived {
 }
 
 impl Until {
-    fn called_off_by(&self) -> Option<Doing> {
+    /// Whether a call-off of `doing` ends this wait: what it waits for,
+    /// and for running also the run of a machine whose vmm ended by a fault
+    /// before the wait saw it running.
+    fn called_off_by(&self, doing: Doing) -> bool {
         match self {
-            Self::Moved { .. } => Some(Doing::Move),
-            Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
-            Self::Phase(Phase::Running) => Some(Doing::Start),
-            Self::Phase(_) => None,
+            Self::Moved { .. } => doing == Doing::Move,
+            Self::Phase(Phase::Hibernated) => doing == Doing::Hibernation,
+            Self::Phase(Phase::Running) => matches!(doing, Doing::Start | Doing::Run),
+            Self::Phase(_) => false,
         }
     }
 }
@@ -312,7 +315,7 @@ impl Following {
                 }
             } else {
                 if let Some(off) = &machine.called_off
-                    && until.called_off_by() == Some(off.doing)
+                    && until.called_off_by(off.doing)
                 {
                     return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
                 }
@@ -337,9 +340,7 @@ impl Following {
                 // Only a call-off of what the wait is for ends it, as a read
                 // judges it; one of another operation of the machine makes
                 // the wait read the machine again.
-                (Next::CalledOff(doing, off), Until::Phase(_))
-                    if until.called_off_by() == Some(doing) =>
-                {
+                (Next::CalledOff(doing, off), Until::Phase(_)) if until.called_off_by(doing) => {
                     return Err(off);
                 }
                 (Next::CalledOff(..), _) => seen.current = true,

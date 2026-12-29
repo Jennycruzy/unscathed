@@ -26,7 +26,10 @@ struct Fake {
     to: model::Phase,
     off: c::machine_called_off::Doing,
     arrives: bool,
+    /// What the machine is wanted, once the call-off is told.
+    then_wanted: Option<model::Phase>,
     there: Arc<AtomicBool>,
+    told: Arc<AtomicBool>,
 }
 
 impl Fake {
@@ -54,11 +57,15 @@ impl m::machine_server::Machine for Fake {
             true => self.to,
             false => self.from,
         };
+        let wanted = match (self.told.load(Ordering::SeqCst), self.then_wanted) {
+            (true, Some(then)) => then,
+            _ => self.to,
+        };
         Ok(Response::new(Placed {
             id: request.into_inner().machine,
             name: "web".to_owned(),
             phase: phase.into(),
-            wanted: self.to.into(),
+            wanted: wanted.into(),
             shape: Some(model::Shape {
                 cpus: 1,
                 memory: 1 << 30,
@@ -80,6 +87,7 @@ impl c::cluster_server::Cluster for Fake {
         let (send, events) = mpsc::channel(8);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
+            fake.told.store(true, Ordering::SeqCst);
             let _ = send
                 .send(Ok(c::Event {
                     at: 1,
@@ -149,7 +157,9 @@ async fn a_stop_waited_for_is_not_ended_by_a_move_called_off() {
         to: model::Phase::Stopped,
         off: c::machine_called_off::Doing::Move,
         arrives: true,
+        then_wanted: None,
         there: Arc::default(),
+        told: Arc::default(),
     };
     let out = waited(1, fake, &["machine", "stop", "m-1", "--wait"]).await;
     assert_eq!(
@@ -167,10 +177,41 @@ async fn a_start_waited_for_is_ended_by_its_own_call_off() {
         to: model::Phase::Running,
         off: c::machine_called_off::Doing::Start,
         arrives: false,
+        then_wanted: None,
         there: Arc::default(),
+        told: Arc::default(),
     };
     let out = waited(2, fake, &["machine", "start", "m-1", "--wait"]).await;
     assert_eq!(out.status.code(), Some(4));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("error: the operation was called off"),
+        "{said}"
+    );
+    assert!(said.contains("called off on purpose"), "{said}");
+}
+
+/// A start waited for ends when the machine's vmm ended by a fault before
+/// the wait saw it running: the run is called off, the machine wanted
+/// stopped, and the wait says so rather than waiting for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_waited_for_is_ended_by_a_run_called_off() {
+    let fake = Fake {
+        from: model::Phase::Stopped,
+        to: model::Phase::Running,
+        off: c::machine_called_off::Doing::Run,
+        arrives: false,
+        then_wanted: Some(model::Phase::Stopped),
+        there: Arc::default(),
+        told: Arc::default(),
+    };
+    let out = waited(3, fake, &["machine", "start", "m-1", "--wait"]).await;
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
         said.contains("error: the operation was called off"),
