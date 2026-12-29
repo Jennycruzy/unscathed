@@ -8557,6 +8557,39 @@ fn an_open_refused_whose_removal_fails_puts_the_copy_back() {
     let _ = engine.stop();
 }
 
+/// The same refused open over a disk slow to keep what is fetched, its
+/// removal of what it made failing too: nothing the open fetched lands in
+/// this worker's copy once it is put back.
+#[test]
+fn an_open_refused_whose_removal_fails_keeps_nothing_in_the_copy_put_back() {
+    let place = Place::small();
+    let (_, lost, _) = written_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let copy = layers.join("v-0");
+    std::fs::create_dir_all(&copy).expect("a copy made");
+    std::fs::write(copy.join("mine"), b"this worker's").expect("the copy's file");
+    virtax_storage::engine::keeps_slowly(&layers, Some(Duration::from_millis(300)));
+    virtax_storage::engine::removals_fail_under(&layers, true);
+    let engine = place.worker("worker-0");
+    engine.asking_again_at_most(Duration::from_secs(1));
+    let warmed = engine.warm(&VolumeName::from("v"));
+    thread::sleep(Duration::from_millis(900));
+    virtax_storage::engine::keeps_slowly(&layers, None);
+    virtax_storage::engine::removals_fail_under(&layers, false);
+    match warmed {
+        Err(EngineError::Unplaced { layer, .. }) => assert_eq!(layer, LayerName::from("v-0")),
+        Ok(_) => panic!("the layer was opened"),
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+    assert_eq!(
+        held_in(&copy),
+        vec![("mine".to_owned(), 13)],
+        "the copy as it was, nothing the open fetched kept in it"
+    );
+    let _ = engine.stop();
+}
+
 /// What a layer's dir on this worker holds: each file's name and length.
 fn held_in(dir: &std::path::Path) -> Vec<(String, u64)> {
     let mut held: Vec<(String, u64)> = std::fs::read_dir(dir)

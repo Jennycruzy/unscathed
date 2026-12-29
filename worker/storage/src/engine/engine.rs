@@ -1560,8 +1560,13 @@ impl Engine {
         if dir.try_exists().unwrap_or(true) {
             let aside = self.shared.layers_root.join(super::room::DROPPED);
             static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // Named apart from any earlier program's leftovers too, which a
+            // start that could not delete them leaves under the same dir.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
             let away = aside.join(format!(
-                "left-{}-{}",
+                "left-{}-{nanos:x}-{}",
                 LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 escaped(name.as_str())
             ));
@@ -2317,7 +2322,7 @@ impl Engine {
                                     // again while the pool's patience lasts (a
                                     // store may hide what it has a while), the
                                     // copy put back as it was meanwhile.
-                                    layer.store.fetches_ended();
+                                    layer.store.close();
                                     let removed = remove_layer_dir(&layer);
                                     self.back_after_an_open(name, removed, &held)?;
                                     return Err(EngineError::LogNotWhole {
@@ -2340,7 +2345,7 @@ impl Engine {
                                         Ok(kept) => kept,
                                         Err(error) => {
                                             tracing::error!(layer = %name, %error, "the parts of this worker's copy of a frozen layer past where the pool's read ended could not be kept safe: the copy is put back as it was, and the layer is not opened");
-                                            layer.store.fetches_ended();
+                                            layer.store.close();
                                             // The copy is put back whether the
                                             // removal went or not: never left held.
                                             let removed = remove_layer_dir(&layer);
@@ -3078,7 +3083,7 @@ impl Engine {
         ) {
             Ok(replayed) => replayed,
             Err(error) => {
-                store.fetches_ended();
+                store.close();
                 return Err(error.into());
             }
         };
@@ -3096,7 +3101,7 @@ impl Engine {
             match phase {
                 Phase::Live => {
                     tracing::error!(layer = %name, end = replayed.end, %why, "the log of a live layer does not read back whole from the pool: it is not opened, and nothing of it is written over");
-                    store.fetches_ended();
+                    store.close();
                     // The dir this open made holds nothing of the layer's own,
                     // only what it fetched from the pool: it goes, so that a
                     // later open reads the pool again and never takes it for
@@ -3146,13 +3151,13 @@ impl Engine {
         // kept or let go first, so that nothing writes in its dir once the
         // caller removes it.
         if let Err(refused) = refuse_unplaced(name, &layer) {
-            layer.store.fetches_ended();
+            layer.store.close();
             return Err(refused);
         }
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         if let Err(failed) = layer.store.taken() {
-            layer.store.fetches_ended();
+            layer.store.close();
             return Err(failed.into());
         }
         Ok(layer)
@@ -3306,7 +3311,7 @@ impl Engine {
             // what the open made succeeded, and the removal's failure is said
             // before the putting back's.
             (Ok(layer), Some(_), held) if opened_from_pool => {
-                layer.store.fetches_ended();
+                layer.store.close();
                 let removed = remove_layer_dir(layer);
                 match held {
                     Some(held) => self.back_after_an_open(name, removed, &held)?,
