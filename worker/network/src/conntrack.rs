@@ -50,12 +50,13 @@ struct Tracked {
 /// as gone.
 pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
     let mut link = Ctnetlink::open()?;
-    let tracked = link.dump().map_err(read_failed)?;
+    // Only what is taken is kept as the record is read: never the whole
+    // table, under the network's lock.
+    let tracked = link
+        .dump(|connection| of(connection.source) || of(connection.destination))
+        .map_err(read_failed)?;
     let mut forgotten = 0;
-    for connection in tracked
-        .iter()
-        .filter(|connection| of(connection.source) || of(connection.destination))
-    {
+    for connection in &tracked {
         match link.delete(connection) {
             Ok(()) => forgotten += 1,
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => forgotten += 1,
@@ -77,7 +78,7 @@ pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
 /// kernel tracks, for tests to look at.
 #[cfg(test)]
 pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
-    let tracked = Ctnetlink::open()?.dump().map_err(read_failed)?;
+    let tracked = Ctnetlink::open()?.dump(|_| true).map_err(read_failed)?;
     Ok(tracked
         .into_iter()
         .map(|connection| (connection.source, connection.destination))
@@ -88,7 +89,7 @@ pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
 /// one without ctnetlink (nf_conntrack_netlink) refuses every request to it
 /// as invalid, as nfnetlink does for a subsystem it does not have.
 pub(crate) fn answers() -> bool {
-    Ctnetlink::open().is_ok_and(|mut link| link.dump().is_ok())
+    Ctnetlink::open().is_ok_and(|mut link| link.dump(|_| false).is_ok())
 }
 
 /// The module by which the host's kernel answers its connection tracking.
@@ -145,7 +146,7 @@ impl Ctnetlink {
     }
 
     /// Every connection tracked for IPv4.
-    fn dump(&mut self) -> io::Result<Vec<Tracked>> {
+    fn dump(&mut self, taken: impl Fn(&Tracked) -> bool) -> io::Result<Vec<Tracked>> {
         let sequence = self.request(IPCTNL_MSG_CT_GET, NLM_F_DUMP, &[])?;
         let mut tracked = Vec::new();
         loop {
@@ -161,7 +162,9 @@ impl Ctnetlink {
                         code => return Err(io::Error::from_raw_os_error(code)),
                     },
                     _ if kind == (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW => {
-                        if let Some(connection) = body.get(NFGENMSG..).and_then(tracked_of) {
+                        if let Some(connection) = body.get(NFGENMSG..).and_then(tracked_of)
+                            && taken(&connection)
+                        {
                             tracked.push(connection);
                         }
                     }

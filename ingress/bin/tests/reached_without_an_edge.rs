@@ -135,6 +135,7 @@ fn worker_settings(pins: PathBuf) -> Settings {
 
 fn worker_routes() -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![NetRoute {
             scope: Scope::Cluster,
             address: MACHINE,

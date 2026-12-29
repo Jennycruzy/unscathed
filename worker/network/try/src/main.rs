@@ -232,6 +232,7 @@ fn egress(leave: &Leave) -> anyhow::Result<Egress> {
 
 fn routes(host: &Host) -> anyhow::Result<Routes> {
     Ok(Routes {
+        held: Vec::new(),
         nets: host
             .nets
             .iter()

@@ -641,6 +641,7 @@ fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
 
 fn routes(first: &TapName) -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![
             NetRoute {
                 scope: crate::Scope::Cluster,
@@ -6409,5 +6410,37 @@ fn an_address_another_machine_has_after_a_restart_takes_the_hosts_tracking_with_
             !tracks(address),
             "machine-a's tracking goes once machine-b has its address, across the restart"
         );
+    });
+}
+
+/// The start's sweep of the host's tracking spares every address a machine
+/// of the cluster holds, routed or not (a hibernated machine is routed
+/// nowhere), and takes one that no machine holds.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_start_s_sweep_spares_what_a_machine_holds_and_takes_what_none_does() {
+    if cannot_track() {
+        return;
+    }
+    isolated("tracking-sweep", |settings| {
+        let asleep = Ipv4Addr::new(10, 0, 5, 8);
+        let nobody_s = Ipv4Addr::new(10, 0, 5, 9);
+        let lo = system::index("lo").expect("lo");
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        for address in [asleep, nobody_s] {
+            netlink.add_address(lo, address).expect("an address here");
+        }
+        let mut network = Network::open(settings).expect("the network opens");
+        tracked_from(asleep, Ipv4Addr::LOCALHOST);
+        tracked_from(nobody_s, Ipv4Addr::LOCALHOST);
+        network.may_sweep();
+        network
+            .apply(&Routes {
+                held: vec![asleep],
+                ..routes_with_no_nets()
+            })
+            .expect("applied");
+        assert!(tracks(asleep), "a hibernated machine keeps its tracking");
+        assert!(!tracks(nobody_s), "an address no machine holds is swept");
     });
 }

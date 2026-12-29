@@ -240,6 +240,7 @@ fn net(address: Ipv4Addr, place: Place) -> NetRoute {
 
 fn worker_routes() -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![
             net(
                 MACHINE,
@@ -285,6 +286,7 @@ fn public(port: u16) -> PublicRoute {
 
 fn ingress_routes(ports: &[u16]) -> Routes {
     Routes {
+        held: Vec::new(),
         nets: vec![
             net(MACHINE, Place::On { worker: WORKER }),
             net(OTHER, Place::On { worker: WORKER }),

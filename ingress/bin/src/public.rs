@@ -291,7 +291,15 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             })
         })
         .collect();
+    // Every address a machine of the view holds, routed or not.
+    let held = view
+        .machines
+        .iter()
+        .flat_map(|machine| machine.nets.iter())
+        .filter_map(|net| v4(net.address?))
+        .collect();
     Routes {
+        held,
         nets,
         hosts,
         services: Vec::new(),

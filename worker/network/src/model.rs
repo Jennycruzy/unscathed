@@ -204,6 +204,11 @@ pub struct Routes {
     /// Every connected network of the cluster, whether or not a net of it
     /// is here.
     pub connected: Vec<ConnectedRoute>,
+    /// Every address a machine of the cluster holds, whatever its phase or
+    /// scope, routed or not (a hibernated or stopped machine has no route):
+    /// the start's sweep of the host's tracking spares them, so that a
+    /// worker's restart takes no machine's connections.
+    pub held: Vec<Ipv4Addr>,
 }
 
 impl Routes {
@@ -225,6 +230,7 @@ impl Routes {
             && self.replies == other.replies
             && self.public == other.public
             && self.connected == other.connected
+            && self.held == other.held
     }
 }
 

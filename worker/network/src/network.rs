@@ -1709,7 +1709,7 @@ impl Network {
             .chain(routes.services.iter().copied())
             .map(|address| (address.octets(), 1))
             .collect();
-        self.forget_the_hosts_tracking(&routes.nets, &mut nets);
+        self.forget_the_hosts_tracking(&routes.nets, &routes.held, &mut nets);
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
         let own: Vec<NetRoute> = routes
             .nets
@@ -2068,6 +2068,7 @@ impl Network {
     fn forget_the_hosts_tracking(
         &mut self,
         routes: &[NetRoute],
+        held: &[Ipv4Addr],
         nets: &mut HashMap<Address, maps::Net>,
     ) {
         let owned: HashMap<Ipv4Addr, &str> = routes
@@ -2091,12 +2092,21 @@ impl Network {
         let block = self.settings.addresses;
         let gateway = self.settings.gateway;
         let to_forget = &self.tracking_to_forget;
+        // The sweep spares every address a machine of the cluster holds, in
+        // any scope and phase: a hibernated machine's connections live
+        // through a worker's restart, and a connected network's machine in
+        // the block is a machine as any other.
+        let spared: BTreeSet<Ipv4Addr> = routes
+            .iter()
+            .map(|net| net.address)
+            .chain(held.iter().copied())
+            .collect();
         let forgotten = crate::conntrack::forget(|address| {
             to_forget.contains(&address)
                 || (sweep
                     && block.contains(address)
                     && address != gateway
-                    && !owned.contains_key(&address))
+                    && !spared.contains(&address))
         });
         match forgotten {
             Ok(forgotten) => {
