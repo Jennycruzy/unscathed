@@ -1548,3 +1548,125 @@ async fn a_wake_from_a_point_with_two_own_regions_at_one_place_makes_the_newer_a
     assert!(!older_made, "the older region of the place is not made");
     worker.end().await;
 }
+
+/// What makes "made last" the run that went on, pinned: a record that holds a
+/// borrowed region R first, lying on another machine's layer, and the
+/// machine's own N after it, at one place, as a release before 2966's mend
+/// could leave it. Each hold freezes R before N, so N's newest layer is
+/// stamped later at every freeze; after two captures and a hibernation the
+/// wake makes N's place from N, never from R.
+#[tokio::test]
+async fn a_borrowed_region_recorded_first_is_frozen_first_and_the_wake_makes_the_machine_s_own() {
+    let machine = "pinned-order";
+    let mut worker = Restartable::new().await;
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    worker.stop().await;
+    let theirs = MemoryLayerName::from("other.18ed");
+    let borrowed = RegionName::from("region-b");
+    let size = {
+        let mut module = worker.memory.0.lock().unwrap();
+        module.layers.insert(theirs.clone());
+        module.regions.insert(
+            borrowed.clone(),
+            (
+                vec![theirs.clone()],
+                MemoryLayerName::from(format!("{machine}.1")),
+            ),
+        );
+        module.mapped.insert(
+            borrowed.clone(),
+            crate::work::memory_name(&MachineId::from(machine)),
+        );
+        64 * MIB
+    };
+    let path = worker.directory.path().join("held.json");
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let regions = held[machine]["regions"].as_array_mut().expect("regions");
+    regions.insert(
+        0,
+        serde_json::json!({
+            "name": borrowed.0,
+            "at": 0,
+            "size": size,
+            "under": [theirs.0],
+            "own": format!("{machine}.1"),
+        }),
+    );
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
+    worker.start();
+    for point in ["p1", "p2"] {
+        want(
+            &worker.local,
+            Want::Capture {
+                machine: machine.into(),
+                point: point.into(),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while worker
+                .local
+                .state()
+                .points
+                .get(&PointId::from(point))
+                .is_none_or(|found| found.taken.is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the capture is taken");
+    }
+    let regions = worker.local.state().points[&PointId::from("p2")]
+        .taken
+        .clone()
+        .expect("taken")
+        .memory;
+    let stamp = |region: &crate::state::Region| {
+        let newest = region.layers.last().expect("a layer");
+        u128::from_str_radix(newest.0.rsplit_once('.').expect("stamped").1, 16).unwrap()
+    };
+    let (on_theirs, own): (Vec<_>, Vec<_>) = regions
+        .iter()
+        .partition(|region| region.layers.contains(&theirs));
+    assert_eq!((on_theirs.len(), own.len()), (1, 1), "{regions:?}");
+    assert!(
+        stamp(own[0]) > stamp(on_theirs[0]),
+        "the region recorded after is frozen after, at every freeze: {regions:?}"
+    );
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Hibernated)).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    eventually("the machine wakes and runs", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let over_theirs = worker
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .values()
+        .any(|(under, _)| under.contains(&theirs));
+    assert!(
+        !over_theirs,
+        "no region is made over the other machine's layer"
+    );
+    worker.end().await;
+}

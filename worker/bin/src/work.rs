@@ -3673,6 +3673,14 @@ fn own_of(layer: &MemoryLayerName) -> Option<(&str, u128)> {
 /// (public 2966's borrowed region), whatever else the point lists. A place
 /// none of whose regions is the machine's own refuses the start. Answers
 /// the regions kept, in their order, and what was left out, said for the log.
+///
+/// Why "made last" is the run that went on: a hold freezes a machine's
+/// regions in the order its record holds them, each given a new own layer
+/// stamped as it is frozen, and the record keeps that order (take_up keeps
+/// it; make pushes a new region after those it holds). A region left beside
+/// the next, or borrowed, came into the record before the region the machine
+/// runs on, so at every freeze after, the region it runs on is frozen later
+/// and its newest layer is stamped later.
 fn one_per_place(
     of: &MachineId,
     regions: Vec<Region>,
@@ -11420,8 +11428,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .get(point)
                         .map_or_else(|| id.clone(), |found| found.of.clone())
                 });
-                let (kept, said) = one_per_place(&of, std::mem::take(&mut taken.memory))
-                    .map_err(|why| anyhow!("{why}"))?;
+                let (kept, said) = match one_per_place(&of, std::mem::take(&mut taken.memory)) {
+                    Ok(kept) => kept,
+                    Err(why) => {
+                        waiting::says(
+                            id,
+                            waiting::Source::Worker,
+                            format!(
+                                "its point {point} cannot be used: part of the memory it lists is another machine's, and none of it is the machine's own there, so it does not start or wake from it; a stop boots it from its disks"
+                            ),
+                        );
+                        bail!("{why}");
+                    }
+                };
                 for said in said {
                     tracing::warn!(%id, %point, "{said}");
                 }
