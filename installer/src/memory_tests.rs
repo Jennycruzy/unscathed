@@ -252,7 +252,7 @@ addresses = ["203.0.113.10"]
 }
 
 #[test]
-fn a_host_of_two_gib_with_put_away_and_no_keep_is_refused_with_its_memory_and_the_keep_it_leaves() {
+fn a_host_of_two_gib_with_put_away_and_no_keep_is_refused_with_its_memory_and_what_it_needs() {
     assert_eq!(
         keep_refused(None, Some(2 * GIB)),
         [
