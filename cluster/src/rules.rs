@@ -247,7 +247,9 @@ pub fn fourteenth_number(rules: u32) -> bool {
 /// that leaves a draining worker with no machine on it and nothing held back
 /// drains it, whatever its kind: a machine carried on elsewhere from a point,
 /// a start or a wake that ends an arrival from it; not the next change that
-/// happens to settle drains.
+/// happens to settle drains. And a start given up ends the arrival it was,
+/// so a draining worker does not wait for someone to start, wake or stop
+/// that machine.
 pub const FIFTEENTH: u32 = 15;
 
 /// Whether `state` applies changes by the fifteenth rules or newer.

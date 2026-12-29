@@ -671,3 +671,49 @@ fn from_the_fifteenth_rules_a_machine_carried_on_elsewhere_from_a_point_drains_t
         );
     }
 }
+
+/// From the fifteenth rules a start given up where a machine arrived ends
+/// its arrival, so the draining worker it came from is drained by the
+/// give-up; below them it still waits, for someone to start, wake or stop the
+/// machine.
+#[test]
+fn from_the_fifteenth_rules_a_start_given_up_ends_the_arrival_a_drain_waits_for() {
+    for (rules, drained) in [(14, false), (15, true)] {
+        let mut state = at(rules);
+        disk(&mut state, "d1");
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        state.update::<Machines, _>(&String::from("m1"), |machine| {
+            machine.on = Some(String::from("w2"));
+            machine.arriving = Some(proto::Arriving {
+                from: String::from("w1"),
+            });
+        });
+        state.update::<Volumes, _>(&String::from("d1"), |volume| {
+            volume.open = Some(String::from("w2"));
+            volume.held = Some(String::from("w2"));
+        });
+        drain(&mut state, "w1");
+        assert_eq!(membership(&state, "w1"), proto::Membership::Draining);
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                doing: proto::Doing::Start as i32,
+                why: String::from("its vmm ended as it started, 5 times in a row"),
+                at: None,
+                point: String::new(),
+            }),
+        ));
+        assert_eq!(held::machine(&state, 0).on, None, "at rules {rules}");
+        assert_eq!(
+            held::machine(&state, 0).arriving.is_none(),
+            drained,
+            "at rules {rules}"
+        );
+        assert_eq!(
+            membership(&state, "w1") == proto::Membership::Drained,
+            drained,
+            "at rules {rules}"
+        );
+    }
+}

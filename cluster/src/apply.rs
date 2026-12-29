@@ -4521,6 +4521,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
         false => HashSet::new(),
     };
     let times = times_called_off(state, &stayed.machine);
+    let fifteenth = crate::rules::fifteenth(state);
     change_machine(state, &id, |machine| {
         if doing == proto::Doing::Move {
             machine.moving = None;
@@ -4538,6 +4539,12 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed, by: &str) -> Appli
             machine.on = None;
             machine.waiting = None;
             machine.gently = None;
+            // From the fifteenth rules a start given up ends the arrival it
+            // was: on no worker, the move can no longer be brought back, and
+            // the worker it came from no longer waits for it.
+            if fifteenth {
+                machine.arriving = None;
+            }
         }
         machine.called_off = Some(proto::LastCalledOff {
             doing: doing.into(),
