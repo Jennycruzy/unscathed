@@ -10,6 +10,7 @@ mod fault_lock;
 mod faults;
 mod flaky;
 mod freeze;
+mod fresh;
 mod given_back;
 mod giving_up;
 mod handing;

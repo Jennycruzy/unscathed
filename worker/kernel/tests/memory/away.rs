@@ -2835,6 +2835,7 @@ pub(crate) fn test_hooks() {
     hook("steer_slot");
     hook("as_loaded_anew");
     hook("failed_batches");
+    hook("zaps");
     hook("hold_listed");
     hook("vmalloc_heap");
     hook("probe_stack");
