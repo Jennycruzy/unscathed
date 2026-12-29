@@ -4033,6 +4033,20 @@ impl Engine {
                 Err(error) => return Err(error),
             }
         }
+        // A live layer lost here (a part of its copy failed a sync and no
+        // longer reads as written) can be frozen nowhere: at its machine's
+        // removal it is given up as it is, as what the pool lacks of it was
+        // lost with it. For anything else it stays refused, and held here.
+        if dropping == DropFor::Removal
+            && let Some(why) = self
+                .disk(volume)
+                .and_then(|disk| disk.chain().live.clone())
+                .and_then(|live| live.lost().map(str::to_owned))
+        {
+            tracing::warn!(%volume, %why, "a volume whose live layer is lost here is dropped for its machine's removal: given up as it is, never frozen");
+            letting.end();
+            return self.give_up_volume(volume);
+        }
         if self
             .disk(volume)
             .and_then(|disk| disk.chain().live.clone())

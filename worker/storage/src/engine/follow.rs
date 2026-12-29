@@ -726,7 +726,8 @@ impl Engine {
 
     /// Gives up a released volume once another worker has it: nothing of its
     /// live layer is pushed or given back from here any more, as the places
-    /// it holds are that worker's now.
+    /// it holds are that worker's now. A volume whose live layer is lost here
+    /// is given up the same way, at its machine's removal.
     /// A volume not warm here is given up already: that is told at once.
     pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         let letting = self.letting_go_of(volume);
@@ -743,6 +744,7 @@ impl Engine {
         let chain = disk.chain();
         if let Some(live) = &chain.live
             && !live.is_released()
+            && live.lost().is_none()
         {
             return Err(EngineError::TakesWrites(volume.clone()));
         }

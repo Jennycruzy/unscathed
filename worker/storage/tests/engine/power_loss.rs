@@ -2486,3 +2486,55 @@ fn a_freeze_after_a_failed_tail_was_ended_early_is_told_whole_after_a_stop() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// As a_failed_part_that_no_longer_reads_as_written_is_never_put_in_the_pool,
+/// then the volume dropped for its machine's removal: its live layer can be
+/// frozen nowhere, so it is given up as it is, and the drop is told at once.
+/// A drop for anything else is refused, the disk held here.
+#[test]
+fn a_volume_whose_live_layer_is_lost_is_let_go_at_its_machines_removal() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    reclaims(&root, true);
+    let FailedPart {
+        engine, disk, held, ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    held.let_go();
+    let since = Instant::now();
+    while disk.read(0, &mut [0u8; 4096]).is_ok() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer is lost"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    reclaims(&root, false);
+    drop(disk);
+    let volume = VolumeName::from("v");
+    assert!(
+        engine.drop_volume_for(&volume, DropFor::Stop).is_err(),
+        "a drop for a stop is refused: the disk stays held here"
+    );
+    let started = Instant::now();
+    engine
+        .drop_volume_for(&volume, DropFor::Removal)
+        .expect("a drop for its machine's removal lets it go");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "at once, no freeze tried: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Dropped(dropped) if *dropped == volume)),
+        "the drop is told"
+    );
+    assert!(
+        engine.disk(&volume).is_none(),
+        "nothing of it is served here"
+    );
+    let _ = engine.stop();
+}
