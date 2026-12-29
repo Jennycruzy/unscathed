@@ -105,6 +105,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        single_node_ingress: false,
     };
     std::thread::scope(|scope| {
         scope
@@ -292,6 +293,7 @@ fn a_single_node_refuses_a_range_whose_answers_leave_from_the_worker() {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: Some(PathBuf::from("/nowhere/single-node")),
+        single_node_ingress: false,
     });
     assert!(
         matches!(opened, Err(Error::AnsweredFromOnASingleNode)),
@@ -321,6 +323,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             largest_segments: Vec::new(),
             endpoint: None,
             single_node: None,
+            single_node_ingress: false,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -6150,5 +6153,172 @@ fn a_copy_arriving_from_a_point_takes_no_connection_from_the_machine_it_was_capt
             (true, true),
             "with the copy elsewhere, fork-src keeps its connections"
         );
+    });
+}
+
+fn waking_routes(owner: Option<&str>, address: Ipv4Addr) -> Routes {
+    Routes {
+        nets: owner
+            .map(|owner| NetRoute {
+                scope: crate::Scope::Cluster,
+                owner: owner.to_owned(),
+                name: String::from("eth0"),
+                address,
+                network: NetworkId::new("network-a"),
+                place: Place::On { worker: OTHER },
+                egress: Egress::Everything,
+                at: Position(5),
+            })
+            .into_iter()
+            .collect(),
+        hosts: vec![HostRoute {
+            address: OTHER,
+            underlay: OTHER,
+            kind: HostKind::Worker,
+        }],
+        ..Routes::default()
+    }
+}
+
+/// A machine that slept and wakes where it slept has its kept connections
+/// carried back once the network names it its address's owner again: one
+/// carried before that apply is taken by the forgetting of the address that
+/// left its machine, and one carried after it stays through the applies that
+/// follow.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_woken_machine_s_connections_carried_once_it_owns_its_address_again_stay() {
+    use crate::Connections;
+    isolated("woken-carry", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let address = Ipv4Addr::new(10, 0, 7, 8);
+        let kept = Connections {
+            public: Vec::new(),
+            outside: vec![crate::OutsideFlow {
+                flow: crate::Flow {
+                    machine: address,
+                    machine_port: 40000,
+                    other: Ipv4Addr::new(203, 0, 113, 7),
+                    other_port: 443,
+                    transport: Transport::Tcp,
+                },
+                card_of: THIS,
+                idle: Duration::from_secs(65),
+                left: None,
+            }],
+        };
+        let outside = |network: &mut Network| {
+            network
+                .connections(address)
+                .expect("its connections read")
+                .outside
+                .len()
+        };
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert_eq!(network.owner_of(address), Some("machine-a"));
+        // It hibernates: its address leaves the routes, and is to be forgotten.
+        network
+            .apply(&waking_routes(None, address))
+            .expect("applied");
+        assert_eq!(network.owner_of(address), None);
+        network
+            .carry(&kept, Duration::from_secs(3600))
+            .expect("carried too early");
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert_eq!(
+            outside(&mut network),
+            0,
+            "carried before the apply that names its owner again: forgotten with the address that left"
+        );
+        assert_eq!(network.owner_of(address), Some("machine-a"));
+        network
+            .carry(&kept, Duration::from_secs(3600))
+            .expect("carried");
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert_eq!(outside(&mut network), 1, "carried after it: it stays");
+    });
+}
+
+/// A public flow kept from before is the machine's own only while the routes
+/// last applied still give a public port to its machine's port: once that
+/// port points elsewhere, it is not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kept_public_flow_is_its_machine_s_only_while_its_port_points_at_it() {
+    isolated("publishes", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let address = Ipv4Addr::new(10, 0, 7, 9);
+        let flow = crate::Flow {
+            machine: address,
+            machine_port: 8443,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 51000,
+            transport: Transport::Tcp,
+        };
+        assert!(!network.publishes(&flow), "nothing applied yet");
+        let mut routes = waking_routes(Some("machine-a"), address);
+        routes.replies = vec![ReplyRoute {
+            address,
+            protocol: Transport::Tcp,
+            port: 8443,
+            ingress: INGRESS,
+            public: None,
+        }];
+        network.apply(&routes).expect("applied");
+        assert!(network.publishes(&flow));
+        assert!(
+            !network.publishes(&crate::Flow {
+                machine_port: 8444,
+                ..flow
+            }),
+            "another port"
+        );
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert!(!network.publishes(&flow), "its port points elsewhere now");
+    });
+}
+
+/// A kept public flow's answers leave under a public port only while that
+/// port still points at its machine's port: re-pointed, it does not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kept_public_flow_s_answers_leave_under_its_port_only_while_it_points_at_it() {
+    isolated("points", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        network.may_sweep();
+        let address = Ipv4Addr::new(10, 0, 7, 11);
+        let flow = crate::Flow {
+            machine: address,
+            machine_port: 8443,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 51000,
+            transport: Transport::Tcp,
+        };
+        let first = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443);
+        let second = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 11), 443);
+        let reply = |public| ReplyRoute {
+            address,
+            protocol: Transport::Tcp,
+            port: 8443,
+            ingress: INGRESS,
+            public: Some(public),
+        };
+        let mut routes = waking_routes(Some("machine-a"), address);
+        routes.replies = vec![reply(first), reply(second)];
+        network.apply(&routes).expect("applied");
+        assert!(network.points(&flow, first) && network.points(&flow, second));
+        // The second public port points at another machine now.
+        routes.replies = vec![reply(first)];
+        network.apply(&routes).expect("applied");
+        assert!(network.points(&flow, first), "still its own");
+        assert!(!network.points(&flow, second), "pointed elsewhere");
     });
 }

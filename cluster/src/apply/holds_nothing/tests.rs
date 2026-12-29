@@ -71,6 +71,7 @@ fn cluster(rules: u32) -> State {
             build: String::from("b1"),
             applies: Some(proto::Applies { from: 1, to: 10 }),
             size: None,
+            of_itself: false,
         })),
     ));
     for id in ["d1", "d2"] {

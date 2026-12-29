@@ -41,6 +41,7 @@ fn at_nine() -> State {
             build: String::from("b1"),
             applies: Some(crate::APPLIES),
             size: None,
+            of_itself: false,
         })),
     ));
     done::<model::Network>(apply(
