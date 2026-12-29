@@ -6186,6 +6186,21 @@ fn cannot_track() -> bool {
     cannot
 }
 
+/// `settings` as a worker's: its host translates its machines' connections
+/// to the outside, and so forgets the host's tracking of them.
+fn as_a_worker(settings: Settings) -> Settings {
+    Settings {
+        outside: Some(Outside {
+            card: "card".parse().expect("a card's name"),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        }),
+        ..settings
+    }
+}
+
 /// Whether the host's kernel tracks a connection of `address`.
 fn tracks(address: Ipv4Addr) -> bool {
     crate::conntrack::tracked()
@@ -6243,6 +6258,7 @@ fn an_address_another_machine_has_now_takes_the_hosts_tracking_of_its_connection
         return;
     }
     isolated("tracking-owner", |settings| {
+        let settings = as_a_worker(settings);
         let address = Ipv4Addr::new(10, 0, 5, 6);
         let lo = system::index("lo").expect("lo");
         Netlink::open()
@@ -6383,6 +6399,7 @@ fn an_address_another_machine_has_after_a_restart_takes_the_hosts_tracking_with_
     let kept = tempfile::tempdir().expect("a directory");
     let owners = kept.path().join("owners");
     isolated("tracking-restart", |settings| {
+        let settings = as_a_worker(settings);
         let settings = Settings {
             owners: Some(owners.clone()),
             ..settings
@@ -6423,6 +6440,7 @@ fn the_start_s_sweep_spares_what_a_machine_holds_and_takes_what_none_does() {
         return;
     }
     isolated("tracking-sweep", |settings| {
+        let settings = as_a_worker(settings);
         let asleep = Ipv4Addr::new(10, 0, 5, 8);
         let nobody_s = Ipv4Addr::new(10, 0, 5, 9);
         let lo = system::index("lo").expect("lo");
@@ -6442,5 +6460,37 @@ fn the_start_s_sweep_spares_what_a_machine_holds_and_takes_what_none_does() {
             .expect("applied");
         assert!(tracks(asleep), "a hibernated machine keeps its tracking");
         assert!(!tracks(nobody_s), "an address no machine holds is swept");
+    });
+}
+
+/// An ingress node's host translates no machine's connections: its network
+/// forgets none of the host's tracking at a change of owner, and never
+/// leaves the new owner's net out for it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_ingress_node_s_network_forgets_none_of_the_host_s_tracking() {
+    if cannot_track() {
+        return;
+    }
+    isolated("tracking-ingress", |settings| {
+        assert!(settings.outside.is_none(), "an ingress node's settings");
+        let address = Ipv4Addr::new(10, 0, 5, 10);
+        let lo = system::index("lo").expect("lo");
+        Netlink::open()
+            .expect("a netlink socket")
+            .add_address(lo, address)
+            .expect("an address here");
+        let mut network = Network::open(settings).expect("the network opens");
+        tracked_from(address, Ipv4Addr::LOCALHOST);
+        network
+            .apply(&owned_by("machine-a", address))
+            .expect("applied");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            tracks(address),
+            "nothing of the host's tracking is forgotten here"
+        );
     });
 }

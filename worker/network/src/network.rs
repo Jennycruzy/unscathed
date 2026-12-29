@@ -439,7 +439,7 @@ impl Network {
         // cannot be asked (the kernel loads its module at the first request,
         // where it has one) would cut off every such address, so it is said
         // here, at the start, and not first at the change.
-        if !crate::conntrack::answers() {
+        if settings.outside.is_some() && !crate::conntrack::answers() {
             error!(
                 module = crate::conntrack::MODULE,
                 "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
@@ -2071,6 +2071,13 @@ impl Network {
         held: &[Ipv4Addr],
         nets: &mut HashMap<Address, maps::Net>,
     ) {
+        // Only where the host translates its machines' connections to the
+        // outside, a worker's: an ingress node's host has no tracking of
+        // them, and there a failure would leave the new owner's net out of
+        // what its public ports reach.
+        if self.settings.outside.is_none() {
+            return;
+        }
         let owned: HashMap<Ipv4Addr, &str> = routes
             .iter()
             .filter(|net| net.scope == Scope::Cluster && !net.owner.is_empty())
