@@ -323,6 +323,12 @@ pub(crate) struct Shared {
     /// placing and its putting that Flush back.
     #[cfg(test)]
     pub before_put_back: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Holds, for a test, the watch's dropping of connections with an
+    /// overdue command, so that a send's own bound ends one first.
+    #[cfg(test)]
+    pub overdue_held: AtomicBool,
+    #[cfg(test)]
+    pub after_a_failed_send: crate::link::AfterAFailedSend,
     refusing_said: AtomicBool,
     log_refused: AtomicBool,
 }
@@ -402,6 +408,10 @@ impl Shared {
             drain_held: AtomicBool::new(false),
             #[cfg(test)]
             before_put_back: Mutex::new(None),
+            #[cfg(test)]
+            overdue_held: AtomicBool::new(false),
+            #[cfg(test)]
+            after_a_failed_send: Arc::default(),
             paths,
             refusing_said: AtomicBool::new(false),
             log_refused: AtomicBool::new(false),
@@ -1386,6 +1396,10 @@ impl Shared {
                     continue;
                 }
                 any |= self.paths.serves(link.session.at);
+                #[cfg(test)]
+                if self.overdue_held.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if link.overdue(now) {
                     tracing::warn!(lane = link.lane, path = %link.session.path, "pool command overdue, dropping its connection");
                     link.kill(Fault::Stalled);
