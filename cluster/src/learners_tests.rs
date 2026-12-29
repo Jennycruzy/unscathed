@@ -57,6 +57,7 @@ fn the_learners_wanted_are_the_members_at_their_addresses() {
             out: [id("w-left")].into(),
             in_: [(id("w-new"), BasicNode::new("10.0.1.2"))].into(),
             moved: [(id("w-moved"), BasicNode::new("10.0.1.3"))].into(),
+            shared: BTreeMap::new(),
         }
     );
 }
@@ -71,4 +72,38 @@ fn a_voter_is_never_touched_and_nothing_is_wanted_when_all_agree() {
     worker(&mut state, "ctl-1", "10.0.1.9");
     let learners = learners_wanted(&state, &membership(&[("w-0", "10.0.1.1")]));
     assert!(learners.is_empty(), "{learners:?}");
+}
+
+/// Two members whose names have one raft id (an id is a hash of the name,
+/// and a name can be made to meet another's): nothing is changed of that
+/// id's learner, wherever it is, and the two are said as sharing it. Another
+/// member is reckoned as ever.
+#[test]
+fn two_members_with_one_raft_id_leave_that_learner_as_it_is() {
+    let mut state = state::State::default();
+    worker(&mut state, "w-live", "10.0.1.1");
+    worker(&mut state, "w-made-up", "10.6.6.6");
+    worker(&mut state, "w-other", "10.0.1.2");
+    let one = 4242;
+    let id_of = |name: &str| match name {
+        "w-live" | "w-made-up" => one,
+        other => id(other),
+    };
+    let voters: BTreeSet<u64> = [id("ctl-0")].into();
+    let nodes: BTreeMap<u64, BasicNode> = [
+        (id("ctl-0"), BasicNode::new("10.0.0.1")),
+        (one, BasicNode::new("10.0.1.1")),
+    ]
+    .into();
+    let membership = Membership::new(vec![voters], nodes).expect("a membership");
+    let learners = super::learners_wanted_by(&state, &membership, id_of);
+    assert_eq!(
+        learners,
+        Learners {
+            out: BTreeSet::new(),
+            in_: [(id("w-other"), BasicNode::new("10.0.1.2"))].into(),
+            moved: BTreeMap::new(),
+            shared: [(one, vec![String::from("w-live"), String::from("w-made-up")])].into(),
+        }
+    );
 }

@@ -180,9 +180,14 @@ pub struct Learners {
     pub out: std::collections::BTreeSet<u64>,
     pub in_: BTreeMap<u64, BasicNode>,
     pub moved: BTreeMap<u64, BasicNode>,
+    /// The raft ids two or more members' names share, with those names: an
+    /// id is a hash of a name, so two names may meet on one. Nothing is
+    /// changed of such an id's learner, whichever name it was made for.
+    pub shared: BTreeMap<u64, Vec<String>>,
 }
 
 impl Learners {
+    /// Whether there is nothing to change of the raft's learners.
     pub fn is_empty(&self) -> bool {
         self.out.is_empty() && self.in_.is_empty() && self.moved.is_empty()
     }
@@ -194,25 +199,51 @@ pub fn learners_wanted(
     state: &state::State,
     membership: &openraft::Membership<u64, BasicNode>,
 ) -> Learners {
+    learners_wanted_by(state, membership, |name| {
+        raft::id(&NodeName::from(name.to_owned()))
+    })
+}
+
+/// [`learners_wanted`], with `id_of` the raft id of a node's name.
+fn learners_wanted_by(
+    state: &state::State,
+    membership: &openraft::Membership<u64, BasicNode>,
+    id_of: impl Fn(&str) -> u64,
+) -> Learners {
     let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
-    let wanted: BTreeMap<u64, BasicNode> = state
-        .table::<state::Members>()
-        .in_order()
-        .filter_map(|member| {
-            let (name, at) = match member.node.as_ref()?.kind.as_ref()? {
-                proto::learner::Kind::Ingress(proto::Ingress { name, at })
-                | proto::learner::Kind::Worker(proto::Worker { name, at }) => (name, at),
-            };
-            Some((
-                raft::id(&NodeName::from(name.clone())),
-                BasicNode::new(at.as_str()),
-            ))
-        })
-        .filter(|(id, _)| !voters.contains(id))
-        .collect();
+    let mut by_id: BTreeMap<u64, Vec<(String, BasicNode)>> = BTreeMap::new();
+    for member in state.table::<state::Members>().in_order() {
+        let Some(kind) = member.node.as_ref().and_then(|node| node.kind.as_ref()) else {
+            continue;
+        };
+        let (name, at) = match kind {
+            proto::learner::Kind::Ingress(proto::Ingress { name, at })
+            | proto::learner::Kind::Worker(proto::Worker { name, at }) => (name, at),
+        };
+        by_id
+            .entry(id_of(name))
+            .or_default()
+            .push((name.clone(), BasicNode::new(at.as_str())));
+    }
     let mut learners = Learners::default();
+    let mut wanted: BTreeMap<u64, BasicNode> = BTreeMap::new();
+    for (id, named) in by_id {
+        if voters.contains(&id) {
+            continue;
+        }
+        match <[(String, BasicNode); 1]>::try_from(named) {
+            Ok([(_, node)]) => {
+                wanted.insert(id, node);
+            }
+            Err(named) => {
+                learners
+                    .shared
+                    .insert(id, named.into_iter().map(|(name, _)| name).collect());
+            }
+        }
+    }
     for (id, node) in membership.nodes() {
-        if voters.contains(id) {
+        if voters.contains(id) || learners.shared.contains_key(id) {
             continue;
         }
         match wanted.get(id) {
@@ -245,6 +276,10 @@ fn keep_learners(raft: &Raft, repository: Arc<Repository>) -> LearnersGuard {
     let raft = raft.clone();
     let task = tokio::spawn(async move {
         let mut every = tokio::time::interval(LEARNERS_EVERY);
+        // The term this node last led in, and its last log index when it
+        // took the lead then; the ids last said to be shared.
+        let mut led: Option<(u64, Option<u64>)> = None;
+        let mut shared: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             every.tick().await;
@@ -257,8 +292,40 @@ fn keep_learners(raft: &Raft, repository: Arc<Repository>) -> LearnersGuard {
                 .membership_config
                 .membership()
                 .clone();
+            // A node that has just taken the lead may not have applied yet
+            // all that was committed when it took it: a member whose join
+            // is among that would be taken for none. It looks once it has.
+            let (term, last_log, applied) = {
+                let metrics = raft.metrics();
+                let metrics = metrics.borrow_watched();
+                (
+                    metrics.current_term,
+                    metrics.last_log_index,
+                    metrics.last_applied.as_ref().map(|applied| applied.index),
+                )
+            };
+            let since = match led {
+                Some((led_term, since)) if led_term == term => since,
+                _ => {
+                    led = Some((term, last_log));
+                    last_log
+                }
+            };
+            if applied < since {
+                continue;
+            }
             let (_, state) = repository.agreed();
             let learners = learners_wanted(&state, &membership);
+            if learners.shared != shared {
+                for (id, names) in &learners.shared {
+                    tracing::warn!(
+                        id,
+                        names = names.join(", "),
+                        "these members' names have one raft id: the leader changes nothing of that id's learner, which may be sent another member's changes or none; one of them should leave and join under another name"
+                    );
+                }
+                shared.clone_from(&learners.shared);
+            }
             if learners.is_empty() {
                 continue;
             }
