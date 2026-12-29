@@ -155,11 +155,38 @@ pub fn at_wake(
     Some(aged(connections, slept, lasts))
 }
 
+/// What of `connections` is still the machine's own at its wake, and how
+/// many were left out: the flows of `addresses` alone, which it has now; and
+/// of its public flows those whose port still points at it there
+/// (`publishes`). A net taken off or changed while it slept, whose address
+/// another machine may have, or a port pointed elsewhere, puts nothing back.
+pub fn still_its_own(
+    connections: virtax_network::Connections,
+    addresses: &[std::net::Ipv4Addr],
+    publishes: impl Fn(&virtax_network::Flow) -> bool,
+) -> (virtax_network::Connections, usize) {
+    let before = connections.public.len() + connections.outside.len();
+    let public: Vec<_> = connections
+        .public
+        .into_iter()
+        .filter(|public| addresses.contains(&public.flow.machine) && publishes(&public.flow))
+        .collect();
+    let outside: Vec<_> = connections
+        .outside
+        .into_iter()
+        .filter(|outside| addresses.contains(&outside.flow.machine))
+        .collect();
+    let left_out = before - public.len() - outside.len();
+    (virtax_network::Connections { public, outside }, left_out)
+}
+
 /// `connections` as they are `slept` later, the machine having sent nothing
 /// meanwhile: each outside flow idle for that much longer, and a flow left on
 /// another worker with that much less of its time; one whose time ran out is
 /// not among them. A public flow has no time of its own on a worker, as while
-/// the machine is awake, and is kept whatever the sleep.
+/// the machine is awake: how long it lives is the ingress node's own bound,
+/// which keeps or forgets it there whatever the sleep, so it is kept here as
+/// it was, and the ingress decides.
 pub fn aged(
     connections: virtax_network::Connections,
     slept: Duration,
@@ -296,6 +323,29 @@ mod tests {
             "a clock that went back"
         );
         assert_eq!(at_wake(&saved, at, lasts), None, "nothing kept");
+    }
+
+    /// Only what is still the machine's own is put back: a flow of an
+    /// address it no longer has, or a public flow whose port no longer points
+    /// at it, is left out and counted.
+    #[test]
+    fn only_the_flows_of_its_addresses_now_and_its_ports_now_are_put_back() {
+        let x = Ipv4Addr::new(10, 64, 0, 8);
+        let y = Ipv4Addr::new(10, 64, 0, 9);
+        let (kept, left_out) = still_its_own(connections(), &[y], |_| true);
+        assert_eq!(
+            kept,
+            virtax_network::Connections::default(),
+            "kept with {x}, woken with {y} alone"
+        );
+        assert_eq!(left_out, 3);
+        let (kept, left_out) = still_its_own(connections(), &[x], |_| false);
+        assert!(kept.public.is_empty(), "its port points elsewhere now");
+        assert_eq!(kept.outside, connections().outside);
+        assert_eq!(left_out, 1);
+        let (kept, left_out) = still_its_own(connections(), &[x], |_| true);
+        assert_eq!(kept, connections());
+        assert_eq!(left_out, 0);
     }
 
     /// Put back after a sleep, an outside flow is idle for the sleep longer

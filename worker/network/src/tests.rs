@@ -6241,3 +6241,44 @@ fn a_woken_machine_s_connections_carried_once_it_owns_its_address_again_stay() {
         assert_eq!(outside(&mut network), 1, "carried after it: it stays");
     });
 }
+
+/// A public flow kept from before is the machine's own only while the routes
+/// last applied still give a public port to its machine's port: once that
+/// port points elsewhere, it is not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kept_public_flow_is_its_machine_s_only_while_its_port_points_at_it() {
+    isolated("publishes", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let address = Ipv4Addr::new(10, 0, 7, 9);
+        let flow = crate::Flow {
+            machine: address,
+            machine_port: 8443,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 51000,
+            transport: Transport::Tcp,
+        };
+        assert!(!network.publishes(&flow), "nothing applied yet");
+        let mut routes = waking_routes(Some("machine-a"), address);
+        routes.replies = vec![ReplyRoute {
+            address,
+            protocol: Transport::Tcp,
+            port: 8443,
+            ingress: INGRESS,
+            public: None,
+        }];
+        network.apply(&routes).expect("applied");
+        assert!(network.publishes(&flow));
+        assert!(
+            !network.publishes(&crate::Flow {
+                machine_port: 8444,
+                ..flow.clone()
+            }),
+            "another port"
+        );
+        network
+            .apply(&waking_routes(Some("machine-a"), address))
+            .expect("applied");
+        assert!(!network.publishes(&flow), "its port points elsewhere now");
+    });
+}

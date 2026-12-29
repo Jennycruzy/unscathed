@@ -12481,9 +12481,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .iter()
                     .all(|address| network.owner_of(*address) == Some(id.0.as_str()))
                 {
+                    let (connections, left_out) =
+                        crate::hibernated::still_its_own(connections, &addresses, |flow| {
+                            network.publishes(flow)
+                        });
                     match network.carry(&connections, LEFT_BEHIND) {
                         Ok(()) => {
-                            tracing::info!(%id, public = connections.public.len(), outside = connections.outside.len(), "the connections the machine's hibernation kept are put back")
+                            tracing::info!(%id, public = connections.public.len(), outside = connections.outside.len(), left_out, "the connections the machine's hibernation kept are put back, but those no longer its own")
                         }
                         Err(error) => {
                             tracing::warn!(%id, "the connections the machine's hibernation kept are not put back, so it runs as one woken elsewhere does: {error:#}")
