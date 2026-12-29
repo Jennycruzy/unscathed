@@ -2126,6 +2126,16 @@ impl Engine {
             .store(untold, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Holds, while `held`, every copy of the newest checkpoint into the
+    /// other slot, as a refused or failed write of it leaves it: for a test
+    /// of what the older slot's replay then finds.
+    #[cfg(feature = "testing")]
+    pub fn hold_copies(&self, held: bool) {
+        self.shared
+            .copies_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     /// Holds every checkpoint's own turn while `held`, for a test that runs
     /// one when it chooses with [`Engine::checkpoint_turn`].
     #[cfg(feature = "testing")]
@@ -2143,6 +2153,18 @@ impl Engine {
             return false;
         };
         super::layer::checkpoint_turn_at_pushed(&self.shared, &live);
+        true
+    }
+
+    /// Runs one give-back turn of `volume`'s live layer, for a test that has
+    /// what its checkpoints free given back at a moment of its choosing;
+    /// false when the volume has no live layer here.
+    #[cfg(feature = "testing")]
+    pub fn give_back_turn(&self, volume: &VolumeName) -> bool {
+        let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+            return false;
+        };
+        super::layer::give_back_turn(&self.shared, &live);
         true
     }
 
