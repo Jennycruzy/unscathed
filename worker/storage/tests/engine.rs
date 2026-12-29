@@ -3766,6 +3766,25 @@ impl Through for Limited {
 
 through!(Limited);
 
+/// The pool the environment names, from this host: sixteen paths from its
+/// first address. A variable not set fails the test in words naming it.
+fn pool_target(host_id: &str) -> virtax_pool::Target {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let first: std::net::Ipv4Addr = var("VIRTAX_TRY_POOL_ADDR")
+        .parse()
+        .expect("VIRTAX_TRY_POOL_ADDR is an IPv4 address");
+    virtax_pool::Target {
+        paths: (0..16)
+            .map(|i| {
+                std::net::SocketAddr::from((std::net::Ipv4Addr::from(u32::from(first) + i), 4420))
+            })
+            .collect(),
+        subsystem: var("VIRTAX_TRY_POOL_SUBSYSTEM"),
+        host_nqn: var("VIRTAX_TRY_POOL_HOST_NQN"),
+        host_id: uuid(host_id),
+    }
+}
+
 #[test]
 #[ignore = "needs the pool: run by worker/storage/try/engine-on-worker"]
 fn on_the_pool() {
@@ -3779,17 +3798,10 @@ fn on_the_pool() {
         .expect("a clock")
         .as_secs();
     let gib = 1u64 << 30;
-    let target = virtax_pool::Target {
-        paths: (180..196)
-            .map(|last| std::net::SocketAddr::from(([10, 248, 213, last], 4420)))
-            .collect(),
-        subsystem: "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block".to_owned(),
-        host_nqn: "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB".to_owned(),
-        host_id: uuid(&host_id),
-    };
+    let target = pool_target(&host_id);
     let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
         target,
-        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        nguid: uuid(&std::env::var("VIRTAX_TRY_POOL_NGUID").expect("VIRTAX_TRY_POOL_NGUID")),
         connections: 8,
         timeout: Duration::from_secs(10),
     })
@@ -4068,15 +4080,8 @@ fn bring_on_the_pool() {
         .and_then(|count| count.parse().ok())
         .unwrap_or(8);
     let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
-        target: virtax_pool::Target {
-            paths: (180..196)
-                .map(|last| std::net::SocketAddr::from(([10, 248, 213, last], 4420)))
-                .collect(),
-            subsystem: "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block".to_owned(),
-            host_nqn: "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB".to_owned(),
-            host_id: uuid(&host_id),
-        },
-        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        target: pool_target(&host_id),
+        nguid: uuid(&std::env::var("VIRTAX_TRY_POOL_NGUID").expect("VIRTAX_TRY_POOL_NGUID")),
         connections,
         timeout: Duration::from_secs(10),
     })
