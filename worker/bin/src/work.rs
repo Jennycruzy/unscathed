@@ -857,7 +857,9 @@ async fn moment_told(machine: &MachineId, after: &After, orders: &Orders) {
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
         wanted.begin.is_none()
-            || (self.begun.load(Ordering::Acquire) && self.after.borrow().heard())
+            || (!crate::services::library::checking(&self.socket)
+                && self.begun.load(Ordering::Acquire)
+                && self.after.borrow().heard())
     }
 }
 
@@ -10508,6 +10510,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .library
             .clone()
             .filter(|_| !running.library_checked.load(Ordering::Acquire));
+        let first = library
+            .as_ref()
+            .filter(|_| from_another)
+            .map(|_| crate::services::library::Checking::begin(&running.socket));
+        let socket = running.socket.clone();
         let library_checked = Arc::clone(&running.library_checked);
         let replaced = Arc::clone(&running.replaced);
         let begun = Arc::clone(&running.begun);
@@ -10552,11 +10559,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // it is told (its nets' new addresses above all) is set by this
                 // worker's library, not by an older one that knows less of it.
                 let mut library = library;
-                if from_another && let Some(library) = library.take() {
+                if let Some(checking) = first
+                    && let Some(library) = library.take()
+                {
                     library_ensured(
                         &machine,
                         &mut told_orders,
                         &library,
+                        checking,
                         &replaced,
                         &library_checked,
                     )
@@ -10582,6 +10592,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         &machine,
                         &mut told_orders,
                         &library,
+                        crate::services::library::Checking::begin(&socket),
                         &replaced,
                         &library_checked,
                     )
@@ -14482,15 +14493,16 @@ const ENDS_AGAIN: Duration = Duration::from_secs(1);
 const ENDS_AGAIN_AT_MOST: Duration = Duration::from_secs(30);
 
 /// Checks the machine's init library, replacing it with `library` when it is
-/// another, and counts a replace.
+/// another, while `checking` holds calls into it back, and counts a replace.
 async fn library_ensured(
     machine: &MachineId,
     orders: &mut crate::vmm::Orders,
     library: &crate::services::library::Library,
+    checking: crate::services::library::Checking,
     replaced: &std::sync::atomic::AtomicU64,
     checked: &AtomicBool,
 ) {
-    match crate::services::library::ensure(machine, orders, library).await {
+    match crate::services::library::ensure(machine, orders, library, checking).await {
         Ok(swapped) => {
             if swapped {
                 replaced.fetch_add(1, Ordering::AcqRel);
