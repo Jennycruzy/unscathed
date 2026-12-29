@@ -70,7 +70,7 @@ impl Link {
         in_capsule: usize,
         shared: &Arc<Shared>,
     ) -> Result<Arc<Self>, Fault> {
-        let (stream, ic) = wire.into_parts()?;
+        let (stream, ic) = wire.into_parts(shared.timeout)?;
         let link = Arc::new(Self {
             session,
             lane,

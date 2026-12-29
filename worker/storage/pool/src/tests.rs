@@ -686,3 +686,63 @@ fn a_namespace_whose_identify_is_refused_is_passed_over_unless_it_may_be_the_one
         "a refused namespace may have been the one sought: not said found nor absent"
     );
 }
+
+#[test]
+fn an_io_queue_keeps_the_volumes_time_for_a_send_and_waits_on_answers() {
+    let f = fake(Options::default(), 1);
+    let bound = Duration::from_secs(3);
+    let wire = crate::wire::Wire::open(f.paths[0], bound).expect("the connection opens");
+    let (stream, _) = wire.into_parts(bound).expect("its parts");
+    assert_eq!(
+        stream.write_timeout().expect("its send bound"),
+        Some(bound),
+        "a send waits no longer than the volume allows an answer"
+    );
+    assert_eq!(
+        stream.read_timeout().expect("its read bound"),
+        None,
+        "its reader waits as long as an answer takes"
+    );
+}
+
+#[test]
+fn reads_and_writes_go_on_while_one_queue_stops_taking_what_is_sent() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 2, Duration::from_secs(1));
+    v.write(0, &pattern(9, 4096)).expect("writes");
+    f.state.stall_next_data.store(true, Ordering::SeqCst);
+    let (done, writes) = mpsc::channel();
+    for writer in 0..8u64 {
+        let (v, done) = (v.clone(), done.clone());
+        thread::spawn(move || {
+            for round in 0..4u64 {
+                let at = ((writer * 4 + round) % 15 + 1) << 20;
+                let _ = done.send(v.write(at, &pattern(writer * 4 + round, 1 << 20)));
+            }
+        });
+    }
+    drop(done);
+    // A read of what is not on this side, the first a guest asks, while the
+    // writes' data fills the stalled queue.
+    thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    let mut back = vec![0u8; 4096];
+    v.read(0, &mut back).expect("a read");
+    assert_eq!(back, pattern(9, 4096), "it reads what was written");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "it is answered within the volume's time and a little, not held by the stalled queue: {:?}",
+        start.elapsed()
+    );
+    let mut answered = 0;
+    while let Ok(write) = writes.recv_timeout(Duration::from_secs(10)) {
+        write.expect("each write is done, again elsewhere if its queue stalled");
+        answered += 1;
+    }
+    f.state.release_stall.store(true, Ordering::SeqCst);
+    assert!(
+        !f.state.stall_next_data.load(Ordering::SeqCst),
+        "a queue stopped taking what it was sent"
+    );
+    assert_eq!(answered, 32, "every write is answered");
+}

@@ -126,6 +126,12 @@ pub(crate) struct State {
     pub flushes: AtomicU64,
     /// Flushes come in but are not answered while this is set.
     pub hold_flushes: AtomicBool,
+    /// The next I/O queue to be sent a write's data stops reading what it
+    /// is sent, its admin and the other queues answering on, until
+    /// `release_stall`: a target that stops taking what is sent on one
+    /// connection.
+    pub stall_next_data: AtomicBool,
+    pub release_stall: AtomicBool,
     /// How long each Flush takes to be answered, in microseconds.
     pub flush_micros: AtomicU64,
     pub zeroes: AtomicU64,
@@ -171,6 +177,8 @@ impl Fake {
             too_large: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             hold_flushes: AtomicBool::new(false),
+            stall_next_data: AtomicBool::new(false),
+            release_stall: AtomicBool::new(false),
             flush_micros: AtomicU64::new(0),
             zeroes: AtomicU64::new(0),
             admins: AtomicU64::new(0),
@@ -604,6 +612,11 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
         let mut common = [0u8; COMMON_HEADER];
         s.read_exact(&mut common)?;
         let header = Header::parse(&common).map_err(io::Error::other)?;
+        if header.kind == PduKind::H2cData && state.stall_next_data.swap(false, Ordering::SeqCst) {
+            while !state.release_stall.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let mut whole = common.to_vec();
         whole.resize(header.plen as usize, 0);
         s.read_exact(&mut whole[COMMON_HEADER..])?;
