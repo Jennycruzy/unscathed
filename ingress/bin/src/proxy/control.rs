@@ -376,9 +376,20 @@ mod tests {
     /// its port are read apart at the last colon, as a name and its port are.
     #[tokio::test]
     async fn a_control_node_at_an_ipv6_address_is_dialled() {
-        let listener = tokio::net::TcpListener::bind(("::1", CONSOLE))
-            .await
-            .unwrap();
+        // A host with no IPv6 loopback has nothing to dial at: passed over.
+        let listener = match tokio::net::TcpListener::bind(("::1", CONSOLE)).await {
+            Ok(listener) => listener,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                println!("passed over: this host has no IPv6 loopback ({error})");
+                return;
+            }
+            Err(error) => panic!("binding [::1]:{CONSOLE}: {error}"),
+        };
         let controls = Controls::new(vec![control("ctl-0", "::1")], watch::channel(None).1);
         let _dialled = controls.dial(CONSOLE).await.expect("dialled at [::1]");
         let (_, peer) = listener.accept().await.unwrap();
