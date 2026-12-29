@@ -888,3 +888,51 @@ async fn machines_carried_on_from_one_point_never_draw_the_same_number_first() {
     );
     assert!(same.is_empty(), "drawn by two copies: {}", same.join("; "));
 }
+
+/// How long a machine carried on from a point takes, from its start until
+/// its init is told: what a wake costs, said for the copies it starts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_machine_carried_on_from_a_point_is_told_soon_after_it_starts() {
+    virtax_program::logs();
+    let copies: usize = std::env::var("VIRTAX_TRY_COPIES")
+        .ok()
+        .and_then(|copies| copies.parse().ok())
+        .unwrap_or(10);
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let _ = vm.pause();
+    let state = saved(&vm);
+    let point = machine.copy_of_memory();
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    let mut took = Vec::new();
+    for copy in 0..copies {
+        let Backing::File(file) = &point else {
+            panic!("the point's memory is a file")
+        };
+        let memory =
+            memory::plain(file.metadata().expect("its size").len()).expect("memory is made");
+        let mut from = &**file;
+        std::io::Seek::seek(&mut from, std::io::SeekFrom::Start(0)).expect("the point's start");
+        std::io::copy(&mut from, &mut &memory).expect("the memory is copied");
+        let began = Instant::now();
+        let (vm, mut console) = machine
+            .start_on(Backing::File(Arc::new(memory)), Some(state.clone()), false)
+            .await;
+        console.wait(TOLD).await;
+        took.push(began.elapsed());
+        println!(
+            "\nvirtax-try: copy {copy} was told {:?} after its start",
+            took[copy]
+        );
+        tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    }
+    took.sort();
+    println!(
+        "virtax-try: {copies} copies told {:?} after their start at the median ({:?} at least, {:?} at most)",
+        took[took.len() / 2],
+        took[0],
+        took[took.len() - 1]
+    );
+}
