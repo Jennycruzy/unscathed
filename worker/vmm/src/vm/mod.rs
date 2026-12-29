@@ -2122,8 +2122,13 @@ impl Vm {
         let serial = lock(&self.serial);
         // Once its state is taken the machine's memory may be taken out of its
         // processors' sight (a capture's write-protect): it is put back once
-        // the machine runs again.
-        if let Some(refill) = &self.refill {
+        // the machine runs again, but on a host that is itself a guest, where
+        // each page put back costs the machine's first write to it a flush
+        // of its processors' TLBs through the host's own hypervisor, more
+        // than the read it saves (refill::puts_back_after_a_save).
+        if let Some(refill) = &self.refill
+            && refill::puts_back_after_a_save()
+        {
             refill.due();
         }
         // A state taken while the machine is held still carries its clocks as
