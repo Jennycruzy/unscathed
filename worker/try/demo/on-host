@@ -24,8 +24,14 @@ if ! [[ "$pool_last" =~ ^[0-9]+$ ]] || [ "$pool_last" -gt 240 ]; then
 fi
 host_nqn=$VIRTAX_TRY_POOL_HOST_NQN
 subsystem=$VIRTAX_TRY_POOL_SUBSYSTEM
-storage_1=ce523a37-6d45-4c82-8c87-26be7a23ffe0
-storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
+for name in VIRTAX_TRY_POOL_SECOND_NGUID VIRTAX_TRY_POOL_NGUID VIRTAX_TRY_HOST_IDS; do
+    if [ -z "${!name:-}" ]; then
+        echo "set VIRTAX_TRY_POOL_SECOND_NGUID and VIRTAX_TRY_POOL_NGUID (storage-1's and storage-2's NGUIDs) and VIRTAX_TRY_HOST_IDS (NODE=ID,...): $name is not set" >&2
+        exit 2
+    fi
+done
+storage_1=$VIRTAX_TRY_POOL_SECOND_NGUID
+storage_2=$VIRTAX_TRY_POOL_NGUID
 storage_1_size=${VIRTAX_DEMO_STORAGE_1_SIZE:-1099511627776}
 storage_2_size=${VIRTAX_DEMO_STORAGE_2_SIZE:-1099511627776}
 gib=$((1 << 30))
@@ -34,11 +40,12 @@ data_mib=640
 root_mib=1024
 base=$bin/root-data.ext4
 
-declare -A host_ids=(
-    [worker-0]=9927973b-576a-4b2a-a9dc-46476fbd21e1
-    [worker-1]=419f308a-1a1b-424a-87bd-fec269a259ca
-    [worker-1b]=0e47c8c3-bcbb-420d-bad5-4b68593c31a4
-)
+# Each node's host id, the installation's, from VIRTAX_TRY_HOST_IDS.
+declare -A host_ids=()
+IFS=, read -ra given_ids <<<"$VIRTAX_TRY_HOST_IDS"
+for given in "${given_ids[@]}"; do
+    host_ids[${given%%=*}]=${given#*=}
+done
 
 begun=$(date +%s.%N)
 mark=$begun

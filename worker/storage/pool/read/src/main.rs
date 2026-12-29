@@ -24,12 +24,28 @@ use controller::{Controller, Identity};
 use device::{Device, Options};
 
 /// The only volumes this tool reads, by the names the storage servers give
-/// them: any other name is refused, and any other namespace is identified
-/// once, to compare its NGUID, and never read.
+/// them, each with the variable that gives its NGUID: any other name is
+/// refused, and any other namespace is identified once, to compare its NGUID,
+/// and never read.
 const POOLS: [(&str, &str); 2] = [
-    ("storage-1", "ce523a37-6d45-4c82-8c87-26be7a23ffe0"),
-    ("storage-2", "91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+    ("storage-1", "VIRTAX_TRY_POOL_SECOND_NGUID"),
+    ("storage-2", "VIRTAX_TRY_POOL_NGUID"),
 ];
+
+/// The NGUID of the pool volume `pool`, from the variable [`POOLS`] names
+/// for it: none is known to this tool without being told.
+fn pool_nguid(pool: &str) -> Result<String> {
+    let (_, name) = POOLS
+        .iter()
+        .find(|(known, _)| *known == pool)
+        .with_context(|| format!("{pool} is not one of the pool volumes this tool reads"))?;
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .with_context(|| {
+            format!("set {name} to {pool}'s NGUID: this tool knows no volume of its own")
+        })
+}
 
 #[derive(Parser)]
 #[command(
@@ -244,7 +260,12 @@ impl Cli {
 fn pool_name(nguid: &[u8; 16]) -> &'static str {
     POOLS
         .iter()
-        .find(|(_, n)| uuid(n).is_ok_and(|n| n == *nguid))
+        .find(|(name, _)| {
+            pool_nguid(name)
+                .ok()
+                .and_then(|n| uuid(&n).ok())
+                .is_some_and(|n| n == *nguid)
+        })
         .map_or("-", |(name, _)| *name)
 }
 
@@ -393,15 +414,12 @@ fn dump(cli: &Cli, places: &Path, out: &Path, segment: u64) -> Result<()> {
             continue;
         }
         if !devices.contains_key(pool) {
-            let (_, nguid) = POOLS
-                .iter()
-                .find(|(name, _)| name == pool)
-                .context("a pool this tool reads")?;
+            let nguid = pool_nguid(pool)?;
             let d = Device::open(&Options {
                 addr: cli.target()?,
                 subnqn: cli.subnqn()?,
                 identity: cli.identity()?,
-                nguid: uuid(nguid)?,
+                nguid: uuid(&nguid)?,
                 depth: cli.depth,
                 kato_ms: cli.kato_ms,
             })?;
@@ -459,12 +477,13 @@ fn headers(cli: &Cli, out: &Path, segment: u64) -> Result<()> {
         file,
         "pool\tat\theader\tkind\tordinal\tsize\tplace\tlayer\tnode"
     )?;
-    for (pool, nguid) in POOLS {
+    for (pool, _) in POOLS {
+        let nguid = pool_nguid(pool)?;
         let mut d = Device::open(&Options {
             addr: cli.target()?,
             subnqn: cli.subnqn()?,
             identity: cli.identity()?,
-            nguid: uuid(nguid)?,
+            nguid: uuid(&nguid)?,
             depth: cli.depth,
             kato_ms: cli.kato_ms,
         })?;

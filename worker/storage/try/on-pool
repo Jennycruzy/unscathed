@@ -19,11 +19,12 @@ if [ -z "$over" ] && [ "$bytes" -gt "$limit" ]; then
     exit 2
 fi
 
-case "$host" in
-    worker-0) host_id=9927973b-576a-4b2a-a9dc-46476fbd21e1 ;;
-    worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
-    *) echo "no host id is known for $host" >&2; exit 2 ;;
-esac
+# The host's id is the installation's: it comes from the environment.
+host_id=${VIRTAX_TRY_HOST_ID:-}
+if [ -z "$host_id" ]; then
+    echo "set VIRTAX_TRY_HOST_ID to the host id of $host, as its storage server's configuration says" >&2
+    exit 2
+fi
 # What reaches the pool comes from the environment: none of a pool is named
 # here. A run without it says what to set and does nothing.
 for name in VIRTAX_TRY_POOL_ADDR VIRTAX_TRY_POOL_SUBSYSTEM VIRTAX_TRY_POOL_HOST_NQN; do
@@ -42,7 +43,11 @@ paths=$(for last in $(seq "$pool_last" $((pool_last + 15))); do printf '%s.%s:44
 paths=${paths%,}
 subsystem=$VIRTAX_TRY_POOL_SUBSYSTEM
 host_nqn=$VIRTAX_TRY_POOL_HOST_NQN
-storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
+if [ -z "${VIRTAX_TRY_POOL_NGUID:-}" ]; then
+    echo "set VIRTAX_TRY_POOL_NGUID to the NGUID of the pool's volume this writes to" >&2
+    exit 2
+fi
+storage_2=$VIRTAX_TRY_POOL_NGUID
 from=$((192 << 30))
 until=$((320 << 30))
 work=/var/tmp/virtax-server-on-pool

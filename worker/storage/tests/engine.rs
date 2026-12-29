@@ -3801,7 +3801,7 @@ fn on_the_pool() {
     let target = pool_target(&host_id);
     let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
         target,
-        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        nguid: uuid(&std::env::var("VIRTAX_TRY_POOL_NGUID").expect("VIRTAX_TRY_POOL_NGUID")),
         connections: 8,
         timeout: Duration::from_secs(10),
     })
@@ -4081,7 +4081,7 @@ fn bring_on_the_pool() {
         .unwrap_or(8);
     let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
         target: pool_target(&host_id),
-        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        nguid: uuid(&std::env::var("VIRTAX_TRY_POOL_NGUID").expect("VIRTAX_TRY_POOL_NGUID")),
         connections,
         timeout: Duration::from_secs(10),
     })
