@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::command::lock;
 use crate::fake::{Fake, NGUID, Options, SHIFT, Trouble};
 use crate::{Config, ConfigError, PoolError, PoolVolume, Target};
 
@@ -743,4 +744,56 @@ fn a_flush_after_a_write_answered_on_another_queue_of_its_session_sends_a_flush(
             ""
         }
     );
+}
+
+/// Two controllers on one path, both having taken writes; then the first's
+/// connections are lost and its path goes silent, so that reaching it again
+/// waits out its time. A flush, which must go to the first too, waits for
+/// it; a read asked meanwhile, as a guest's of what is not on this side, is
+/// carried by the other controller at once, not held behind that flush.
+#[test]
+fn a_read_goes_by_another_controller_while_a_flush_waits_for_its_own() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    for at in 0..8u64 {
+        v.write(at << 20, &pattern(at + 1, 4096)).expect("writes");
+    }
+    lock(&f.state.silent_paths).insert(0);
+    assert!(v.kill_connection(0) && v.kill_connection(1));
+    let flusher = v.clone();
+    let flushed = thread::spawn(move || flusher.flush());
+    thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    let mut back = vec![0u8; 4096];
+    v.read(3 << 20, &mut back).expect("a read");
+    assert_eq!(back, pattern(4, 4096), "it reads what was written");
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "it goes by the other controller at once: {:?}",
+        start.elapsed()
+    );
+    lock(&f.state.silent_paths).clear();
+    let _ = flushed.join();
+}
+
+/// A command the target never answers is given up after the timeout and
+/// tried again, while the placing of what waits is held as a send the
+/// target does not take holds it: the watch's checks wait on no send.
+#[test]
+fn a_command_without_an_answer_is_given_up_while_placing_is_held() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_millis(300));
+    v.hold_drains(true);
+    f.trouble(1, Trouble::Stall);
+    let reader = v.clone();
+    let (done, read) = mpsc::channel();
+    thread::spawn(move || {
+        let mut back = vec![0u8; 4096];
+        let _ = done.send(reader.read(0, &mut back));
+    });
+    let answered = read.recv_timeout(Duration::from_secs(3));
+    v.hold_drains(false);
+    answered
+        .expect("given up after the timeout, not held by the placing")
+        .expect("the second try answers");
 }

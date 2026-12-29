@@ -385,6 +385,16 @@ impl PoolVolume {
         self.shared().kill_lane(lane)
     }
 
+    /// Holds, for a test, the placing of what waits in the backlog on the
+    /// threads that do it at each tick, as a send the target does not take
+    /// holds it.
+    #[cfg(test)]
+    fn hold_drains(&self, held: bool) {
+        self.shared()
+            .drain_held
+            .store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     fn connections_up(&self) -> usize {
         self.shared().lanes_up()

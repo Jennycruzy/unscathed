@@ -100,6 +100,9 @@ pub(crate) struct State {
     path_changes: Mutex<HashMap<usize, u64>>,
     detached: Mutex<HashSet<(usize, u32)>>,
     down_paths: Mutex<HashSet<usize>>,
+    /// Paths whose new connections are taken and never answered, as a path
+    /// gone silent: one opened there waits out its time.
+    pub silent_paths: Mutex<HashSet<usize>>,
     refused_on: Mutex<HashMap<(usize, u32), u64>>,
     refusing: Mutex<HashMap<(usize, u32), u16>>,
     change: AtomicU64,
@@ -153,6 +156,7 @@ impl Fake {
             path_changes: Mutex::new(HashMap::new()),
             detached: Mutex::new(HashSet::new()),
             down_paths: Mutex::new(HashSet::new()),
+            silent_paths: Mutex::new(HashSet::new()),
             refused_on: Mutex::new(HashMap::new()),
             refusing: Mutex::new(HashMap::new()),
             change: AtomicU64::new(0),
@@ -193,6 +197,9 @@ impl Fake {
                     }
                     let state = state.clone();
                     thread::spawn(move || {
+                        while lock(&state.silent_paths).contains(&path) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
                         let _ = serve(&state, path, stream);
                     });
                 }
