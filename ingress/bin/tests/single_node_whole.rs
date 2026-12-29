@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use virtax_ingress::single_node::{PEER, SingleNode};
 use virtax_network::{
-    CardName, Edge, Egress, HostKind, HostRoute, NetRoute, Network, NetworkId, Outside, Place,
-    Position, PublicRoute, Routes, Scope, Settings, SingleNodePorts, Target, Transport,
+    CardName, Egress, HostKind, HostRoute, NetRoute, Network, NetworkId, Outside, Place, Position,
+    PublicRoute, Routes, Scope, Settings, SingleNodePorts, Target, Transport,
 };
 
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
@@ -205,26 +205,21 @@ fn worker_settings(names: &Names) -> Settings {
     }
 }
 
+/// The ingress node's settings as a single node's ingress is started with
+/// them (its `--single-node-pins`), so that the test cannot drift from them.
 fn ingress_settings(names: &Names) -> Settings {
-    Settings {
-        addresses: "10.64.0.0/10".parse().expect("a block"),
-        gateway: GATEWAY,
-        this: INGRESS,
-        mtu: virtax_network::MTU,
-        name_servers: Vec::new(),
-        underlay: INGRESS,
-        pins: names.ingress_pins.clone(),
-        outside: None,
-        edges: vec![Edge {
-            card: PEER.parse().expect("the veth's name"),
-        }],
-        answered_from: Vec::new(),
-        largest_segments: Vec::new(),
-        endpoint: None,
-        single_node: None,
-        owners: None,
-        single_node_ingress: true,
-    }
+    let settings = virtax_ingress::public::settings(
+        &INGRESS.to_string(),
+        "10.64.0.0/10",
+        vec![PEER.parse().expect("the veth's name")],
+        names.ingress_pins.clone(),
+        &[],
+        &[],
+        true,
+    )
+    .expect("a single node's ingress settings");
+    assert_eq!(settings.gateway, GATEWAY);
+    settings
 }
 
 fn net(address: Ipv4Addr, place: Place) -> NetRoute {
