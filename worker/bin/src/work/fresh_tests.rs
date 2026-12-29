@@ -37,19 +37,34 @@ fn names_made_at_once_at_one_instant_are_all_different() {
     );
 }
 
-/// A name made after the clock moved past the names made before stamps the
-/// clock's own reading: the stamp is the time of its making, as an own
-/// layer's name is read back (`own_of`).
+/// A name is stamped no earlier than the clock it was made at, a name made
+/// after it later still, and an own layer's name is read back as the stamp
+/// it was made with (`own_of`). Order, not equality: other tests of this
+/// process make names meanwhile, and the clock read now moves no stamp of
+/// theirs ahead of it.
 #[test]
-fn a_name_made_once_the_clock_moved_on_is_stamped_with_the_clock() {
-    let later = SystemTime::now()
+fn a_name_is_stamped_no_earlier_than_its_clock_and_read_back_as_made() {
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
-        + 3_600_000_000_000;
-    assert_eq!(fresh_at("mch", later), format!("mch.{later:x}"));
-    let layer = MemoryLayerName::from(fresh_at("mch", later + 1));
-    assert_eq!(own_of(&layer), Some(("mch", later + 1)));
+        .as_nanos();
+    let stamp = |name: &str| {
+        let (of, stamp) = name.rsplit_once('.').expect("a stamp");
+        assert_eq!(of, "mch");
+        u128::from_str_radix(stamp, 16).expect("a stamp in hex")
+    };
+    let first = fresh_at("mch", now);
+    let second = fresh_at("mch", now);
+    assert!(
+        stamp(&first) >= now,
+        "{first} is stamped no earlier than {now:x}"
+    );
+    assert!(
+        stamp(&second) > stamp(&first),
+        "{second} comes after {first}"
+    );
+    let layer = MemoryLayerName::from(second.clone());
+    assert_eq!(own_of(&layer), Some(("mch", stamp(&second))));
 }
 
 /// A take the vmm refuses because it holds a machine already, in the vmm's
