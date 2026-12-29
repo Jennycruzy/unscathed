@@ -280,3 +280,25 @@ fn a_worker_of_a_build_before_reads_what_the_machine_is_shown_as_nothing() {
         }
     );
 }
+
+/// A worker whose processors cannot show the machine what it is shown says so
+/// at the Expect, and is not asked again in that run of the machine: a
+/// second move to it, as a drain that picks it again asks, is called off at
+/// once, holding nothing.
+#[tokio::test]
+async fn a_second_move_to_a_worker_whose_processors_show_less_is_called_off_at_once() {
+    let handed = hand_over_ending("shows-less-twice", Some(built(SHOWN)), "worker-0").await;
+    let (pauses_before, _, took) = handed.twice.expect("moved twice");
+    assert_eq!(handed.pauses, pauses_before, "never held still");
+    assert!(
+        took < Duration::from_secs(2),
+        "called off at once: {took:?}"
+    );
+    let [.., last] = handed.stayed.as_slice() else {
+        panic!("the moves end, each saying why: {:?}", handed.stayed);
+    };
+    assert!(
+        last.contains("worker-1 can never run the machine, as it said before in this run of it"),
+        "{last}"
+    );
+}
