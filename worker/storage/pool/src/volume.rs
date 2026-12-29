@@ -312,6 +312,17 @@ pub(crate) struct Shared {
     sessions: AtomicU64,
     pub paths: Paths,
     path_wakes: Vec<Wake>,
+    /// Wakes the drainer, which places what waits in the backlog: a thread
+    /// of its own, so that no check of the watch's waits on a send.
+    drains: Wake,
+    /// Holds, for a test, a drain on the watch's or the drainer's thread, as
+    /// a send that the target does not take holds it.
+    #[cfg(test)]
+    pub drain_held: AtomicBool,
+    /// Run once, by a test, in a drain that passed a Flush over, between its
+    /// placing and its putting that Flush back.
+    #[cfg(test)]
+    pub before_put_back: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Holds, for a test, the watch's dropping of connections with an
     /// overdue command, so that a send's own bound ends one first.
     #[cfg(test)]
@@ -392,6 +403,11 @@ impl Shared {
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
             path_wakes: (0..paths.len()).map(|_| Wake::default()).collect(),
+            drains: Wake::default(),
+            #[cfg(test)]
+            drain_held: AtomicBool::new(false),
+            #[cfg(test)]
+            before_put_back: Mutex::new(None),
             #[cfg(test)]
             overdue_held: AtomicBool::new(false),
             #[cfg(test)]
@@ -471,11 +487,18 @@ impl Shared {
         Placed::Full(command)
     }
 
+    /// Places what waits in the backlog, in its order, until a command does
+    /// not fit. A Flush that only its own controller may carry, and that
+    /// controller full or being reached again, is passed over and kept first
+    /// for it: nothing another controller can carry waits behind it.
     pub fn drain(&self) {
+        #[cfg(test)]
+        self.held_for_a_test();
+        let mut passed: Vec<(Class, Command)> = Vec::new();
         loop {
             let seen = self.freed.load(Ordering::SeqCst);
-            let Some((_, command, turn)) = lock(&self.backlog).pop_turn() else {
-                return;
+            let Some((class, command, turn)) = lock(&self.backlog).pop_turn() else {
+                break;
             };
             if self.is_closing() {
                 self.fail(command, PoolError::Closed);
@@ -484,14 +507,66 @@ impl Shared {
             match self.place(command) {
                 Placed::Sent => {}
                 Placed::Failed(command, error) => self.fail(command, error),
+                Placed::Full(command) if matches!(command.work, Work::Flush { .. }) => {
+                    passed.push((class, command));
+                }
                 Placed::Full(command) => {
                     lock(&self.backlog).put_back(command.class, command, turn);
                     if self.freed.load(Ordering::SeqCst) == seen {
-                        return;
+                        break;
                     }
                 }
             }
         }
+        if passed.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let pause = lock(&self.before_put_back).take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        // Back first in the backlog while the volume is open. Closing, they
+        // are failed as Closed: a close sets `closing` before its own drain
+        // takes this lock, so it either finds them there or they are failed
+        // here, and none is left unanswered.
+        let closed: Vec<Command> = {
+            let mut backlog = lock(&self.backlog);
+            match self.is_closing() {
+                true => passed.into_iter().map(|(_, command)| command).collect(),
+                false => {
+                    for (class, command) in passed.into_iter().rev() {
+                        backlog.push_front(class, command);
+                    }
+                    Vec::new()
+                }
+            }
+        };
+        for command in closed {
+            self.fail(command, PoolError::Closed);
+        }
+    }
+
+    #[cfg(test)]
+    fn held_for_a_test(&self) {
+        let placer = thread::current()
+            .name()
+            .is_some_and(|name| name == "virtax-pool-watch" || name == "virtax-pool-drain");
+        while placer && self.drain_held.load(Ordering::SeqCst) && !self.is_closing() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Places what waits in the backlog at every tick, and at once when woken
+    /// (a close).
+    fn drainer(self: Arc<Self>) {
+        while !self.is_closing() {
+            self.drains.wait(TICK);
+            self.drain();
+        }
+        self.drain();
     }
 
     fn fail(&self, command: Command, error: PoolError) {
@@ -848,6 +923,7 @@ impl Shared {
         for w in self.wakes.iter().chain(&self.path_wakes) {
             w.notify();
         }
+        self.drains.notify();
         self.paths.stir();
         self.drain();
     }
@@ -1346,9 +1422,7 @@ impl Shared {
                     self.fail(command, PoolError::Unavailable(waited));
                 }
             }
-            self.drain();
         }
-        self.drain();
     }
 }
 
@@ -1434,6 +1508,12 @@ pub(crate) fn start(
         thread::Builder::new()
             .name("virtax-pool-watch".to_owned())
             .spawn(move || watcher.watch()),
+    );
+    let drainer = shared.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("virtax-pool-drain".to_owned())
+            .spawn(move || drainer.drainer()),
     );
     for t in threads {
         if let Err(e) = t {
