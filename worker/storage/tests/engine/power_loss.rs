@@ -2632,3 +2632,58 @@ fn a_read_of_a_failed_part_the_push_does_not_put_within_the_bound_fails() {
     drop(disk);
     let _ = engine.stop();
 }
+
+/// A read of a failed part waits for the push holding none of the layer's
+/// read guards: a let-go that takes them for writing meanwhile (the room
+/// keeper's, as the push's give-back does) goes on at once, a read of a part
+/// the pool has is answered meanwhile in well under a second, and the
+/// waiting read is answered with what the machine wrote once the pool has it.
+#[test]
+fn a_read_waiting_for_the_push_holds_up_neither_a_let_go_nor_another_read() {
+    let place = Place::small();
+    let root = watched(&place, "worker-0");
+    let FailedPart {
+        engine,
+        disk,
+        held,
+        first,
+        second,
+        ..
+    } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
+    let waiting = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            let mut read = vec![0; MIB as usize];
+            disk.read(MIB, &mut read).map(|()| read)
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(!waiting.is_finished(), "the read waits for the push");
+    let letting_go = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.make_room(u64::MAX))
+    };
+    thread::sleep(Duration::from_millis(200));
+    let since = Instant::now();
+    let mut healthy = vec![0; 4096];
+    disk.read(0, &mut healthy)
+        .expect("a read of what the pool has");
+    assert!(
+        since.elapsed() < Duration::from_secs(1),
+        "answered while the other read waits: {:?}",
+        since.elapsed()
+    );
+    assert!(healthy == first[..4096], "as written");
+    let _ = letting_go.join().expect("joins");
+    held.let_go();
+    let read = waiting
+        .join()
+        .expect("joins")
+        .expect("read once the pool has it");
+    assert!(
+        read == second[MIB as usize..2 * MIB as usize],
+        "what the machine wrote, from the pool"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}

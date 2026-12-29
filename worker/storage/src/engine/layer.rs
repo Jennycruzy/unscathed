@@ -917,28 +917,35 @@ impl Layer {
         }
     }
 
-    /// What the push has put of the log for a machine's read of `len` bytes
-    /// from `at` (as [`Self::pushed_where_failed`]), once it has put them,
-    /// where they lie in a part of the copy whose sync failed: such a part
-    /// is read from the pool alone, so the read waits for the push, at most
-    /// `within`. Why not, when the layer is lost meanwhile (the push found
-    /// the part no longer as written) or the wait ran out.
-    pub fn pushed_for_read(&self, at: u64, len: u64, within: Duration) -> Result<u64, NotPushed> {
+    /// Where a machine's read of `len` bytes from `at` lies in a part of the
+    /// copy whose sync failed that the pool does not have all of yet: the
+    /// end the push must reach before the read is read from the pool. None
+    /// otherwise, at once and with no lock, unless a sync of the copy failed.
+    pub fn awaits_push(&self, at: u64, len: u64) -> Option<u64> {
         if !self.store.failed_in(at, len) {
-            return Ok(self.pushed_where_failed());
+            return None;
         }
-        let until = Instant::now() + within;
+        let end = at + len;
+        (self.log().pushed < end).then_some(end)
+    }
+
+    /// Waits until the push has put the log through `end`, or `until`: for a
+    /// machine's read of a part whose sync failed, which waits holding none
+    /// of the layer's read guards (the push's give-back and let-go take them
+    /// for writing). Why not, when the layer is lost meanwhile (the push
+    /// found the part no longer as written), dropped, or the wait ran out.
+    pub fn wait_for_push(&self, end: u64, until: Instant) -> Result<(), NotPushed> {
         let mut log = self.log();
         loop {
             if let Some(why) = self.lost() {
                 return Err(NotPushed::Lost(why.to_owned()));
             }
-            if log.pushed >= at + len {
-                return Ok(log.pushed);
+            if log.pushed >= end {
+                return Ok(());
             }
             let now = Instant::now();
             if now >= until || log.dropped {
-                return Err(NotPushed::Waited(within));
+                return Err(NotPushed::Waited);
             }
             log = match self.changed.wait_timeout(log, until - now) {
                 Ok((log, _)) => log,
@@ -3807,8 +3814,9 @@ pub enum NotPushed {
     /// The layer can go on here no more: the push found the part no longer
     /// as written.
     Lost(String),
-    /// The push did not put it in the pool within this.
-    Waited(Duration),
+    /// The push did not put it in the pool within [`FAILED_READ_WAITS`], or
+    /// the layer was let go meanwhile.
+    Waited,
 }
 
 /// The parts of `layer`'s copy that failed a sync and that the push has not
