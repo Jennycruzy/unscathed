@@ -269,6 +269,15 @@ impl Kernel {
         }
     }
 
+    /// The programs told they are a single node's ingress node's.
+    fn single_node(&mut self) {
+        let mut config: Config = self.array(names::CONFIG).get(&0, 0).expect("config");
+        config.flags |= flags::SINGLE_NODE;
+        self.array(names::CONFIG)
+            .set(0, &config, 0)
+            .expect("config");
+    }
+
     fn hash<K: Pod, V: Pod>(&mut self, name: &str) -> HashMap<&mut MapData, K, V> {
         HashMap::try_from(self.ebpf.map_mut(name).expect("the map is in the object"))
             .expect("the map is a hash")
@@ -599,6 +608,7 @@ fn a_port_with_no_from_is_open_to_everyone() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn an_entry_inside_the_machines_block_lets_in_a_machine_alone() {
     let mut kernel = Kernel::new();
+    kernel.single_node();
     for transport in [Transport::Tcp, Transport::Udp { checksummed: true }] {
         let mut called = inward(transport, A_MACHINE, MACHINES_PORT);
         let run = kernel.at_the_edge(&called);
@@ -607,6 +617,22 @@ fn an_entry_inside_the_machines_block_lets_in_a_machine_alone() {
         called[6..12].copy_from_slice(&hardware(A_MACHINE));
         let run = kernel.at_the_edge(&called);
         assert_wrapped_to_the_worker(&run);
+    }
+}
+
+/// The programs of a node of several nodes let nothing in by an entry
+/// inside the machines' block, should one ever reach them, in any frame: a
+/// machine's call arrives there under its worker's address.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn of_several_nodes_an_entry_inside_the_machines_block_lets_nothing_in() {
+    let mut kernel = Kernel::new();
+    let mut called = inward(Transport::Tcp, A_MACHINE, MACHINES_PORT);
+    for sender in [CALLER_HARDWARE, hardware(A_MACHINE)] {
+        called[6..12].copy_from_slice(&sender);
+        let run = kernel.at_the_edge(&called);
+        assert_eq!(run.action, DROPPED);
+        assert_eq!(run.trace.reason, reason::BLOCKED);
     }
 }
 

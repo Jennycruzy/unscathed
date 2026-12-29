@@ -32,6 +32,12 @@ pub struct Settings {
     /// machines send what is for a port the ingress node has on the host's
     /// public address into that node's namespace, as a caller from outside.
     pub single_node: Option<std::path::PathBuf>,
+    /// The programs are an ingress node's of a single node: its machines'
+    /// calls come across from the worker with their own addresses, and the
+    /// programs take such an address only from there
+    /// ([`flags::SINGLE_NODE`](virtax_network_maps::flags::SINGLE_NODE)). A
+    /// worker's are never so.
+    pub single_node_ingress: bool,
 }
 
 /// This host as one of a fabric's tunnel endpoints: the address the fabric

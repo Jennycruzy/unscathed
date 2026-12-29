@@ -182,6 +182,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         largest_segments: Vec::new(),
         endpoint: None,
         single_node: None,
+        single_node_ingress: false,
     })
 }
 

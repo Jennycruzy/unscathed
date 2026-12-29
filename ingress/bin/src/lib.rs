@@ -121,6 +121,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
                 flags.pins.clone(),
                 &answered_from,
                 &largest_segments,
+                flags.single_node_pins.is_some(),
             )?,
             own.name.clone(),
             ingress.dns.as_ref().map(|dns| dns.address),
