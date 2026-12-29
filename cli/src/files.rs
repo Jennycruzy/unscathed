@@ -210,8 +210,19 @@ impl Received {
 
 struct Saving {
     target: PathBuf,
-    part: PathBuf,
+    /// The file the bytes are written to beside the target, renamed over it
+    /// once all has come; none when the target is written to as it is.
+    part: Option<PathBuf>,
     file: tokio::fs::File,
+}
+
+impl Saving {
+    /// Lets go of what was written beside the target, if anything was.
+    async fn abandon(&self) {
+        if let Some(part) = &self.part {
+            let _ = tokio::fs::remove_file(part).await;
+        }
+    }
 }
 
 impl Read {
@@ -235,7 +246,7 @@ impl Read {
                 answer = answers.message() => answer,
                 _ = interrupt.recv() => {
                     if let Some(saving) = saving {
-                        let _ = tokio::fs::remove_file(&saving.part).await;
+                        saving.abandon().await;
                     }
                     return Ok(INTERRUPTED);
                 }
@@ -245,7 +256,7 @@ impl Read {
                 Ok(None) => break,
                 Err(status) => {
                     if let Some(saving) = saving {
-                        let _ = tokio::fs::remove_file(&saving.part).await;
+                        saving.abandon().await;
                     }
                     return Err(status.into());
                 }
@@ -268,7 +279,7 @@ impl Read {
                             if let Some(open) = saving.as_mut()
                                 && let Err(error) = open.file.write_all(&bytes).await
                             {
-                                let _ = tokio::fs::remove_file(&open.part).await;
+                                open.abandon().await;
                                 return Err(unreadable_here(&open.target, &error));
                             }
                             progress
@@ -289,17 +300,30 @@ impl Read {
             None => self.open(to, &received).await?,
         };
         if let Err(failure) = received.whole() {
-            let _ = tokio::fs::remove_file(&saving.part).await;
+            saving.abandon().await;
             return Err(failure);
         }
-        let Saving { target, part, file } = saving;
+        let Saving {
+            target,
+            part,
+            mut file,
+        } = saving;
         let finished = async {
-            file.sync_all().await?;
-            drop(file);
-            tokio::fs::rename(&part, &target).await
+            match &part {
+                Some(part) => {
+                    file.sync_all().await?;
+                    drop(file);
+                    tokio::fs::rename(part, &target).await
+                }
+                // A device or a pipe is written to as it is: nothing to sync
+                // or to rename.
+                None => tokio::io::AsyncWriteExt::flush(&mut file).await,
+            }
         };
         if let Err(error) = finished.await {
-            let _ = tokio::fs::remove_file(&part).await;
+            if let Some(part) = &part {
+                let _ = tokio::fs::remove_file(part).await;
+            }
             return Err(unreadable_here(&target, &error));
         }
         drop(progress);
@@ -321,10 +345,33 @@ impl Read {
     }
 
     async fn open(&self, to: &Path, received: &Received) -> Result<Saving, Failure> {
-        let target = if tokio::fs::metadata(to)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
+        let found = tokio::fs::metadata(to).await.ok();
+        // The path the person named, when it is no directory: a link is
+        // followed to what it leads to, and what is there and is neither a
+        // file nor a directory, as a device or a pipe, is written to as it
+        // is. A name the machine chose inside a directory is never followed.
+        if let Some(found) = found.as_ref().filter(|found| !found.is_dir()) {
+            let target = match tokio::fs::symlink_metadata(to).await {
+                Ok(link) if link.file_type().is_symlink() => tokio::fs::canonicalize(to)
+                    .await
+                    .map_err(|error| unreadable_here(to, &error))?,
+                _ => to.to_path_buf(),
+            };
+            if !found.is_file() {
+                let file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&target)
+                    .await
+                    .map_err(|error| unreadable_here(&target, &error))?;
+                return Ok(Saving {
+                    target,
+                    part: None,
+                    file,
+                });
+            }
+            return self.beside(target).await;
+        }
+        let target = if found.is_some_and(|found| found.is_dir()) {
             let own = received
                 .entry
                 .as_ref()
@@ -350,6 +397,11 @@ impl Read {
         } else {
             to.to_path_buf()
         };
+        self.beside(target).await
+    }
+
+    /// A part file beside `target`, renamed over it once all has come.
+    async fn beside(&self, target: PathBuf) -> Result<Saving, Failure> {
         let mut part_name = OsString::from(".");
         part_name.push(target.file_name().unwrap_or(OsStr::new("vx")));
         part_name.push(format!(".vx-{}", std::process::id()));
@@ -360,7 +412,11 @@ impl Read {
             .open(&part)
             .await
             .map_err(|error| unreadable_here(&target, &error))?;
-        Ok(Saving { target, part, file })
+        Ok(Saving {
+            target,
+            part: Some(part),
+            file,
+        })
     }
 }
 

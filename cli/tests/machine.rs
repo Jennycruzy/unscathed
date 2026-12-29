@@ -1366,6 +1366,126 @@ async fn fs_read_to_a_full_disk_fails() {
     );
 }
 
+/// A file read to a named pipe is written into it, and the pipe stays a
+/// pipe: what is there and is neither a file nor a directory is written to
+/// as it is, never replaced.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_pipe_writes_into_it_and_leaves_it_a_pipe() {
+    use std::io::Read as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    let api = serve(84).await;
+    let directory = home("to-a-pipe");
+    let pipe = directory.join("pipe");
+    let _ = std::fs::remove_file(&pipe);
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).expect("a named pipe");
+    let (came, reading) = std::sync::mpsc::channel();
+    {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            std::fs::File::open(&pipe)
+                .expect("the pipe opens")
+                .read_to_end(&mut bytes)
+                .expect("the pipe is read");
+            let _ = came.send(bytes);
+        });
+    }
+    let to = pipe.to_str().unwrap();
+    let output = vx(
+        api,
+        &["machine", "fs", "read", "m-1", "hello.txt", "--output", to],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let came = reading.recv_timeout(std::time::Duration::from_secs(5));
+    // A reader left waiting is let go by a writer of its own.
+    if came.is_err() {
+        let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+    }
+    assert_eq!(
+        came.ok().as_deref(),
+        Some(&b"hello world"[..]),
+        "the bytes reach the pipe"
+    );
+    assert!(
+        std::fs::symlink_metadata(&pipe)
+            .unwrap()
+            .file_type()
+            .is_fifo(),
+        "still a pipe"
+    );
+}
+
+/// A file read to a link is saved in the file the link leads to, and the
+/// link stays; a link inside a directory, under the machine's own name for
+/// the file, is never followed: it is replaced, and its file is left.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_link_follows_it_and_one_in_a_directory_is_not_followed() {
+    let api = serve(85).await;
+    let directory = home("to-a-link");
+    let file = directory.join("behind");
+    let link = directory.join("link");
+    let _ = std::fs::remove_file(&link);
+    std::fs::write(&file, b"old").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "hello.txt",
+            "--output",
+            link.to_str().unwrap(),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello world");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "still a link"
+    );
+
+    let into = directory.join("into");
+    let _ = std::fs::remove_dir_all(&into);
+    std::fs::create_dir_all(&into).unwrap();
+    let elsewhere = directory.join("elsewhere");
+    std::fs::write(&elsewhere, b"left").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, into.join("hello.txt")).unwrap();
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "hello.txt",
+            "--output",
+            into.to_str().unwrap(),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        std::fs::read(&elsewhere).unwrap(),
+        b"left",
+        "the link's file is left"
+    );
+    let saved = into.join("hello.txt");
+    assert!(std::fs::symlink_metadata(&saved).unwrap().is_file());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"hello world");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fs_reads_lists_and_saves() {
     let api = serve(5).await;
