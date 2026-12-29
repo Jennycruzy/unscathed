@@ -171,7 +171,8 @@ pub const file = struct {
     extern fn virtax_file_read_run(from: *File, first: u64, pages: [*]*Page, count: u32) c_int;
     extern fn virtax_file_write_run(to: *File, first: u64, pages: [*]*Page, count: u32) c_int;
     extern fn virtax_file_start(of: *File, first: u64, last: u64) c_int;
-    extern fn virtax_file_finish(of: *File, first: u64, last: u64) c_int;
+    extern fn virtax_file_finish(of: *File, first: u64, last: u64) void;
+    extern fn virtax_file_written_back(of: *File) c_int;
     extern fn virtax_file_open_direct(path: [*:0]const u8) ?*File;
     extern fn virtax_file_tidy(of: *File, listed: u64) void;
     extern fn virtax_file_cached(of: *File) u64;
@@ -188,6 +189,7 @@ pub const file = struct {
     pub const run_pages = 64;
     pub const start = virtax_file_start;
     pub const finish = virtax_file_finish;
+    pub const writtenBack = virtax_file_written_back;
     pub const openDirect = virtax_file_open_direct;
     pub const tidy = virtax_file_tidy;
     pub const cached = virtax_file_cached;
@@ -283,7 +285,7 @@ pub const away = struct {
     extern fn virtax_fail_writeback() bool;
     extern fn virtax_fail_read() bool;
     extern fn virtax_hold_writeback() void;
-    extern fn virtax_away_report_failed(failure: c_int, pages: u64, restored: u64) void;
+    extern fn virtax_away_report_failed(failure: c_int, pages: u64, restored: u64, with_next: bool) void;
     pub const keptAdd = virtax_kept_add;
     pub const keptGet = virtax_kept_get;
     pub const keptTake = virtax_kept_take;

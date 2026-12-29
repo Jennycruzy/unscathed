@@ -2834,6 +2834,8 @@ pub(crate) fn test_hooks() {
     hook("hold_reads");
     hook("steer_slot");
     hook("as_loaded_anew");
+    hook("failed_batches");
+    hook("zaps");
     hook("hold_listed");
     hook("vmalloc_heap");
     hook("probe_stack");
@@ -3834,4 +3836,170 @@ fn an_export_leaves_the_modules_other_calls_answered_while_it_reads_a_page_put_a
     removed(&control, vec![(frozen, mapping)]);
     forgotten(&control, [&shared]);
     drop(away);
+}
+
+/// Lets the batch the test holds go, and turns the put-away off, when the
+/// test ends, by a panic too.
+struct Undone<'a> {
+    control: &'a Control,
+    hold: PathBuf,
+}
+
+impl Drop for Undone<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.hold, "0\n");
+        if std::thread::panicking() {
+            let _ = ordered(self.control, None, None);
+        }
+    }
+}
+
+/// What the module's tests read of how many batches it told as failed.
+fn failed_batches() -> u64 {
+    std::fs::read_to_string(hook("failed_batches"))
+        .expect("the module says it")
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+/// A batch whose write-back fails on the disk learns of it itself, whatever
+/// else reads the put-away file meanwhile: here a read of another machine's
+/// pages put away, through the direct reader, while the failed batch waits
+/// to be finished (the read's own write-back of the file's dirty pages
+/// answers with the file's error flags and clears them). Its machine's pages
+/// go back in memory and none is lost; on a module that took its failure
+/// from those flags, the batch's slots counted as written, and the machine
+/// read there what its slots held before: here the pages of a machine
+/// removed before, whose slots it was given.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_failed_write_back_is_learned_by_its_batch_whatever_a_bring_reads_meanwhile() {
+    test_hooks();
+    const D: u64 = 256;
+    const A: u64 = 2048;
+    const B: u64 = 1024;
+    const SLACK: u64 = 64;
+    // The away thread's margin under a keep this small (Away.zig `margin`).
+    const MARGIN: u64 = 2048;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let mut disk = crate::flaky::Flaky::made("write-errors", (D + A + SLACK) * PAGE);
+    let said = |step: &str| {
+        println!(
+            "virtax-try: {step}: {:?}, {} batches told as failed",
+            held(&control),
+            failed_batches()
+        );
+    };
+    let read_out = |region: &virtax_host_module::RegionName, pages: u64| {
+        let mut read = vec![0u8; usize::try_from(pages * PAGE).unwrap()];
+        control
+            .read(
+                region,
+                virtax_host_module::Pages {
+                    from: Bytes(0),
+                    size: Bytes(pages * PAGE),
+                },
+                &mut read,
+            )
+            .expect("the module answers")
+            .expect("the region is there");
+        read
+    };
+    let page = |read: &[u8], index: u64| {
+        let at = usize::try_from(index * PAGE).unwrap();
+        read[at..at + usize::try_from(PAGE).unwrap()].to_vec()
+    };
+    // D's pages go to the disk first, alone: its slots are the disk's first.
+    let (d_region, d_mapping) = mapped(&control, D, &[], &format!("errors-d-{run}"));
+    for index in 0..D {
+        fill(&d_mapping, 1, index);
+    }
+    ordered(&control, Some(&disk.host()), Some(Bytes(SLACK * PAGE))).expect("the disk is taken");
+    settled(&control, Asked::PutAway((D - SLACK) * PAGE));
+    let keep = Bytes((B + SLACK + MARGIN) * PAGE);
+    ordered(&control, Some(&disk.host()), Some(keep)).expect("the disk is taken");
+    said("D put away");
+    // Then A's, written beyond what may be held, while B stays in memory.
+    let (a_region, a_mapping) = mapped(&control, A, &[], &format!("errors-a-{run}"));
+    let (b_region, b_mapping) = mapped(&control, B, &[], &format!("errors-b-{run}"));
+    for index in 0..A {
+        fill(&a_mapping, 2, index);
+    }
+    for index in 0..B {
+        fill(&b_mapping, 3, index);
+    }
+    settled(&control, Asked::PutAway((D + A - 2 * SLACK) * PAGE));
+    said("A put away");
+    // A goes, its slots free and its bytes left on the disk; past D's slots
+    // the disk refuses every write.
+    removed(&control, vec![(a_region, a_mapping)]);
+    disk.fail_from(D);
+    said("A removed, the disk refusing writes past D's slots");
+    let failed_before = failed_batches();
+    let hold = hook("hold_writebacks");
+    // Whatever ends the test, the hold is let go and the put-away turned off,
+    // so that no test after it meets a batch held for ever or the disk.
+    let _undone = Undone {
+        control: &control,
+        hold: hold.clone(),
+    };
+    std::fs::write(&hold, "1\n").expect("the module takes the test's hold");
+    // B's pages go out into A's slots, and the batch is held before it is
+    // finished, its write-back failed.
+    ordered(
+        &control,
+        Some(&disk.host()),
+        Some(Bytes((SLACK + MARGIN) * PAGE)),
+    )
+    .expect("the disk is taken");
+    let began = Instant::now();
+    while std::fs::read_to_string(&hold).unwrap().trim() != "2" {
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "a batch of B's pages is on its way"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    said("a batch of B's pages held, its write-back failed");
+    // Meanwhile D's pages are read straight from the disk.
+    let d_read = read_out(&d_region.name, D);
+    let d_wrong = (0..D)
+        .filter(|&index| !reads_as(&page(&d_read, index), 1, index))
+        .count();
+    disk.heal();
+    std::fs::write(&hold, "0\n").expect("the module takes the test's hold");
+    // B's pages are put away again, on a disk that takes them now, once the
+    // put-away has rested its second after the failure and is ordered again.
+    std::thread::sleep(Duration::from_millis(1200));
+    ordered(
+        &control,
+        Some(&disk.host()),
+        Some(Bytes((SLACK + MARGIN) * PAGE)),
+    )
+    .expect("the disk is taken");
+    settled(&control, Asked::PutAway((D + B - 2 * SLACK) * PAGE));
+    said("the disk healed, the batch let go");
+    let failed = failed_batches() - failed_before;
+    let b_read = read_out(&b_region.name, B);
+    let b_wrong = (0..B)
+        .filter(|&index| !reads_as(&page(&b_read, index), 3, index))
+        .count();
+    let b_as_a = (0..B)
+        .filter(|&index| (0..A).any(|of| reads_as(&page(&b_read, index), 2, of)))
+        .count();
+    println!(
+        "virtax-try: {failed} batches told as failed; B read {b_wrong} of {B} pages wrong, {b_as_a} of them A's; D read {d_wrong} wrong"
+    );
+    removed(&control, vec![(d_region, d_mapping), (b_region, b_mapping)]);
+    stop_putting_away(&control);
+    drop(disk);
+    assert_eq!(d_wrong, 0, "D's pages read right from the disk");
+    assert_eq!(
+        b_wrong, 0,
+        "no page of B lost: {b_as_a} read as the removed machine's"
+    );
+    assert!(failed > 0, "the batch whose write-back failed is told");
 }
