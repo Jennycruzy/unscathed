@@ -1,24 +1,47 @@
 //! A point that holds another machine's memory: one taken of a machine whose
 //! record, after its host module was loaded anew, named a region the module
-//! had made since for another machine (public 2966). Known by a region of the
-//! point's memory whose newest layer was made as another machine's own: the
-//! worker makes every own layer as the machine's id, a dot and a stamp, so a
-//! sound point's every region has its own machine's layer newest, whatever
-//! points of other machines lie under it. The leader says each such point;
-//! it changes nothing.
+//! had made since for another machine (public 2966). The record keeps two
+//! signs of it that a sound point never has:
+//! - two regions of the point that overlap: the borrowed region lies where
+//!   one of the machine's own does (both machines' first region starts at
+//!   0), at the first point taken on it and at every later one, since the
+//!   machine's record kept the region;
+//! - a region whose newest layer was made as another machine's own: the
+//!   first freeze of the borrowed region leaves that machine's live layer
+//!   newest. The worker makes every own layer as the machine's id, a dot and
+//!   a stamp, so a sound point's every region has its own machine's layer
+//!   newest, whatever points of other machines lie under it.
+//!
+//! A third sign may also be a copy of a point since removed, and is said as
+//! only "may be": a region with a layer made for another machine that no
+//! point of that machine lists. The leader says each; it changes nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use virtax_cluster::proto::PointTaken;
 use virtax_cluster::state::{Machines, Points, State, Taken};
 use virtax_machine::proto::Phase;
 
-/// A point some region of whose memory is another machine's.
+/// How sure the record is that a point holds another machine's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sure {
+    /// Two of its regions overlap, or a region's newest layer is another
+    /// machine's own: no sound point is so.
+    Certain,
+    /// A region has a layer of another machine's that no point of that
+    /// machine lists: so is a copy of a point that has been removed since.
+    MayBe,
+}
+
+/// A point some region of whose memory is, or may be, another machine's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Borrowed {
     pub point: String,
     pub machine: String,
-    pub other: String,
+    /// The other machine, when a layer names it.
+    pub other: Option<String>,
+    pub sure: Sure,
     /// The point is its machine's hibernation: a wake of it would hand the
     /// other machine's memory to it.
     pub hibernation: bool,
@@ -34,27 +57,72 @@ fn made_for(layer: &str) -> Option<&str> {
     (id.len() == 20 && hex(id) && hex(stamp)).then_some(machine)
 }
 
-/// Every point of the record some region of whose memory has, newest, a layer
-/// made as another machine's own: by point.
+/// The machine `taken` is a point of: its own word, else its point's.
+fn machine_of(state: &State, taken: &PointTaken) -> Option<String> {
+    match taken.machine.is_empty() {
+        false => Some(taken.machine.clone()),
+        true => state
+            .table::<Points>()
+            .get(&taken.point)
+            .map(|point| point.of.clone()),
+    }
+}
+
+/// Every point of the record that holds, or may hold, another machine's
+/// memory: by point.
 pub fn borrowed(state: &State) -> Vec<Borrowed> {
+    // Every layer some point of each machine lists: what a copy of a point
+    // of that machine may lie on.
+    let mut listed: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for taken in state.table::<Taken>().in_order() {
+        let Some(machine) = machine_of(state, taken) else {
+            continue;
+        };
+        let layers = listed.entry(machine).or_default();
+        for region in taken.taken.iter().flat_map(|of| &of.memory) {
+            layers.extend(region.layers.iter().map(String::as_str));
+        }
+    }
     let mut found = Vec::new();
     for taken in state.table::<Taken>().in_order() {
-        let machine = match taken.machine.is_empty() {
-            false => taken.machine.clone(),
-            true => match state.table::<Points>().get(&taken.point) {
-                Some(point) => point.of.clone(),
+        let Some(machine) = machine_of(state, taken) else {
+            continue;
+        };
+        let regions: Vec<_> = taken.taken.iter().flat_map(|of| &of.memory).collect();
+        let others = |layers: &mut dyn Iterator<Item = &String>| -> Option<String> {
+            layers
+                .filter_map(|layer| made_for(layer))
+                .find(|other| *other != machine)
+                .map(String::from)
+        };
+        let newest_other = others(&mut regions.iter().filter_map(|region| region.layers.last()));
+        let overlap = regions.iter().enumerate().find_map(|(at, one)| {
+            regions[at + 1..]
+                .iter()
+                .find(|other| one.at < other.at + other.size && other.at < one.at + one.size)
+                .map(|other| [*one, *other])
+        });
+        let unlisted_other = regions
+            .iter()
+            .flat_map(|region| &region.layers)
+            .filter_map(|layer| made_for(layer).map(|other| (other, layer)))
+            .find(|(other, layer)| {
+                *other != machine
+                    && !listed
+                        .get(*other)
+                        .is_some_and(|layers| layers.contains(layer.as_str()))
+            })
+            .map(|(other, _)| String::from(other));
+        let (sure, other) = match (newest_other, overlap) {
+            (Some(other), _) => (Sure::Certain, Some(other)),
+            (None, Some(pair)) => (
+                Sure::Certain,
+                others(&mut pair.iter().flat_map(|region| &region.layers)),
+            ),
+            (None, None) => match unlisted_other {
+                Some(other) => (Sure::MayBe, Some(other)),
                 None => continue,
             },
-        };
-        let other = taken
-            .taken
-            .iter()
-            .flat_map(|of| &of.memory)
-            .filter_map(|region| region.layers.last())
-            .filter_map(|newest| made_for(newest))
-            .find(|other| *other != machine);
-        let Some(other) = other else {
-            continue;
         };
         let hibernation = state
             .table::<Machines>()
@@ -66,7 +134,8 @@ pub fn borrowed(state: &State) -> Vec<Borrowed> {
         found.push(Borrowed {
             point: taken.point.clone(),
             machine,
-            other: String::from(other),
+            other,
+            sure,
             hibernation,
         });
     }
@@ -83,18 +152,25 @@ pub fn say(said: &mut BTreeMap<String, Instant>, found: &[Borrowed], now: Instan
         }) {
             continue;
         }
-        match found.hibernation {
-            true => tracing::warn!(
+        let other = found.other.as_deref().unwrap_or("another machine");
+        match (found.sure, found.hibernation) {
+            (Sure::Certain, true) => tracing::warn!(
                 point = found.point,
                 machine = found.machine,
-                other = found.other,
+                other,
                 "this point, the machine's hibernation, holds memory of another machine, taken with it after a host restart (public 2966): do not wake the machine; stop it, which boots it from its disks, and remove the point"
             ),
-            false => tracing::warn!(
+            (Sure::Certain, false) => tracing::warn!(
                 point = found.point,
                 machine = found.machine,
-                other = found.other,
+                other,
                 "this point holds memory of another machine, taken with it after a host restart (public 2966): whoever can start from it can read that memory; remove the point"
+            ),
+            (Sure::MayBe, _) => tracing::warn!(
+                point = found.point,
+                machine = found.machine,
+                other,
+                "this point may hold memory of another machine, taken with it after a host restart (public 2966): it lies on a layer of that machine's that no point of it lists; that is also so when the machine was started from a point of the other one since removed: if it was not, remove the point"
             ),
         }
         said.insert(found.point.clone(), now);
