@@ -584,6 +584,7 @@ fn raised_to_the_tenth(seed: u64) -> (Vec<proto::Change>, usize) {
                 build: String::from("build10"),
                 applies: Some(proto::Applies { from: 1, to: 10 }),
                 size: None,
+                of_itself: false,
             }),
         ] {
             changes.push(proto::Change {

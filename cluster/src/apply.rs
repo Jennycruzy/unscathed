@@ -2373,6 +2373,13 @@ fn empty(state: &mut State, layer: &str) -> Applied {
 
 fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
+    // From the fifteenth rules the build of a node that is no member is kept
+    // only as a control node says it of itself: a member's build agreed
+    // after it left is noted, and keeps no row of a control node.
+    if crate::rules::fifteenth(state) && !built.of_itself && member_at(state, &built.node).is_err()
+    {
+        return Ok(Answer::of(&proto::Noted {}));
+    }
     let size = built.size.filter(|_| crate::rules::sixth(state));
     match member_at(state, &built.node) {
         Ok(_) => {

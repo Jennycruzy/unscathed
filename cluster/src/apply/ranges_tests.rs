@@ -1029,6 +1029,7 @@ fn the_raise_to_the_fourteenth_frees_the_addresses_of_nodes_that_left_and_no_oth
             build: String::from("build14"),
             applies: Some(crate::APPLIES),
             size: None,
+            of_itself: false,
         }),
     );
     assert!(matches!(built, Outcome::Done(_)), "{built:?}");

@@ -23,13 +23,15 @@ fn join(state: &mut State, name: &str) -> Outcome {
     )
 }
 
-/// A control node's build, as it says it of itself.
+/// A node's build: a control node's (`ctl-…`) as it says it of itself, any
+/// other's as the leader tells a member's.
 fn built(node: &str, build: &str, to: u32) -> proto::Change {
     change(Change::Built(proto::Built {
         node: String::from(node),
         build: String::from(build),
         applies: Some(proto::Applies { from: 5, to }),
         size: None,
+        of_itself: node.starts_with("ctl-"),
     }))
 }
 
