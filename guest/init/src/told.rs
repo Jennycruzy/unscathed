@@ -752,14 +752,17 @@ pub fn synced(directory: &OwnedFd) -> io::Result<()> {
 /// Whether `entry` is a name init stages `name` under: `.<name>.virtax-<n>`,
 /// for the process number `n` of the init that wrote it.
 fn staged_for(entry: &[u8], name: &[u8]) -> bool {
-    let Some(rest) = entry
-        .strip_prefix(b".")
-        .and_then(|rest| rest.strip_prefix(name))
-    else {
-        return false;
-    };
-    rest.strip_prefix(b".virtax-")
-        .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+    // Staged under the name itself, or, a name too long for that, under its
+    // digest (crate::machine::staged_name): both are cleared for any name, so
+    // a copy an older build staged under the name is found too.
+    let digest = crate::machine::staged_digest(name);
+    [name, digest.as_bytes()].into_iter().any(|stem| {
+        entry
+            .strip_prefix(b".")
+            .and_then(|rest| rest.strip_prefix(stem))
+            .and_then(|rest| rest.strip_prefix(b".virtax-"))
+            .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+    })
 }
 
 /// Removes every staged copy of each of `names` in `directory`, by init's
