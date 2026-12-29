@@ -474,6 +474,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// vmm). Removed or found gone, the layers it stood for are given up or
     /// kept for the machine (`give_up_or_keep`) before its entry goes.
     fn remove_one(&self, id: &MachineId, left: &LeftOver) -> Removal {
+        // The name kept is that region's only while the host module has it
+        // with the entry's own layer, or in the machine's memory: after the
+        // module was loaded anew, the name may be another machine's region,
+        // which is never removed for this entry. Then the region kept is gone.
+        if self.named_for_another(id, left) {
+            tracing::warn!(%id, region = %left.region, "a region left over is not the host module's any more, and its name is another region's now: that region is not removed; the layers the entry stood for are given up or kept");
+            self.give_up_or_keep(id, left);
+            return Removal::Removed;
+        }
         let bytes = self.parts.memory.held(&left.own).ok();
         match self.remove_counted(&left.region) {
             Ok(Outcome::InUse) => Removal::StillMapped,
@@ -492,6 +501,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 Removal::Kept
             }
         }
+    }
+
+    /// Whether the host module lists the region `left` names as another
+    /// region than the one kept: with an own layer not the entry's, in a
+    /// memory not machine `id`'s. A module that cannot list, or a name it
+    /// does not list, says no: a name not listed is removed as missing.
+    fn named_for_another(&self, id: &MachineId, left: &LeftOver) -> bool {
+        let Ok(Some(listed)) = self.parts.memory.regions() else {
+            return false;
+        };
+        let memory = super::memory_name(id);
+        listed.iter().any(|listed| {
+            listed.name == left.region
+                && listed.own != left.own
+                && listed.memory.as_deref() != Some(memory.as_str())
+        })
     }
 
     /// Takes `entry` of machine `id` out of the file, once what it stood for

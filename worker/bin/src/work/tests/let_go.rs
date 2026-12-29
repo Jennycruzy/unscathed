@@ -654,6 +654,48 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
     assert!(alone.kept(&id).is_empty());
 }
 
+/// A region left over whose name the host module, loaded anew, has given to
+/// another machine's region is not removed for the entry: that region stays,
+/// and the entry goes as one whose region is gone.
+#[tokio::test]
+async fn a_left_over_whose_name_is_another_machine_s_region_now_removes_nothing_of_it() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.remove(&region.name);
+        module.mapped.remove(&region.name);
+        module.regions.insert(
+            region.name.clone(),
+            (Vec::new(), MemoryLayerName::from("mch_x.18ed0001")),
+        );
+        module.mapped.insert(
+            region.name.clone(),
+            crate::work::memory_name(&MachineId::from("mch_x")),
+        );
+    }
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(
+        alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .get(&region.name)
+            .map(|(_, own)| own.clone()),
+        Some(MemoryLayerName::from("mch_x.18ed0001")),
+        "the other machine's region is not removed"
+    );
+    assert!(alone.kept(&id).is_empty(), "the entry goes");
+}
+
 /// While a machine's regions left over are being removed, the file still
 /// names them: another write of the file meanwhile never leaves them out.
 #[tokio::test]
