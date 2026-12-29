@@ -213,7 +213,42 @@ struct Saving {
     /// The file the bytes are written to beside the target, renamed over it
     /// once all has come; none when the target is written to as it is.
     part: Option<PathBuf>,
-    file: tokio::fs::File,
+    file: Writing,
+}
+
+/// What the bytes are written into: a file, or a named pipe written to
+/// without blocking, so that an interrupt is taken while nothing reads it.
+enum Writing {
+    File(tokio::fs::File),
+    #[cfg(unix)]
+    Pipe(tokio::net::unix::pipe::Sender),
+}
+
+impl Writing {
+    async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.write_all(bytes).await,
+            #[cfg(unix)]
+            Self::Pipe(pipe) => pipe.write_all(bytes).await,
+        }
+    }
+
+    /// Makes what was written last, where there is anything to sync.
+    async fn sync_all(&self) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.sync_all().await,
+            #[cfg(unix)]
+            Self::Pipe(_) => Ok(()),
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.flush().await,
+            #[cfg(unix)]
+            Self::Pipe(pipe) => pipe.flush().await,
+        }
+    }
 }
 
 impl Saving {
@@ -274,13 +309,29 @@ impl Read {
                         Here::Standard => {}
                         Here::File(to) => {
                             if saving.is_none() {
-                                saving = Some(self.open(to, &received).await?);
+                                match self.open(to, &received, &mut interrupt).await? {
+                                    Some(opened) => saving = Some(opened),
+                                    None => return Ok(INTERRUPTED),
+                                }
                             }
-                            if let Some(open) = saving.as_mut()
-                                && let Err(error) = open.file.write_all(&bytes).await
-                            {
-                                open.abandon().await;
-                                return Err(unreadable_here(&open.target, &error));
+                            if let Some(open) = saving.as_mut() {
+                                // A pipe whose reader stops reading holds the
+                                // write: an interrupt still ends it.
+                                let wrote = tokio::select! {
+                                    wrote = open.file.write_all(&bytes) => Some(wrote),
+                                    _ = interrupt.recv() => None,
+                                };
+                                match wrote {
+                                    Some(Ok(())) => {}
+                                    Some(Err(error)) => {
+                                        open.abandon().await;
+                                        return Err(unreadable_here(&open.target, &error));
+                                    }
+                                    None => {
+                                        open.abandon().await;
+                                        return Ok(INTERRUPTED);
+                                    }
+                                }
                             }
                             progress
                                 .moved(received.arrived, received.total(self.offset, self.length));
@@ -297,7 +348,10 @@ impl Read {
         };
         let saving = match saving {
             Some(saving) => saving,
-            None => self.open(to, &received).await?,
+            None => match self.open(to, &received, &mut interrupt).await? {
+                Some(opened) => opened,
+                None => return Ok(INTERRUPTED),
+            },
         };
         if let Err(failure) = received.whole() {
             saving.abandon().await;
@@ -317,7 +371,7 @@ impl Read {
                 }
                 // A device or a pipe is written to as it is: nothing to sync
                 // or to rename.
-                None => tokio::io::AsyncWriteExt::flush(&mut file).await,
+                None => file.flush().await,
             }
         };
         if let Err(error) = finished.await {
@@ -344,7 +398,17 @@ impl Read {
         Ok(0)
     }
 
-    async fn open(&self, to: &Path, received: &Received) -> Result<Saving, Failure> {
+    /// Where the bytes go, opened: None when an interrupt came first, as
+    /// while a named pipe has no reader yet.
+    async fn open(
+        &self,
+        to: &Path,
+        received: &Received,
+        interrupt: &mut Interrupt,
+    ) -> Result<Option<Saving>, Failure> {
+        // Only a named pipe waits, and only where there are named pipes.
+        #[cfg(not(unix))]
+        let _ = interrupt;
         let found = tokio::fs::metadata(to).await.ok();
         // The path the person named, when it is no directory: a link is
         // followed to what it leads to, and what is there and is neither a
@@ -358,18 +422,29 @@ impl Read {
                 _ => to.to_path_buf(),
             };
             if !found.is_file() {
+                #[cfg(unix)]
+                if std::os::unix::fs::FileTypeExt::is_fifo(&found.file_type()) {
+                    let Some(pipe) = writer_of(&target, interrupt).await? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Saving {
+                        target,
+                        part: None,
+                        file: Writing::Pipe(pipe),
+                    }));
+                }
                 let file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .open(&target)
                     .await
                     .map_err(|error| unreadable_here(&target, &error))?;
-                return Ok(Saving {
+                return Ok(Some(Saving {
                     target,
                     part: None,
-                    file,
-                });
+                    file: Writing::File(file),
+                }));
             }
-            return self.beside(target).await;
+            return self.beside(target).await.map(Some);
         }
         let target = if found.is_some_and(|found| found.is_dir()) {
             let own = received
@@ -397,7 +472,7 @@ impl Read {
         } else {
             to.to_path_buf()
         };
-        self.beside(target).await
+        self.beside(target).await.map(Some)
     }
 
     /// A part file beside `target`, renamed over it once all has come.
@@ -415,8 +490,33 @@ impl Read {
         Ok(Saving {
             target,
             part: Some(part),
-            file,
+            file: Writing::File(file),
         })
+    }
+}
+
+/// How often a named pipe that nobody reads yet is tried again.
+#[cfg(unix)]
+const READER_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The named pipe at `target`, opened to be written without blocking, once
+/// something opens it to read: None when an interrupt comes first.
+#[cfg(unix)]
+async fn writer_of(
+    target: &Path,
+    interrupt: &mut Interrupt,
+) -> Result<Option<tokio::net::unix::pipe::Sender>, Failure> {
+    loop {
+        match tokio::net::unix::pipe::OpenOptions::new().open_sender(target) {
+            Ok(pipe) => return Ok(Some(pipe)),
+            Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => {
+                tokio::select! {
+                    () = tokio::time::sleep(READER_AGAIN) => {}
+                    _ = interrupt.recv() => return Ok(None),
+                }
+            }
+            Err(error) => return Err(unreadable_here(target, &error)),
+        }
     }
 }
 

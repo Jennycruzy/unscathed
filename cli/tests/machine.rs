@@ -1416,6 +1416,60 @@ async fn fs_read_to_a_pipe_writes_into_it_and_leaves_it_a_pipe() {
             .is_fifo(),
         "still a pipe"
     );
+    let parts: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".pipe.vx-"))
+        .collect();
+    assert!(parts.is_empty(), "no part file beside the pipe: {parts:?}");
+}
+
+/// A file read to a named pipe that nobody reads waits for a reader, and an
+/// interrupt ends that wait: vx never stands still past Ctrl-C.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_read_to_a_pipe_nobody_reads_ends_on_an_interrupt() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let api = serve(86).await;
+    let directory = home("to-an-unread-pipe");
+    let pipe = directory.join("pipe");
+    let _ = std::fs::remove_file(&pipe);
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).expect("a named pipe");
+    let child = Command::new(CLI)
+        .args([
+            "machine",
+            "fs",
+            "read",
+            "m-1",
+            "hello.txt",
+            "--output",
+            pipe.to_str().unwrap(),
+        ])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("home"))
+        .env("LOCALAPPDATA", home("home"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("vx to start");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().expect("running")).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).expect("the signal is sent");
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("vx ends within seconds of the interrupt")
+        .expect("vx is waited for");
+    assert_eq!(ended.status.code(), Some(130), "{}", text(&ended.stderr));
+    assert!(
+        std::fs::symlink_metadata(&pipe)
+            .unwrap()
+            .file_type()
+            .is_fifo(),
+        "still a pipe"
+    );
 }
 
 /// A file read to a link is saved in the file the link leads to, and the
