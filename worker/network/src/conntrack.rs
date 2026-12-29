@@ -87,10 +87,12 @@ pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
 /// Whether the host's kernel answers its connection tracking over netlink:
 /// one without ctnetlink (nf_conntrack_netlink) refuses every request to it
 /// as invalid, as nfnetlink does for a subsystem it does not have.
-#[cfg(test)]
 pub(crate) fn answers() -> bool {
     Ctnetlink::open().is_ok_and(|mut link| link.dump().is_ok())
 }
+
+/// The module by which the host's kernel answers its connection tracking.
+pub(crate) const MODULE: &str = "nf_conntrack_netlink";
 
 /// What a failed read of the host's tracking says: a kernel without
 /// ctnetlink is named as such.

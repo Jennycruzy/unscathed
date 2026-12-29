@@ -379,6 +379,18 @@ impl Network {
     }
 
     pub(crate) fn open_with(settings: Settings, object: &[u8]) -> Result<Self, Error> {
+        // An address that changes its machine has the host's tracking of its
+        // connections forgotten before its new machine's net is written, and
+        // its net is left out until that can be done: a host whose kernel
+        // cannot be asked (the kernel loads its module at the first request,
+        // where it has one) would cut off every such address, so it is said
+        // here, at the start, and not first at the change.
+        if !crate::conntrack::answers() {
+            error!(
+                module = crate::conntrack::MODULE,
+                "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
+            );
+        }
         if settings.name_servers.len() > MOST_NAME_SERVERS {
             return Err(Error::NameServers(settings.name_servers.len()));
         }
