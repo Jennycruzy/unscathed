@@ -3,6 +3,7 @@ every call carries, a leader's change waited out, and each failure read as the A
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -277,6 +278,12 @@ class AsyncWire:
             if kept:
                 raise kept[0] from None
             raise self.failed(error) from None
+        except asyncio.CancelledError:
+            # A request iterator that raises makes grpc cancel the call: the caller is given its input's own failure,
+            # which came first, and a cancel with no failure of the input goes on as a cancel.
+            if kept:
+                raise kept[0] from None
+            raise
 
     async def stream(
         self,
