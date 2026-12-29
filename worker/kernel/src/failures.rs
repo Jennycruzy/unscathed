@@ -57,8 +57,11 @@ pub struct NoRoom {
 }
 
 /// The module refuses to put pages away into a file on a file system that
-/// keeps its files in memory (tmpfs, ramfs, or an overlayfs whose file is on
-/// one): nothing put away into it would ever leave memory.
+/// keeps its files in memory (tmpfs, ramfs, hugetlbfs, or an overlayfs whose
+/// file is on one): nothing put away into it would ever leave memory. It
+/// tells them by their superblock only: a file system on a block device that
+/// is memory itself (a loop device over a file on tmpfs, a brd ram disk,
+/// zram) is not told, and not refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the host module refuses to put memory away into {}: its file system keeps its files in memory, so nothing put away into it would ever leave memory; it must be on the worker's disk", file.as_path().display())]
 pub struct InMemory {
