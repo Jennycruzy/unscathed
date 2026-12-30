@@ -686,6 +686,7 @@ fn folding_safe_steps_leaves_parity_right_and_the_chain_short() {
 fn a_rebuild_during_a_fold_has_it_given_up_and_parity_stays_right() {
     test_hooks();
     let control = crate::common::open().unwrap();
+    let in_memory = control.held().unwrap().in_memory;
     let name = format!("heal-fold-lost-{}", std::process::id());
     let (region, mapping) = on(&control, 64, &name);
     let healing = &mapping.memory;
@@ -721,6 +722,11 @@ fn a_rebuild_during_a_fold_has_it_given_up_and_parity_stays_right() {
         assert_eq!(mapping.page(index)[100], 0xc0, "page {index}");
     }
     removed(&control, vec![(region, mapping)]);
+    assert_eq!(
+        control.held().unwrap().in_memory,
+        in_memory,
+        "nothing of the merge given up is left"
+    );
 }
 
 /// While the layers of safe steps are merged the machine writes, and its next
@@ -831,4 +837,40 @@ fn a_freeze_by_healing_at_sixty_four_layers_answers_too_deep_and_changes_nothing
     healed(healing.heal_off());
     removed(&control, vec![(region, mapping)]);
     forgotten(&control, &frozen);
+}
+
+/// Healing stops and is turned off while a step is still being made safe. The
+/// memory cannot be turned to healing again until that call has ended, which
+/// says that the memory is not healing.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn healing_is_not_turned_on_again_while_a_call_from_before_goes_on() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-again-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    let healing = &mapping.memory;
+    mapping.write(1, 0xe0);
+    mapping.write(2, 0xe0);
+    let frozen = healed(healing.heal_step()).step;
+    let held = Hold::next("hold_heal_safe_read");
+    std::thread::scope(|scope| {
+        let making = scope.spawn(|| healing.heal_safe(frozen));
+        held.reached();
+        for index in [20, 28] {
+            hit(&name, "safe", index);
+        }
+        let stopped = healing.heal_now();
+        let off = healing.heal_off();
+        let again = healing.heal_on(None);
+        drop(held);
+        let safe = making.join().expect("the call ends");
+        assert_eq!(stopped.unwrap().unwrap().answer, HealAnswer::Stopped);
+        healed(off);
+        assert_eq!(again.unwrap(), Err(HealFailure::Healing));
+        assert_eq!(safe.unwrap(), Err(HealFailure::NotHealing));
+    });
+    assert_eq!(healing.heal_counts().unwrap().state, HealState::Off);
+    assert_eq!(mapping.page(1)[100], 0xe0);
+    removed(&control, vec![(region, mapping)]);
 }

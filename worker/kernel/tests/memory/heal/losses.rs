@@ -975,3 +975,26 @@ fn a_machine_whose_safe_pages_are_lost_one_after_another_loses_no_write() {
     has_what_was_written(&mapping, REGION, &written);
     removed(&control, vec![(region, mapping)]);
 }
+
+/// The sum kept of a page changes, and with it nothing can say which bytes are
+/// the page's: what is made from its group is not taken for them, and healing
+/// stops.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_made_again_that_is_not_what_its_sum_is_of_is_never_put_in_place() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-wrong-sum-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    let frame = mapping.frame(20);
+    change(&name, "sum", 20);
+    stops(
+        &mapping.memory,
+        mapping.memory.heal_patrol(0, 64),
+        HealStop::PageAndParity,
+    );
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert_eq!((counts.rebuilt, counts.last_bad_index), (0, 20));
+    assert_eq!(mapping.frame(20), frame, "the page there is left");
+    removed(&control, vec![(region, mapping)]);
+}

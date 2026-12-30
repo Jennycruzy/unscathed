@@ -942,6 +942,8 @@ const Place = enum(u32) {
     parity = 5,
     /// The one that group has once the frozen step is safe.
     next_parity = 6,
+    /// No page, but the sum kept of the safe one.
+    sum = 7,
 };
 
 /// The page at a test's place, in memory and with bytes of its own: the zero
@@ -956,6 +958,7 @@ fn placed(region: *const Region, place: Place, index: u64) ?*kernel.Page {
             const slot = Away.slotOf(kernel.store.entry(chain.top().store, index));
             return if (slot == 0) null else kernel.away.keptGet(slot - 1);
         },
+        .sum => return null,
         .safe, .frozen, .parity, .next_parity => page: {
             const heal = of(region) orelse return null;
             if (place == .safe) break :page chain.resident(index, heal.safe_depth);
@@ -994,6 +997,11 @@ export fn virtax_heal_hit_at(name: *const abi.Name, which: u32, place: u32, inde
     if (index >= region.pages) return -E.INVAL;
     region.memory.?.holdHeal();
     defer region.memory.?.releaseHeal();
+    if (place == @backingInt(Place.sum)) {
+        const heal = of(region) orelse return -E.NOENT;
+        heal.sums[index] ^= 1;
+        return 0;
+    }
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(region.table, bucket);
     const chain = region.chain;

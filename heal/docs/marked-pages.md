@@ -52,7 +52,8 @@ The module's tests destroy pages with the parameters of a build with test hooks:
   counted from the one last mapped into the memory. The bytes are gone and the
   frame is marked; there is no hardware trap.
 - `heal_change`: as `heal_hit`, but the frame is not marked, nor the page
-  unmapped: memory that changed and told no one.
+  unmapped: memory that changed and told no one. With `sum` for the place, it is
+  the sum kept of the page that changes.
 - `heal_zero_lost`: set to 1, the module takes its page of zeros for lost.
 - `heal_hit_layer`, written `<layer> <page>`: the same for a page of a layer no
   region lies on.

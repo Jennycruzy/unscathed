@@ -135,7 +135,8 @@ fn remake(heal: *Heal, index: u64) error{OutOfMemory}!?*kernel.Page {
         };
         if (has) kernel.heal.combine(page, heal.scratch);
     }
-    // Every other was right: only the sums themselves can be wrong here.
+    // Every other is right, so it is the sum of this one that is not: what is
+    // made cannot be told from what was there, and is never put in its place.
     if (kernel.heal.sum(page, heal.seed) != heal.sums[index]) return giveUp(heal, index, .page_and_parity);
     kernel.heal.tag(page, index + 1);
     heal.spare = null;

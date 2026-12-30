@@ -139,7 +139,7 @@ MODULE_PARM_DESC(heal_frame, "for tests: the number of the frame heal_hit last d
  * does after a machine check; the trap itself is what is missing, and the
  * page is taken out of the region's mappings in its stead.
  */
-static const char *const virtax_heal_places[] = { "own", "below", "kept", "safe", "frozen", "parity", "next_parity" };
+static const char *const virtax_heal_places[] = { "own", "below", "kept", "safe", "frozen", "parity", "next_parity", "sum" };
 
 static int virtax_heal_hit_said(const char *value, bool marked)
 {
@@ -168,7 +168,10 @@ static const struct kernel_param_ops virtax_heal_hit_ops = {
 module_param_cb(heal_hit, &virtax_heal_hit_ops, NULL, 0200);
 MODULE_PARM_DESC(heal_hit, "for tests: \"<memory> <region> own|below|kept|safe|frozen|parity|next_parity <page>\" destroys that page's bytes, has its frame marked, and unmaps it; of parity the page is its group");
 
-/* As heal_hit, but nothing marks the frame, nor unmaps the page: memory that changed and told no one. */
+/*
+ * As heal_hit, but nothing marks the frame, nor unmaps the page: memory that
+ * changed and told no one. Such may be the sum of a page too.
+ */
 static int virtax_heal_change_set(const char *value, const struct kernel_param *param)
 {
 	return virtax_heal_hit_said(value, false);
@@ -178,7 +181,7 @@ static const struct kernel_param_ops virtax_heal_change_ops = {
 	.set = virtax_heal_change_set,
 };
 module_param_cb(heal_change, &virtax_heal_change_ops, NULL, 0200);
-MODULE_PARM_DESC(heal_change, "for tests: as heal_hit, but the frame is not marked and the page stays mapped");
+MODULE_PARM_DESC(heal_change, "for tests: as heal_hit, but the frame is not marked and the page stays mapped; or of sum, the sum kept of the page is changed");
 
 /* As heal_hit, "<layer> <page>": a page of a layer no region lies on, one still being received among them. */
 static int virtax_heal_hit_layer_set(const char *value, const struct kernel_param *param)
