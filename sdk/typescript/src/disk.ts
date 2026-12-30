@@ -1,4 +1,4 @@
-import type { Bytes, Described, DiskId, Matching, NodeName, PointId, Ref, Update } from "./common.js";
+import type { Bytes, Described, DiskId, Matching, NodeName, Ref, Update } from "./common.js";
 import type { Architecture, Waiting } from "./machine.js";
 import type { RegistryCredential } from "./registry.js";
 import type { SecretRef } from "./secret.js";
@@ -15,8 +15,6 @@ export interface Disk extends Described {
   /** Whether the disk can be used. A disk made by `create`, `copy` or from an image is not ready at first; `client.waitForReady(disk)` waits until it is. A machine refuses a disk that is not ready (`not-ready`). */
   readonly ready: boolean;
   readonly frozen: boolean;
-  readonly from?: { readonly image: string } | { readonly disk: DiskId } | { readonly point: PointId };
-  readonly own?: Bytes;
   /** Why a disk that is not ready yet is waiting, in plain words, while it waits. */
   readonly waiting?: string;
   /** Why what the disk holds cannot be vouched for: a layer it shares was told whole naming a place in the pool that another layer holds. Such a disk is not copied and no machine is started from it (`disk-in-doubt`). */
