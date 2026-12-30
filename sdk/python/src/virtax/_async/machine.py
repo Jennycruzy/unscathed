@@ -582,12 +582,7 @@ class AsyncMachines:
         if devices is not None:
             if isinstance(devices, str) or not isinstance(devices, Sequence):
                 raise TypeError(f"devices must be a list of BlockDevice and NetDevice, not {devices!r}")
-            # A machine from a point has the point's devices as well: a device given no name takes none of theirs.
-            theirs: builtins.list[str] = []
-            if isinstance(start, FromPoint) and any(getattr(device, "name", "") is None for device in devices):
-                point = await self._wire.unary(_point.GET, point_pb2.GetRequest(point=ref(start.point, "start.point")))
-                theirs = [getattr(one, one.WhichOneof("kind") or "block").name for one in point.shape.devices]
-            for index, device in enumerate(_named(devices, theirs)):
+            for index, device in enumerate(_named(devices)):
                 device_into(request.devices.add(), device, f"devices[{index}]")
         if on is not None:
             request.on = _given.text("on", on)
@@ -882,13 +877,10 @@ def arrival(ended: _waits.Ended) -> Arrival:
     return Overtaken(machine=machine)
 
 
-def _named(devices: Sequence[Device], taken: Sequence[str]) -> builtins.list[Device]:
+def _named(devices: Sequence[Device]) -> builtins.list[Device]:
     """DEVICES of a machine being made, each given no name given the next free name of its kind: free of every name
-    the caller gave in the list, of the names given before it, and of TAKEN (a point's own), as add_device names one."""
-    used = {
-        *taken,
-        *(device.name for device in devices if isinstance(device, (BlockDevice, NetDevice)) and device.name),
-    }
+    the caller gave in the list and of the names given before it, as add_device names one."""
+    used = {device.name for device in devices if isinstance(device, (BlockDevice, NetDevice)) and device.name}
     out: builtins.list[Device] = []
     for device in devices:
         if isinstance(device, (BlockDevice, NetDevice)) and device.name is None:

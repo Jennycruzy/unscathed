@@ -285,7 +285,7 @@ def test_a_machine_of_more_than_64_processors_is_refused_and_nothing_is_made(con
 
 def test_a_device_given_no_name_takes_a_name_no_other_device_has(control: str) -> None:
     """A device given no name where a machine is made takes the next free name of its kind among the names the caller
-    gave the others and those given before it, in either order; on a machine from a point, none of the point's."""
+    gave the others and those given before it, in either order, blocks as nets."""
     with virtax.Client(control, proof="vk_test") as client:
         network = client.network.create().id
 
@@ -297,8 +297,25 @@ def test_a_device_given_no_name_takes_a_name_no_other_device_has(control: str) -
         given = virtax.NetDevice(network=network, name="net0")
         assert names(made(client, devices=[unnamed, given])) == ["net1", "net0"]
         assert names(made(client, devices=[unnamed, unnamed])) == ["net0", "net1"]
-        source = made(client, devices=[virtax.NetDevice(network=network, name="net0")])
+        disk, other = client.disk.create(virtax.GiB).id, client.disk.create(virtax.GiB).id
+
+        def blocks(machine: virtax.Placed) -> builtins.list[str | None]:
+            return [
+                one.name for one in machine.shape.devices if isinstance(one, virtax.BlockDevice) and one.name != "boot"
+            ]
+
+        # Blocks are named as nets are: the rule is kind-blind.
+        unnamed_block = virtax.BlockDevice(disk=disk)
+        named_block = virtax.BlockDevice(disk=other, name="block1")
+        assert blocks(made(client, devices=[named_block, unnamed_block])) == ["block1", "block0"]
+
+
+def test_a_machine_from_a_point_whose_net_was_given_no_name_takes_one_given_no_name(control: str) -> None:
+    """A machine from a point lines its devices up with the point's by name: a net given no name is net0 there as it
+    was on the machine the point was taken of, and nothing of the point is read for it."""
+    with virtax.Client(control, proof="vk_test") as client:
+        network = client.network.create().id
+        source = made(client, devices=[virtax.NetDevice(network=network)])
         point = client.machine.capture(source, wait=True)
-        start = client.image.point(point.id)
-        # From a point the point's own net0 is given again, and the device given no name takes none of its names.
-        assert names(client.machine.create(start, devices=[given, unnamed])) == ["net0", "net1"]
+        resumed = client.machine.create(client.image.point(point.id), devices=[virtax.NetDevice(network=network)])
+        assert [one.name for one in resumed.shape.devices if isinstance(one, virtax.NetDevice)] == ["net0"]
