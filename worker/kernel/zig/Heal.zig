@@ -116,6 +116,7 @@ pub const Together = struct {
     /// A call is making a step safe.
     making_safe: bool = false,
     not_ours: u64 = 0,
+    patrolled: u64 = 0,
     walk_us_last: u64 = 0,
 };
 
@@ -790,6 +791,7 @@ fn tell(memory: *Memory, counts: *abi.HealCounts) void {
     }
     if (counts.stopped != 0) counts.state = .stopped;
     counts.not_ours = memory.together.not_ours;
+    counts.patrolled = memory.together.patrolled;
     counts.walk_us_last = memory.together.walk_us_last;
     counts.retired_frames = losses.retiredFrames();
 }
@@ -806,6 +808,7 @@ export fn virtax_heal_ioctl(memory: *Memory, holder: *anyopaque, command: u32, a
     const call: *abi.Heal = @ptrCast(@alignCast(argument));
     call.answer = .done;
     call.failure = .none;
+    const pages = call.pages;
     call.pages = 0;
     call.found = 0;
     call.rebuilt = 0;
@@ -819,7 +822,7 @@ export fn virtax_heal_ioctl(memory: *Memory, holder: *anyopaque, command: u32, a
         abi.memory.heal_now => return losses.healNow(memory, call),
         abi.memory.heal_off => turnOff(memory, call),
         abi.memory.heal_back => return notBuilt(memory, call),
-        abi.memory.heal_patrol => return notBuilt(memory, call),
+        abi.memory.heal_patrol => return losses.patrol(memory, pages, call),
         else => return -E.NOTTY,
     }
     return 0;

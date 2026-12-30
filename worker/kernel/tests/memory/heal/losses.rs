@@ -2,7 +2,7 @@
 //! its group, wherever it lies and whoever comes upon it, and one above the
 //! safe step is taken out.
 
-use super::steps::{goes_back, on, step, stops};
+use super::steps::{goes_back, on, step, stops, two};
 use super::*;
 
 /// A region over a base and a layer frozen before healing, healing, with one
@@ -789,4 +789,120 @@ fn a_memory_error_the_processor_reports_is_told_to_the_memory_that_heals() {
     assert_eq!(mapping.page(20)[100], 21);
     assert_eq!(wrong_group(&name), None);
     removed(&control, vec![(region, mapping)]);
+}
+
+/// Pages of every kind of layer, and a parity page, change with nothing to tell
+/// of it. The patrol, going on from where it was a few pages at a time, reads
+/// each safe page and parity page once a round, and has them made again; the
+/// next round finds none.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_safe_page_changed_without_a_mark_is_found_by_the_patrol_and_rebuilt() {
+    test_hooks();
+    const REGION: u64 = 64;
+    let control = crate::common::open().unwrap();
+    let base = Base::imported(&control, "heal-patrol", REGION);
+    let name = format!("heal-patrol-{}", std::process::id());
+    let (region, mapping) = over_layers(&control, &base, REGION, &name);
+    let healing = &mapping.memory;
+    // A group of the base's pages alone is all zeros together.
+    mapping.write(7, 0x24);
+    step(healing);
+    let _ = mapping.frame(FROM_BASE);
+    let in_memory = control.held().unwrap().in_memory;
+    let round = || {
+        let (mut next, mut found) = (0, (0, 0, 0));
+        for (asked, gone_through, then) in [(30, 30, 30), (30, 30, 60), (4, 4, 0)] {
+            let done = healed(healing.heal_patrol(next, asked));
+            assert_eq!((done.pages, done.next), (gone_through, then));
+            next = done.next;
+            found.0 += done.found;
+            found.1 += done.rebuilt;
+            found.2 += done.parity_made;
+        }
+        found
+    };
+    assert_eq!(round(), (0, 0, 0));
+    assert_eq!(healing.heal_counts().unwrap().patrolled, REGION);
+    assert_eq!(
+        control.held().unwrap().in_memory,
+        in_memory,
+        "no page of the file is read for it"
+    );
+    let lost = [FROM_BASE, FROZEN_BEFORE, KNOWN_OWN, FROM_STEP];
+    for index in lost {
+        change(&name, "safe", index);
+    }
+    change(&name, "parity", 7);
+    assert_eq!(round(), (5, 4, 1));
+    let counts = healing.heal_counts().unwrap();
+    assert_eq!((counts.silent, counts.hits_found), (5, 5));
+    assert_eq!((counts.rebuilt, counts.parity_made), (4, 1));
+    assert_eq!(counts.patrolled, 2 * REGION);
+    assert_eq!(wrong_group(&name), None);
+    for (index, byte) in [(FROZEN_BEFORE, 0x21), (KNOWN_OWN, 0x22), (FROM_STEP, 0x23)] {
+        assert_eq!(mapping.page(index), stamped(index, byte), "page {index}");
+    }
+    assert_eq!(mapping.page(FROM_BASE), base_page(FROM_BASE));
+    assert_eq!(round(), (0, 0, 0));
+    let frozen = frozen_layer(&region);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+    base.forgotten(&control);
+}
+
+/// The patrol goes through the regions of a memory one after another, and on
+/// from the first after the last; asked for more pages than there are it goes
+/// round again, and from past the end it starts at the beginning. It reads
+/// nothing before healing is on, and says what every call says when the memory
+/// must go back or has stopped.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_patrol_goes_round_every_region_of_the_memory() {
+    test_hooks();
+    const REGION: u64 = 40;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-round-{}", std::process::id());
+    let (regions, mapping) = two(&control, REGION, &name);
+    let healing = &mapping.memory;
+    built(healing);
+    assert_eq!(
+        healing.heal_patrol(0, 1).unwrap(),
+        Err(HealFailure::NotHealing),
+        "its first step is not safe yet"
+    );
+    step(healing);
+    for region in 0..2 {
+        destroyed("heal_change", &name, region, "safe", 9);
+        destroyed("heal_change", &name, region, "parity", 2);
+    }
+    // To the end of the one, over it, and to the end of the other.
+    for (next, pages, found, then) in [
+        (0, REGION, 2, REGION),
+        (REGION, REGION, 2, 0),
+        (70, 25, 0, 15),
+        (2 * REGION, 3, 0, 3),
+        (1 << 40, 3, 0, 3),
+        (5, 0, 0, 5),
+    ] {
+        let done = healed(healing.heal_patrol(next, pages));
+        assert_eq!(
+            (done.pages, done.found, done.next),
+            (pages, found, then),
+            "{pages} pages from {next}"
+        );
+    }
+    assert_eq!(wrong_group(&name), None);
+    // Two of a group, neither marked.
+    destroyed("heal_change", &name, 0, "safe", 3);
+    destroyed("heal_change", &name, 0, "safe", 8);
+    stops(
+        healing,
+        healing.heal_patrol(0, 2 * REGION),
+        HealStop::TwoOfAGroup,
+    );
+    drop(mapping);
+    for region in &regions {
+        control.remove(&region.name).unwrap().unwrap();
+    }
 }

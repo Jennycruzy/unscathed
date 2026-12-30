@@ -359,7 +359,7 @@ fn a_safe_page_or_parity_that_changed_unseen_is_made_again_before_a_step_is_take
 }
 
 /// A memory of two regions, each with pages of its own.
-fn two(control: &Opened, size: u64, name: &str) -> (Vec<Region>, Mapping) {
+pub(super) fn two(control: &Opened, size: u64, name: &str) -> (Vec<Region>, Mapping) {
     let regions: Vec<Region> = (0..2)
         .map(|at| {
             let region = control

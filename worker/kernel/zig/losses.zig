@@ -426,7 +426,7 @@ const walk_pages = 4096;
 
 /// Looks at the frame of every page of the memory's, and of every parity page,
 /// for the kernel's mark. A frame the kernel has not marked is not found so:
-/// that takes the reading of its page (`patrol`).
+/// that takes the reading of its page ([`patrol`]).
 fn walk(memory: *Memory, call: *abi.Heal) Finding!void {
     var region = @atomicLoad(?*Region, &memory.regions, .acquire);
     while (region) |mapped| : (region = mapped.sibling) {
@@ -478,6 +478,70 @@ fn walkSome(memory: *Memory, region: *Region, at: u64, lost: *u64, call: *abi.He
         };
     }
     return .gone_through;
+}
+
+/// Reads up to `pages` pages of the safe step from page `call.next` of the
+/// memory on, counted through its regions one after another, and the parity
+/// page of the group each of the first pages of a region is the number of; and
+/// heals each that is not what its sum is of. `call.next` is then the page to
+/// go on from, 0 again after the last. A page in no layer's memory is passed
+/// over: there is nothing of it to be lost.
+pub fn patrol(memory: *Memory, pages: u64, call: *abi.Heal) c_int {
+    readOn(memory, pages, call) catch |failure| return switch (failure) {
+        error.Interrupted => -kernel.E.INTR,
+        else => |unread| Layer.errno(unread),
+    };
+    return 0;
+}
+
+fn readOn(memory: *Memory, pages: u64, call: *abi.Heal) Finding!void {
+    while (true) {
+        if (kernel.away.dying()) return error.Interrupted;
+        kernel.page.resched();
+        const region, const index = seen: {
+            memory.holdHeal();
+            defer memory.releaseHeal();
+            if (!Heal.goesOn(memory, call)) return;
+            if (Heal.standing(memory) != .on) {
+                call.failure = .not_healing;
+                return;
+            }
+            if (call.pages == pages) return;
+            const region, const index = pageAt(memory, &call.next);
+            call.next += 1;
+            // Said to go on from the start by the last page itself.
+            if (region.sibling == null and index + 1 == region.pages) call.next = 0;
+            call.pages += 1;
+            memory.together.patrolled += 1;
+            const heal = Heal.of(region).?;
+            if (index < heal.groups) if (heal.parity[index]) |page| {
+                _ = try healThere(heal, .{ .parity = index }, page, call);
+            };
+            if (region.chain.resident(index, heal.safe_depth) == null) continue;
+            _ = heal.safely(index, heal.scratch) catch |failure| switch (failure) {
+                error.Lost => break :seen .{ region, index },
+                else => return failure,
+            };
+            continue;
+        };
+        _ = try healSeen(region, index, call);
+    }
+}
+
+/// The region that has page `next` of the memory, and the page's index there;
+/// past the last page, `next` is 0 again.
+fn pageAt(memory: *const Memory, next: *u64) struct { *Region, u64 } {
+    const first = @atomicLoad(?*Region, &memory.regions, .acquire).?;
+    var region = first;
+    var index = next.*;
+    while (index >= region.pages) {
+        index -= region.pages;
+        region = region.sibling orelse {
+            next.* = 0;
+            return .{ first, 0 };
+        };
+    }
+    return .{ region, index };
 }
 
 /// The frames kept out of use, for every memory of the module.

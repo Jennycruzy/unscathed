@@ -10,8 +10,7 @@ those beside it).
 A caller turns healing on (`HEAL_ON`), builds the parity (`HEAL_BUILD`), and
 then again and again freezes a step (`HEAL_STEP`) and makes it safe
 (`HEAL_SAFE`). `HEAL_BACK`, which would take the memory back to its safe step,
-is declared and not built: on a memory that heals it answers `EOPNOTSUPP`. So
-does `HEAL_PATROL`.
+is declared and not built: on a memory that heals it answers `EOPNOTSUPP`.
 
 The code is in `worker/kernel/zig`: `Heal.zig` (what is kept of a region that
 heals; turning it on and off), `steps.zig` (steps) and `losses.zig` (lost
@@ -147,6 +146,15 @@ how many lost frames it found, pages it rebuilt and parity pages it made; with
 A page of the frozen step's new parity that is lost is dropped, and `HEAL_SAFE`
 goes through its group again before it switches the step in.
 
+### `HEAL_PATROL`
+
+Memory can also change with nothing to tell of it. `HEAL_PATROL` reads safe pages
+and parity pages, as many as it is asked for from the page it is given on, checks
+each against its sum, and has those that are not right made again. It answers the
+page to go on from, 0 once it has read the last; the pages of a memory's regions
+are counted through them. A page only a layer's file has is passed over. It is
+refused as `not_healing` until the first step is safe.
+
 ## Locks
 
 The module's lock, then the healing's lock of the memory, then one bucket of one
@@ -181,6 +189,7 @@ memory's regions; the others stay 0:
 | `silent` | those of them whose frame was not marked |
 | `last_bad_frame`, `last_bad_index` | the last found |
 | `stopped`, `stop_reason` | 1 once healing has stopped, and why |
+| `patrolled` | pages the patrol has gone through |
 | `not_ours` | frames the kernel said are lost that are not the memory's |
 | `walk_us_last` | how long the last look at every page took, in microseconds |
 | `retired_frames` | frames kept out of use, for every memory of the module |
