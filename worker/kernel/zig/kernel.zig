@@ -20,6 +20,8 @@ pub const Store = opaque {};
 pub const File = opaque {};
 pub const Inode = opaque {};
 pub const Buckets = opaque {};
+pub const Mutex = opaque {};
+pub const Watch = opaque {};
 pub const VmFault = opaque {};
 
 pub const parallel = struct {
@@ -67,6 +69,15 @@ pub const lock = struct {
     extern fn virtax_buckets_free(table: *Buckets) void;
     extern fn virtax_bucket_lock(table: *Buckets, bucket: u32) void;
     extern fn virtax_bucket_unlock(table: *Buckets, bucket: u32) void;
+    extern fn virtax_heal_lock_new() ?*Mutex;
+    extern fn virtax_heal_lock_free(which: *Mutex) void;
+    extern fn virtax_heal_lock(which: *Mutex) void;
+    extern fn virtax_heal_unlock(which: *Mutex) void;
+    /// The lock of one memory's healing (Heal.zig).
+    pub const newHeal = virtax_heal_lock_new;
+    pub const freeHeal = virtax_heal_lock_free;
+    pub const holdHeal = virtax_heal_lock;
+    pub const releaseHeal = virtax_heal_unlock;
     pub const hold = virtax_lock;
     pub const release = virtax_unlock;
     pub const newBuckets = virtax_buckets_new;
@@ -89,7 +100,7 @@ pub const store = struct {
     extern fn virtax_store_mark_absent(of: *Store, index: u64) void;
     extern fn virtax_store_take(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_next(of: *Store, index: *u64) bool;
-    extern fn virtax_store_export(of: *Store, to: *File) c_int;
+    extern fn virtax_store_export(of: *Store, to: *File, reached: *u64) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
     extern fn virtax_store_entry(of: *Store, index: u64) u64;
     extern fn virtax_store_look(of: *Store, index: u64, entry: *u64) ?*Page;
@@ -102,11 +113,22 @@ pub const store = struct {
     pub const put = virtax_store_put;
     extern fn virtax_store_bring(of: *Store, index: u64, entry: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
+    extern fn virtax_store_next_bad(of: *Store, index: *u64, end: u64) bool;
+    /// Moves `index` on to the next page before `end` whose frame is marked.
+    pub const nextBad = virtax_store_next_bad;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
-    extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page) ?*Page;
+    extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page, failed: *c_int) ?*Page;
     extern fn virtax_store_set(of: *Store, index: u64, page: *Page) c_int;
     extern fn virtax_store_unzero(of: *Store, index: u64, page: *Page) ?*Page;
     pub const set = virtax_store_set;
+    extern fn virtax_store_move(from: *Store, to: *Store, index: u64) void;
+    /// Moves the page `from` has at `index` into `to`, in place of what that
+    /// has there. It cannot fail, and the page is at no moment in neither.
+    pub const moveTo = virtax_store_move;
+    extern fn virtax_store_swap(of: *Store, index: u64, lost: *Page, page: *Page) bool;
+    /// Puts `page` in the place of `lost`, or answers false when that is not
+    /// there. The store's reference to `lost` is then the caller's.
+    pub const swap = virtax_store_swap;
     pub const unzero = virtax_store_unzero;
     pub const new = virtax_store_new;
     pub const free = virtax_store_free;
@@ -117,6 +139,7 @@ pub const store = struct {
     pub const markAbsent = virtax_store_mark_absent;
     pub const take = virtax_store_take;
     pub const next = virtax_store_next;
+    /// Writes the pages to a file; on a failure `reached` is the page it was at.
     pub const writeTo = virtax_store_export;
     pub const slot = virtax_store_slot;
     /// The whole entry of a page put away: its slot plus one, and the
@@ -130,6 +153,8 @@ pub const store = struct {
     pub const bring = virtax_store_bring;
     pub const drop = virtax_store_drop;
     pub const nextPage = virtax_store_next_page;
+    /// The page at `index` copied into `bounce`, or null: `failed` is then 0
+    /// where the store has none, else why it cannot be read.
     pub const read = virtax_store_read;
 };
 
@@ -149,6 +174,9 @@ pub const page = struct {
     extern fn virtax_zero_page() *Page;
     extern fn virtax_insert(fault: *VmFault, inserted: *Page, write: bool) u32;
     extern fn virtax_insert_near(fault: *VmFault, offset: i64, inserted: *Page) bool;
+    extern fn virtax_page_frame(which: *Page) u64;
+    /// The number of the page's frame.
+    pub const frame = virtax_page_frame;
     pub const new = virtax_page_new;
     /// Copies a page that may be lost: false, `to` then holding nothing to
     /// be used, when `from` is.
@@ -174,6 +202,46 @@ pub const heal = struct {
     /// `from`'s bytes in `into`, or false when `from` is marked or its
     /// memory answers the read with an error.
     pub const read = virtax_heal_read;
+    extern fn virtax_heal_tag(which: *Page, carried: u64) void;
+    extern fn virtax_heal_tag_of(which: *Page) u64;
+    extern fn virtax_heal_sum(of: *Page, seed: u64) u64;
+    extern fn virtax_heal_combine(into: *Page, with: *Page) void;
+    /// Has the page carry a number, which its frame keeps once it is lost.
+    pub const tag = virtax_heal_tag;
+    pub const tagOf = virtax_heal_tag_of;
+    /// The sum of the page's bytes, never 0.
+    pub const sum = virtax_heal_sum;
+    /// Makes `into` the exclusive or of itself and `with`.
+    pub const combine = virtax_heal_combine;
+};
+
+/// The frames the kernel says are lost, kept for one memory that heals, and
+/// the eventfd its caller is told by (c/watch.c).
+pub const watch = struct {
+    extern fn virtax_watch_new(descriptor: c_int, failed: *c_int) ?*Watch;
+    extern fn virtax_watch_free(which: *Watch) void;
+    extern fn virtax_watch_signal(which: *Watch) void;
+    extern fn virtax_watch_next(which: *Watch, frame: *u64) bool;
+    extern fn virtax_watch_missed(which: *Watch) bool;
+    extern fn virtax_frame_lost(frame: u64) void;
+    extern fn virtax_frame_page(frame: u64) ?*Page;
+    extern fn virtax_now_us() u64;
+    /// One that signals the eventfd `descriptor`, or none for -1; null on a
+    /// failure, `failed` saying which.
+    pub const new = virtax_watch_new;
+    pub const free = virtax_watch_free;
+    pub const signal = virtax_watch_signal;
+    /// The next frame said to be lost.
+    pub const next = virtax_watch_next;
+    /// Whether some were said to be that there was no room for, since last
+    /// asked.
+    pub const missed = virtax_watch_missed;
+    /// Says to every memory that heals that the frame is lost.
+    pub const frameLost = virtax_frame_lost;
+    /// The page of a frame, or null where there is no memory.
+    pub const page = virtax_frame_page;
+    /// A clock that only goes forward, in microseconds.
+    pub const now = virtax_now_us;
 };
 
 pub const file = struct {
@@ -292,18 +360,49 @@ pub const hooks = struct {
     /// page that did not find it in memory, before it goes on. A module built
     /// without the hooks has an empty inline function here (c/hooks.h).
     pub const holdLooked = virtax_hold_looked;
-    extern fn virtax_heal_destroy(which: *Page) c_int;
-    /// For the module's tests only (heal_hit): destroys the page's bytes and
-    /// has the kernel mark its frame. A module built without the hooks has an
+    extern fn virtax_heal_destroy(which: *Page, marked: bool) c_int;
+    /// For the module's tests only (heal_hit, heal_change): destroys the page's
+    /// bytes and, where asked, has the kernel mark its frame. A module built without the hooks has an
     /// inline function here that destroys nothing (c/hooks.h).
     pub const destroy = virtax_heal_destroy;
+    extern fn virtax_heal_allocates(now: bool) void;
+    /// For the module's tests only (fail_heal_alloc): the allocations of this
+    /// task from here on are healing's, or no longer. A module built without
+    /// the hooks has an empty inline function here (c/hooks.h).
+    pub const healAllocates = virtax_heal_allocates;
+    extern fn virtax_hold_heal_off() void;
+    /// For the module's tests only (hold_heal_off): holds the turning off of
+    /// healing once a region's pages are moved, before its chain is put back.
+    /// A module built without the hooks has an empty inline function here
+    /// (c/hooks.h).
+    pub const holdHealOff = virtax_hold_heal_off;
+    extern fn virtax_hold_heal_fold() void;
+    /// For the module's tests only (hold_heal_fold): holds a merge of safe steps
+    /// once their pages are gathered, before they are put in their place.
+    pub const holdHealFold = virtax_hold_heal_fold;
+    extern fn virtax_hold_heal_safe_read() void;
+    /// For the module's tests only (hold_heal_safe_read): holds the making safe
+    /// of a step once it has read the pages of one group.
+    pub const holdHealSafeRead = virtax_hold_heal_safe_read;
+    extern fn virtax_hold_heal_switch() void;
+    /// For the module's tests only (hold_heal_switch): holds the making safe of
+    /// a step that has gone through its pages before it switches it in.
+    pub const holdHealSwitch = virtax_hold_heal_switch;
+    extern fn virtax_hold_heal_rebuilt() void;
+    /// For the module's tests only (hold_heal_rebuilt): holds a page made again
+    /// from its group before it takes the lost one's place.
+    pub const holdHealRebuilt = virtax_hold_heal_rebuilt;
+    extern fn virtax_hold_heal_back() void;
+    /// For the module's tests only (hold_heal_back): holds a step back once the
+    /// regions have their safe layers, before the pages it dropped are unmapped.
+    pub const holdHealBack = virtax_hold_heal_back;
 };
 
 pub const away = struct {
     extern fn virtax_kept_add(slot: u64, page: *Page) void;
     extern fn virtax_kept_get(slot: u64) ?*Page;
     extern fn virtax_kept_take(slot: u64) ?*Page;
-    extern fn virtax_kept_copy(slot: u64, into: *Page) bool;
+    extern fn virtax_kept_copy(slot: u64, into: *Page) c_int;
     extern fn virtax_fail_writeback() bool;
     extern fn virtax_fail_read() bool;
     extern fn virtax_hold_writeback() void;

@@ -13,6 +13,12 @@ struct virtax_handle {
 	struct rw_semaphore finishing;
 };
 
+/*
+ * What the device answers for bytes whose memory is destroyed: a medium
+ * error, as a disk answers for a sector it cannot read (BLK_STS_MEDIUM).
+ */
+#define VIRTAX_MEDIUM_ERROR -ENODATA
+
 static int virtax_storage_device_open(struct inode *inode, struct file *file)
 {
 	file->private_data = NULL;
@@ -105,7 +111,9 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 /*
  * Reads the layer's pages a run (64 pages) at a time, so that pages put
  * away in consecutive slots are read from the file in one read each run
- * (virtax_storage_pages), not one page at a time.
+ * (virtax_storage_pages), not one page at a time. A page the layer does not
+ * have and one that cannot be read, its memory destroyed or its slot not read
+ * back, answer the same: neither has bytes to give.
  */
 static ssize_t virtax_storage_read(struct file *file, char __user *to, size_t count, loff_t *position)
 {
@@ -151,7 +159,7 @@ static ssize_t virtax_storage_read(struct file *file, char __user *to, size_t co
 			unsigned long left;
 
 			if (!pages[at]) {
-				failed = -ENODATA;
+				failed = VIRTAX_MEDIUM_ERROR;
 				break;
 			}
 			address = kmap_local_page(pages[at]);
@@ -246,7 +254,7 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 				put_page(run->pages[page]);
 		}
 		if (answer) {
-			failed = answer;
+			failed = answer == -EHWPOISON ? VIRTAX_MEDIUM_ERROR : answer;
 			bytes = laid * PAGE_SIZE > offset ? min_t(u64, bytes, laid * PAGE_SIZE - offset) : 0;
 		}
 		done += bytes;

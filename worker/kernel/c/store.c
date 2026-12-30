@@ -2,6 +2,7 @@
 #include <linux/spinlock.h>
 #include <linux/refcount.h>
 #include <linux/highmem.h>
+#include <linux/rcupdate_wait.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
 
@@ -105,7 +106,7 @@ static u64 virtax_slot_of(void *entry)
 
 void *virtax_store_new(void)
 {
-	struct virtax_store *store = kzalloc(sizeof(*store), GFP_KERNEL);
+	struct virtax_store *store = virtax_heal_alloc_fails() ? NULL : kzalloc(sizeof(*store), GFP_KERNEL);
 
 	if (!store)
 		return NULL;
@@ -289,7 +290,8 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
  * that this write covers whole is replaced too, and the slot is given back
  * by this write, as by every changer of an entry. A put-away page this
  * write covers only in part (its other bytes are in the slot), a mark or the
- * zero page (which no layer being handed in holds) fails the write there.
+ * zero page (which no layer being handed in holds) fails the write there, and
+ * so does a page it covers in part whose memory is destroyed: -EHWPOISON.
  * `*laid` says how many of the pages were dealt with.
  */
 int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **pages, bool *fresh,
@@ -314,7 +316,6 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 				u64 from = at ? 0 : offset;
 				u64 to = min_t(u64, PAGE_SIZE, offset + bytes - at * PAGE_SIZE);
 				u64 slot = virtax_slot_of(entry);
-				void *own;
 
 				if (slot && from == 0 && to == PAGE_SIZE) {
 					/* Replacing an entry that is there needs no node. */
@@ -331,14 +332,11 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 					failed = -ENOMEM;
 					break;
 				}
-				if (from != 0 || to != PAGE_SIZE) {
-					void *was = kmap_local_page(entry);
-
-					own = kmap_local_page(pages[at]);
-					memcpy(own, was, from);
-					memcpy(own + to, was + to, PAGE_SIZE - to);
-					kunmap_local(own);
-					kunmap_local(was);
+				if ((from != 0 || to != PAGE_SIZE) &&
+				    !(virtax_heal_read_part(pages[at], entry, 0, from) &&
+				      virtax_heal_read_part(pages[at], entry, to, PAGE_SIZE - to))) {
+					failed = -EHWPOISON;
+					break;
 				}
 				/* Replacing an entry that is there needs no node. */
 				xas_store(&xas, pages[at]);
@@ -470,18 +468,13 @@ bool virtax_store_drop(struct xarray *store, u64 index, struct page *page)
 	return true;
 }
 
-int virtax_store_set(struct xarray *store, u64 index, struct page *page)
+/* Puts `page` at `index`, the caller's reference now the store's, in place of what is there, which is freed. */
+static int virtax_store_replace(struct xarray *store, u64 index, struct page *page, gfp_t gfp)
 {
-	void *old;
+	void *old = xa_store(store, index, page, gfp);
 
-	if (page == virtax_zero_page())
-		get_page(page);
-	old = xa_store(store, index, page, GFP_KERNEL);
-	if (xa_is_err(old)) {
-		if (page == virtax_zero_page())
-			put_page(page);
+	if (xa_is_err(old))
 		return xa_err(old);
-	}
 	virtax_holds(store, virtax_counted(page));
 	if (old && !xa_is_value(old)) {
 		bool counted = virtax_counted(old);
@@ -493,6 +486,50 @@ int virtax_store_set(struct xarray *store, u64 index, struct page *page)
 		virtax_away_counted(store, -1);
 	}
 	return 0;
+}
+
+int virtax_store_set(struct xarray *store, u64 index, struct page *page)
+{
+	int failed;
+
+	if (page == virtax_zero_page())
+		get_page(page);
+	failed = virtax_store_replace(store, index, page, GFP_KERNEL);
+	if (failed && page == virtax_zero_page())
+		put_page(page);
+	return failed;
+}
+
+/*
+ * Moves the page `from` has at `index` into `to`, in place of what that has
+ * there. The caller keeps every other changer of either store away, and none
+ * of `from`'s pages is put away. The page is in `to` before it leaves `from`.
+ * It cannot fail: turning healing off must not, so the store's node is waited
+ * for as long as it takes.
+ */
+void virtax_store_move(struct xarray *from, struct xarray *to, u64 index)
+{
+	void *page = xa_load(from, index);
+
+	if (WARN_ON_ONCE(!page || xa_is_value(page)))
+		return;
+	get_page(page);
+	virtax_store_replace(to, index, page, GFP_KERNEL | __GFP_NOFAIL);
+	put_page(virtax_store_take(from, index));
+}
+
+/*
+ * Puts `page` in the place of `lost`, a page of memory for a page of memory:
+ * no count changes, and the entry is there, so no node is needed. The caller's
+ * reference to `page` is the store's then, and the store's to `lost` the
+ * caller's. False, with nothing changed, when `lost` is not there any more.
+ * The zero page and a page put away are no page's memory to replace.
+ */
+bool virtax_store_swap(struct xarray *store, u64 index, struct page *lost, struct page *page)
+{
+	if (WARN_ON_ONCE(!virtax_counted(lost)))
+		return false;
+	return xa_cmpxchg(store, index, lost, page, GFP_KERNEL) == lost;
 }
 
 struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *page)
@@ -541,23 +578,57 @@ bool virtax_store_next_page(struct xarray *store, u64 *index)
 }
 
 /*
- * The page at `index` copied into `bounce`, or NULL: where the store has no
- * page there (`*failed` 0), or where it is put away and its slot could not be
- * read (`*failed` -EIO), the entry still that very writing. A page that cannot
- * be read back is never given out as zeros: whatever asks for it fails.
+ * Moves `*index` on to the next page before `end` whose frame the kernel has
+ * marked. No lock is held but RCU's, let go of as it goes: a page that comes
+ * or goes meanwhile may be passed over, and what is found is to be looked at
+ * again by the caller.
  */
-static struct page *virtax_store_read_or_fail(struct xarray *store, u64 index, struct page *bounce, int *failed)
+bool virtax_store_next_bad(struct xarray *store, u64 *index, u64 end)
+{
+	XA_STATE(state, store, *index);
+	bool found = false;
+	void *entry;
+
+	rcu_read_lock();
+	xas_for_each(&state, entry, end - 1) {
+		if (!xas_retry(&state, entry) && !xa_is_value(entry) && virtax_heal_bad(entry)) {
+			*index = state.xa_index;
+			found = true;
+			break;
+		}
+		if (need_resched()) {
+			xas_pause(&state);
+			cond_resched_rcu();
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+/*
+ * The page at `index` copied into `bounce`, or NULL: where the store has no
+ * page there (`*failed` 0), where it is put away and its slot could not be
+ * read (`*failed` -EIO), the entry still that very writing, or where its
+ * memory is destroyed (`*failed` -EHWPOISON). A page that cannot be read is
+ * never given out as zeros, nor as what is left of it: whatever asks for it
+ * fails.
+ */
+struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce, int *failed)
 {
 	*failed = 0;
 	for (;;) {
 		u64 put_away;
 		struct page *page = virtax_store_get_held(store, index, &put_away);
-		bool read;
+		int read;
 
 		if (page) {
-			copy_highpage(bounce, page);
+			bool copied = virtax_heal_read(bounce, page);
+
 			put_page(page);
-			return bounce;
+			if (copied)
+				return bounce;
+			*failed = -EHWPOISON;
+			return NULL;
 		}
 		if (!put_away)
 			return NULL;
@@ -566,28 +637,22 @@ static struct page *virtax_store_read_or_fail(struct xarray *store, u64 index, s
 		 * after the read: else, or when the read failed because the entry
 		 * changed meanwhile (brought back, the file let go of), look again.
 		 */
-		read = virtax_away_read((put_away & VIRTAX_SLOT_MASK) - 1, bounce) == 0;
+		read = virtax_away_read((put_away & VIRTAX_SLOT_MASK) - 1, bounce);
 #ifdef VIRTAX_TEST_HOOKS
-		if (read)
+		if (!read)
 			virtax_away_hold_judged();
 #endif
 		if (virtax_store_entry(store, index) == put_away) {
-			if (read)
+			if (!read)
 				return bounce;
-			*failed = -EIO;
+			*failed = read == -EHWPOISON ? -EHWPOISON : -EIO;
 			return NULL;
 		}
 	}
 }
 
-struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce)
-{
-	int failed;
-
-	return virtax_store_read_or_fail(store, index, bounce, &failed);
-}
-
-int virtax_store_export(struct xarray *store, struct file *file)
+/* `*reached`: the page it has come to, which on -EHWPOISON is the one lost. */
+int virtax_store_export(struct xarray *store, struct file *file, u64 *reached)
 {
 	struct page *bounce = alloc_page(GFP_KERNEL);
 	unsigned long index;
@@ -607,7 +672,8 @@ int virtax_store_export(struct xarray *store, struct file *file)
 
 		if (xa_is_value(entry) && !xa_to_value(entry))
 			continue;
-		page = virtax_store_read_or_fail(store, index, bounce, &error);
+		*reached = index;
+		page = virtax_store_read(store, index, bounce, &error);
 		if (error)
 			goto out;
 		if (!page)

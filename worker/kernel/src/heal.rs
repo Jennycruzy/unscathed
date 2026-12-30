@@ -101,6 +101,8 @@ pub struct HealCounts {
     pub walk_us_last: u64,
     /// How long the longest merge of safe steps took, in microseconds.
     pub fold_us_max: u64,
+    /// Merges of safe steps given up, to be made after a later step.
+    pub folds_given_up: u32,
 }
 
 type Call = unsafe fn(RawFd, *mut abi::Heal) -> nix::Result<c_int>;
@@ -248,6 +250,7 @@ impl HealCounts {
             last_bad_index: encoded.last_bad_index,
             walk_us_last: encoded.walk_us_last,
             fold_us_max: encoded.fold_us_max,
+            folds_given_up: encoded.folds_given_up,
         })
     }
 }

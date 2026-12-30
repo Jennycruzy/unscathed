@@ -6,6 +6,8 @@ static struct page *virtax_zero;
 
 struct page *virtax_page_new(void)
 {
+	if (virtax_heal_alloc_fails())
+		return NULL;
 	return alloc_page(GFP_HIGHUSER | __GFP_ZERO);
 }
 
@@ -22,6 +24,11 @@ void virtax_page_get(struct page *page)
 bool virtax_page_mapped(struct page *page)
 {
 	return folio_mapped(page_folio(page));
+}
+
+u64 virtax_page_frame(struct page *page)
+{
+	return page_to_pfn(page);
 }
 
 struct page *virtax_zero_page(void)

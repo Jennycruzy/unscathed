@@ -10,7 +10,7 @@ static vm_fault_t virtax_answer(int answer)
 	case -ENOMEM:
 		return VM_FAULT_OOM;
 	case -EHWPOISON:
-		/* The page's bytes are gone: a bus error that says so (BUS_MCEERR_AR) and where, and KVM's lookup answers the same. */
+		/* The page's bytes are gone: a bus error that says so (BUS_MCEERR_AR), and where. */
 		return VM_FAULT_HWPOISON;
 	default:
 		return VM_FAULT_SIGBUS;

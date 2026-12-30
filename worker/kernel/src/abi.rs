@@ -362,7 +362,7 @@ pub struct HealCounts {
     pub fold_us_max: u64,
     pub stop_reason: u64,
     pub state: u32,
-    pub reserved: u32,
+    pub folds_given_up: u32,
 }
 
 pub const HEAL_OFF: u32 = 0;

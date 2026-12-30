@@ -17,9 +17,10 @@ use std::path::Path;
 pub use control::{Control, Held, Keeping, Listed, Told};
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, HealFailure, InMemory,
-    KeepTooSmall, LayerExists, LayerInUse, LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer,
-    NoSuchMemory, NoSuchRegion, NotShared, NotTogether, OutgoingFailure, PutAwayFailure,
-    RegionInUse, RemoveFailure, Unencodable, WriteFailure,
+    KeepTooSmall, LayerExists, LayerHealing, LayerInUse, LayerIncomplete, MapFailure,
+    MemoryHealing, MergeFailure, NoRoom, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared,
+    NotTogether, OutgoingFailure, PutAwayFailure, RegionHealing, RegionInUse, RemoveFailure,
+    Unencodable, WriteFailure,
 };
 pub use heal::{HealAnswer, HealCounts, HealState, HealStop, Healed};
 pub use memory::{Memory, Sealed};

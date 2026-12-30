@@ -3,6 +3,7 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Chain = @import("Chain.zig");
 const Layer = @import("Layer.zig");
+const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
 const E = kernel.E;
@@ -78,6 +79,10 @@ const most_sharing = 256;
 /// call's own stack.
 var shared_by: [most_sharing]*Region = undefined;
 var run: [run_pages]*kernel.Page = undefined;
+/// Where the pages of the run being put away are copied before they are
+/// written to the file: made with the file's slots, and let go of with them.
+var copies: ?*Copies = null;
+const Copies = [run_pages]*kernel.Page;
 const bound = 2048;
 const batch = bound / 2;
 
@@ -126,6 +131,11 @@ fn margin(limit: u64) u64 {
 
 pub fn usedPages() u64 {
     return @atomicLoad(u64, &used, .acquire);
+}
+
+/// Whether pages are put away, being put away, or may be from here on.
+pub fn inUse() bool {
+    return limited() or usedPages() != 0 or flushingPages() != 0;
 }
 
 fn flushingPages() u64 {
@@ -436,7 +446,8 @@ export fn virtax_away_listed() callconv(.c) bool {
 
 export fn virtax_away_read(slot: u64, into: *kernel.Page) callconv(.c) c_int {
     if (kernel.away.failRead()) return -E.IO;
-    if (kernel.away.keptCopy(slot, into)) return 0;
+    const kept = kernel.away.keptCopy(slot, into);
+    if (kept != -E.NOENT) return kept;
     beginReading();
     defer endReading();
     const cached = switch (stateOf(slot)) {
@@ -454,10 +465,11 @@ export fn virtax_away_read(slot: u64, into: *kernel.Page) callconv(.c) c_int {
 fn bringOne(layer: *Layer, index: u64, entry: u64) Layer.Error!?*kernel.Page {
     const slot = slotOf(entry) - 1;
     const page = kernel.page.new() orelse return error.OutOfMemory;
-    if (virtax_away_read(slot, page) != 0) {
+    const read = virtax_away_read(slot, page);
+    if (read != 0) {
         kernel.page.put(page);
         if (kernel.store.entry(layer.store, index) != entry) return null;
-        return error.Unreadable;
+        return if (read == -E.HWPOISON) error.Lost else error.Unreadable;
     }
     kernel.away.holdJudged();
     var brought = false;
@@ -733,7 +745,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
             break :blk advance() orelse return .none;
         };
         var index = hand;
-        if (@atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
+        if (@atomicLoad(u32, &layer.merging, .acquire) != 0 or layer.healing or !kernel.store.nextPage(layer.store, &index)) {
             if (advance() == null) {
                 wrapped += 1;
                 if (wrapped > 2) return .none;
@@ -808,6 +820,21 @@ fn unmap(layer: *Layer, index: u64, pages: u64) void {
     for (shared_by[0..count]) |region| region.zap(index, pages);
 }
 
+fn newCopies() ?*Copies {
+    const made = kernel.heap.make(Copies) orelse return null;
+    for (made, 0..) |*copy, at| copy.* = kernel.page.new() orelse {
+        for (made[0..at]) |before| kernel.page.put(before);
+        kernel.heap.free(made);
+        return null;
+    };
+    return made;
+}
+
+fn freeCopies(made: *Copies) void {
+    for (made) |copy| kernel.page.put(copy);
+    kernel.heap.free(made);
+}
+
 fn takeRun(most: u64, got: *u64) ?u64 {
     const first = takeSlot() orelse return null;
     var count: u64 = 1;
@@ -859,6 +886,7 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
         return dropped;
     }
     const target = file orelse return 0;
+    const copied = copies orelse return 0;
     var taken: u64 = 0;
     const first = takeRun(found, &taken) orelse return 0;
     const listed = pending_len;
@@ -867,12 +895,19 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
         pending_len += 1;
     }
     for (regions[0..count]) |region| region.zap(index, taken);
-    if (kernel.file.writeRun(target, first, pages, @intCast(taken)) != 0) {
-        for (0..taken) |offset| _ = change(first + offset, .unflushed, .abandoned);
+    // Copied first, as only that read of a page lost and not yet marked ends
+    // in an error: the file system's own would take the server down. The run
+    // ends before such a page, which stays in memory, marked from then on.
+    var sound: u64 = 0;
+    while (sound < taken and kernel.heal.read(copied[sound], pages[sound])) sound += 1;
+    for (sound..taken) |offset| _ = change(first + offset, .unflushed, .abandoned);
+    if (sound == 0) return 0;
+    if (kernel.file.writeRun(target, first, copied, @intCast(sound)) != 0) {
+        for (0..sound) |offset| _ = change(first + offset, .unflushed, .abandoned);
         return error.Unwritten;
     }
     var evicted: u64 = 0;
-    for (pages[0..taken], 0..) |page, offset| {
+    for (pages[0..sound], 0..) |page, offset| {
         if (kernel.store.putAway(layer.store, index + offset, page, first + offset)) {
             kernel.store.hold(layer.store);
             pending[listed + offset] = .{ .slot = first + offset, .store = layer.store, .index = index + offset };
@@ -892,6 +927,11 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
 const least_keep = 2;
 
 pub fn order(argument: *abi.PutAway) c_int {
+    // A healing layer's pages stay in memory, so a keep could not be held to.
+    if ((argument.into[0] != 0 or argument.keep != no_limit) and Memory.anyHealing()) {
+        argument.failure = .healing;
+        return 0;
+    }
     // Refused before anything of the put-away under way changes.
     if (argument.keep != no_limit and argument.keep / page_size < least_keep) {
         argument.failure = .keep_too_small;
@@ -925,6 +965,11 @@ pub fn order(argument: *abi.PutAway) c_int {
                 kernel.file.close(opened);
                 return -E.NOMEM;
             };
+            const made = newCopies() orelse {
+                kernel.heap.free(map);
+                kernel.file.close(opened);
+                return -E.NOMEM;
+            };
             var beyond = count;
             while (beyond < stateWords(count) * per_word) : (beyond += 1) {
                 map[beyond / per_word] |= @as(u64, @backingInt(State.used)) << shiftOf(beyond);
@@ -942,6 +987,7 @@ pub fn order(argument: *abi.PutAway) c_int {
             @atomicStore(?*kernel.File, &file, opened, .seq_cst);
             @atomicStore(?*kernel.File, &reader, kernel.file.openDirect(@ptrCast(&argument.into)), .seq_cst);
             @atomicStore(?[*]u64, &states, map, .seq_cst);
+            copies = made;
             @memcpy(&path, &argument.into);
         } else {
             // No machine is held to a keep while close waits for the reads on
@@ -1009,6 +1055,8 @@ pub fn close() void {
     if (was_reader) |opened| kernel.file.close(opened);
     if (was_file) |opened| kernel.file.close(opened);
     if (was_states) |map| kernel.heap.free(map);
+    if (copies) |made| freeCopies(made);
+    copies = null;
     for (pending[0..pending_len]) |entry| release(entry);
     for (draining[0..draining_len]) |entry| release(entry);
     pending_len = 0;

@@ -121,10 +121,16 @@ void virtax_away_report_failed(int failure, u64 pages, u64 restored, bool with_n
 			   with_next ? ", and the next batch's, written to the file before the failure was known, is put back with it" : "");
 }
 
-/* Copies the slot's kept page into `into`; false when none is kept. */
-bool virtax_kept_copy(u64 slot, struct page *into)
+/*
+ * Copies the slot's kept page into `into`: 0, -ENOENT when none is kept, or
+ * -EHWPOISON when its memory is destroyed. The file has its bytes by then, but
+ * only the batch's write-back says whether they reached the disk, so they are
+ * not read from there before it has.
+ */
+int virtax_kept_copy(u64 slot, struct page *into)
 {
 	struct page *page = NULL;
+	bool copied;
 	long at;
 
 	spin_lock(&virtax_kept_lock);
@@ -135,10 +141,10 @@ bool virtax_kept_copy(u64 slot, struct page *into)
 	}
 	spin_unlock(&virtax_kept_lock);
 	if (!page)
-		return false;
-	copy_highpage(into, page);
+		return -ENOENT;
+	copied = virtax_heal_read(into, page);
 	put_page(page);
-	return true;
+	return copied ? 0 : -EHWPOISON;
 }
 
 #ifdef VIRTAX_TEST_HOOKS

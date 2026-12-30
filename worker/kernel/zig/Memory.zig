@@ -2,6 +2,7 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const list = @import("list.zig");
 const names = @import("names.zig");
+const Heal = @import("Heal.zig");
 const Region = @import("Region.zig");
 
 const Memory = @This();
@@ -15,7 +16,21 @@ takers: u32,
 sealed_takes: u32,
 /// write() calls laying into the memory's regions now.
 laying: u32,
+/// Whether the memory heals. Every change but the last of a turn is made by
+/// the call that finds it `off` or `on`, under the module's lock, so that one
+/// call at a time turns it.
+healing: Healing,
+/// The file whose call turned healing on: once it goes, so does healing.
+healed_by: ?*anyopaque,
+/// The lock of the healing of all its regions (Heal.zig), which go from step
+/// to step together. Held by [`holdHeal`].
+heal_lock: *kernel.Mutex,
+/// What the healing of all its regions has in common. Under the healing's
+/// lock.
+together: Heal.Together,
 next: ?*Memory,
+
+pub const Healing = enum { off, turning_on, on, turning_off };
 
 pub var all: ?*Memory = null;
 
@@ -25,9 +40,14 @@ pub fn find(wanted: *const abi.Name) ?*Memory {
 
 pub fn create(name: abi.Name) ?*Memory {
     const memory = kernel.heap.make(Memory) orelse return null;
+    const heal_lock = kernel.lock.newHeal() orelse {
+        kernel.heap.free(memory);
+        return null;
+    };
     memory.* = .{
         .name = name,
         .inode = kernel.inode.new() orelse {
+            kernel.lock.freeHeal(heal_lock);
             kernel.heap.free(memory);
             return null;
         },
@@ -36,6 +56,10 @@ pub fn create(name: abi.Name) ?*Memory {
         .takers = 0,
         .sealed_takes = 0,
         .laying = 0,
+        .healing = .off,
+        .healed_by = null,
+        .heal_lock = heal_lock,
+        .together = .{},
         .next = all,
     };
     all = memory;
@@ -44,6 +68,7 @@ pub fn create(name: abi.Name) ?*Memory {
 
 pub fn destroy(memory: *Memory) void {
     kernel.inode.free(memory.inode);
+    kernel.lock.freeHeal(memory.heal_lock);
     kernel.heap.free(memory);
 }
 
@@ -111,6 +136,36 @@ pub fn isTaken(memory: *Memory) bool {
 /// is laid into it. Under the module's lock.
 pub fn isSealed(memory: *Memory) bool {
     return @atomicLoad(u32, &memory.sealed_takes, .acquire) != 0;
+}
+
+/// Under the module's lock.
+pub fn isHealing(memory: *const Memory) bool {
+    return memory.healing != .off;
+}
+
+/// Takes the lock of the healing of the memory's regions: after the module's
+/// lock, where both are held, and before any bucket.
+pub fn holdHeal(memory: *Memory) void {
+    kernel.lock.holdHeal(memory.heal_lock);
+}
+
+pub fn releaseHeal(memory: *Memory) void {
+    kernel.lock.releaseHeal(memory.heal_lock);
+}
+
+/// Whether any memory heals: then nothing is put away. Under the module's lock.
+pub fn anyHealing() bool {
+    var memory = all;
+    while (memory) |found| : (memory = found.next) if (found.isHealing()) return true;
+    return false;
+}
+
+/// Ends a turn: called by the one call that began it.
+pub fn setHealing(memory: *Memory, healing: Healing) void {
+    kernel.lock.hold();
+    defer kernel.lock.release();
+    memory.healing = healing;
+    if (healing == .off) memory.healed_by = null;
 }
 
 /// A write() begins laying into the memory, under the module's lock and

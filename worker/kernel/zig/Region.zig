@@ -4,6 +4,7 @@ const kernel = @import("kernel.zig");
 const list = @import("list.zig");
 const names = @import("names.zig");
 const Chain = @import("Chain.zig");
+const Heal = @import("Heal.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
 
@@ -24,6 +25,9 @@ below: [*]u64,
 words: u64,
 table: *kernel.Buckets,
 memory: ?*Memory,
+/// Set while the region heals: its chain then has layers of healing's on top
+/// of those the worker knows ([`known`]). Changed under the module's lock.
+heal: ?*Heal,
 pins: u32,
 /// 1 while a written() call tells the region's pages: one at a time, since
 /// one call clears a page's writable bit only for marks no other call took
@@ -87,6 +91,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
         .words = words,
         .table = table,
         .memory = null,
+        .heal = null,
         .pins = 0,
         .listing = 0,
         .freezing = 0,
@@ -121,14 +126,27 @@ pub fn firstPage(region: *const Region) u64 {
     return region.at / kernel.page_size;
 }
 
+/// The region's chain as the worker knows it, its own layer the last: while
+/// the region heals that is the one before healing, whose own layer is frozen
+/// meanwhile, and no layer of healing's is ever told. Under the module's lock.
+pub fn known(region: *const Region) *const Chain {
+    return if (Heal.of(region)) |heal| heal.before else region.chain;
+}
+
+/// Whether the region's memory heals, or is just being turned to or from it:
+/// its layers are healing's to change. Under the module's lock.
+pub fn isHealing(region: *const Region) bool {
+    return if (region.memory) |memory| memory.isHealing() else false;
+}
+
 pub fn describe(region: *const Region, into: *abi.Region) void {
-    const chain = region.chain;
+    const chain = region.known();
     @memset(std.mem.asBytes(into), 0);
     into.name = region.name;
     into.size = region.pages * kernel.page_size;
     into.depth = chain.depth;
     for (chain.layers[0..chain.depth], 0..) |layer, index| {
-        into.chain[index] = .{ .name = layer.name, .is = layer.is, .reserved = 0 };
+        into.chain[index] = .{ .name = layer.name, .is = if (layer == chain.top()) .own else layer.is, .reserved = 0 };
     }
 }
 
@@ -233,14 +251,21 @@ pub fn markAllMappedBelow(region: *Region) void {
     for (region.below[0..region.words]) |*word| @atomicStore(u64, word, ~@as(u64, 0), .monotonic);
 }
 
-/// Marks a page given back as written, so that `written` tells it: what the
-/// machine sees there changed to what the layers below have, or zeros, and
-/// whoever reads the region in rounds must read it again. It is mapped
-/// nowhere afterwards, so it is not writable.
+/// Marks as written a page its own layer no longer has, given back or gone with
+/// a step of healing's, so that `written` tells it: what the machine sees there
+/// changed to what the layers below have, or zeros, and whoever reads the region
+/// in rounds must read it again. It is mapped nowhere afterwards, so it is not
+/// writable.
 pub fn markReleased(region: *Region, index: u64) void {
     const bit = @as(u64, 1) << @intCast(index % 64);
     _ = @atomicRmw(u64, &region.written[index / 64], .Or, bit, .monotonic);
     _ = @atomicRmw(u64, &region.writable[index / 64], .And, ~bit, .monotonic);
+}
+
+/// Whether the region may map the page writable: its own layer then has it.
+pub fn isWritable(region: *const Region, index: u64) bool {
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    return @atomicLoad(u64, &region.writable[index / 64], .monotonic) & bit != 0;
 }
 
 pub fn markWritten(region: *Region, index: u64) void {

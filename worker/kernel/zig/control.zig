@@ -10,6 +10,7 @@ const written = @import("written.zig");
 const read = @import("read.zig");
 const write = @import("write.zig");
 const Layer = @import("Layer.zig");
+const losses = @import("losses.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
@@ -56,6 +57,10 @@ fn createRegion(argument: *abi.Create) c_int {
             argument.missing = name.*;
             return failed(argument, .no_such_layer);
         };
+        if (layer.healing) {
+            argument.missing = name.*;
+            return failed(argument, .healing);
+        }
         if (layer.is == .own) return -E.INVAL;
         if (!layer.isWhole()) {
             argument.missing = name.*;
@@ -71,7 +76,9 @@ fn createRegion(argument: *abi.Create) c_int {
 /// Writes a shared layer out to a file: found and held under the module's
 /// lock, written with it released, as `readPages` reads a region, so that no
 /// fault waits behind the write. A page that cannot be read back fails the
-/// export (-EIO), and the file is not to be taken for the layer.
+/// export (-EIO), as does one whose memory is destroyed (-EHWPOISON), and the
+/// file is not to be taken for the layer; but where a region that heals over
+/// the layer makes the page again, the layer is written out from the start.
 fn exportLayer(argument: *abi.Export) c_int {
     if (!names.isValidPath(&argument.to)) return -E.INVAL;
     kernel.lock.hold();
@@ -79,9 +86,10 @@ fn exportLayer(argument: *abi.Export) c_int {
         kernel.lock.release();
         return failed(argument, .no_such_layer);
     };
-    if (layer.is != .shared) {
+    if (layer.healing or layer.is != .shared) {
+        const healing = layer.healing;
         kernel.lock.release();
-        return failed(argument, .not_shared);
+        return failed(argument, if (healing) .healing else .not_shared);
     }
     layer.hold();
     kernel.lock.release();
@@ -89,9 +97,13 @@ fn exportLayer(argument: *abi.Export) c_int {
     var size: u64 = 0;
     const file = kernel.file.open(@ptrCast(&argument.to), true, &size) orelse return -E.NOENT;
     defer kernel.file.close(file);
-    const answer = kernel.store.writeTo(layer.store, file);
-    if (answer < 0) return answer;
-    return done(argument);
+    var reached: u64 = 0;
+    while (true) {
+        const answer = kernel.store.writeTo(layer.store, file, &reached);
+        if (answer == 0) return done(argument);
+        if (answer != -E.HWPOISON) return answer;
+        if (!(losses.healLayerPage(layer, reached) catch |failure| return Layer.errno(failure))) return answer;
+    }
 }
 
 fn mapRegion(argument: *abi.Map) c_int {
@@ -102,6 +114,7 @@ fn mapRegion(argument: *abi.Map) c_int {
     if (region.memory != null or region.isWritten()) return -E.BUSY;
     const existing = Memory.find(&argument.into);
     if (existing) |memory| {
+        if (memory.isHealing()) return failed(argument, .healing);
         if (memory.overlaps(argument.at / page_size, region.pages)) return -E.INVAL;
     }
     const memory = existing orelse Memory.create(argument.into) orelse return -E.NOMEM;
@@ -112,6 +125,7 @@ fn mapRegion(argument: *abi.Map) c_int {
 fn freezeRegion(argument: *abi.Freeze) c_int {
     if (!names.isValid(&argument.own)) return -E.INVAL;
     const region = Region.find(&argument.region.name) orelse return failed(argument, .no_such_region);
+    if (region.isHealing()) return failed(argument, .healing);
     // A region a write() lays into is frozen only once that write has ended:
     // each of its groups lays into the layer on top as it finds it, so one
     // frozen meanwhile would hold part of the write and its new layer the
@@ -152,6 +166,7 @@ const Merging = struct {
 fn beginMerge(argument: *abi.Merge, merging: *Merging) c_int {
     if (!names.isValid(&argument.as) or argument.count == 0 or argument.count > abi.most_layers) return -E.INVAL;
     const region = Region.find(&argument.region.name) orelse return failed(argument, .no_such_region);
+    if (region.isHealing()) return failed(argument, .healing);
     if (Layer.find(&argument.as) != null) return failed(argument, .layer_exists);
     const merged = argument.layers[0..argument.count];
     for (merged) |*name| {
@@ -176,21 +191,18 @@ fn beginMerge(argument: *abi.Merge, merging: *Merging) c_int {
 }
 
 /// Under the module's lock: the merge checked again, as its region may have
-/// been removed, or its layers forgotten or its name taken, while it
-/// gathered, and then `merged` put in their place.
+/// been removed or turned to healing, or its layers forgotten or its name
+/// taken, while it gathered, and then `merged` put in their place.
 fn placeMerge(argument: *abi.Merge, merging: *const Merging, merged: *Layer, gathered: bool) c_int {
     const region = Region.find(&argument.region.name) orelse return failed(argument, .no_such_region);
     if (region != merging.region or region.pages != merging.pages) return failed(argument, .no_such_region);
+    if (region.isHealing()) return failed(argument, .healing);
     if (Layer.find(&argument.as) != null) return failed(argument, .layer_exists);
     const at = merge.find(region.chain, argument.layers[0..argument.count]) orelse return failed(argument, .not_together);
     for (region.chain.layers[at .. at + argument.count], merging.layers[0..merging.count]) |found, held| {
         if (found != held) return failed(argument, .not_together);
     }
-    @call(.never_inline, merge.place, .{ region, at, argument.count, merged, gathered }) catch |failure| return switch (failure) {
-        error.OutOfMemory => -E.NOMEM,
-        error.Unreadable => -E.IO,
-        error.Lost => -E.HWPOISON,
-    };
+    @call(.never_inline, merge.place, .{ region, at, argument.count, merged, gathered }) catch |failure| return Layer.errno(failure);
     region.describe(&argument.region);
     return done(argument);
 }
@@ -217,11 +229,7 @@ fn mergeApart(bytes: [*]u8) c_int {
     kernel.hooks.holdMergeGathering();
     const gathered = @call(.never_inline, merge.gatherApart, .{ merged, layers }) catch |failure| {
         merged.put();
-        return switch (failure) {
-            error.OutOfMemory => -E.NOMEM,
-            error.Unreadable => -E.IO,
-            error.Lost => -E.HWPOISON,
-        };
+        return Layer.errno(failure);
     };
     kernel.hooks.holdMergeGathered();
     kernel.lock.hold();
@@ -282,7 +290,7 @@ fn listRegions(argument: *abi.Regions) c_int {
         defer total += 1;
         if (total < argument.from or count >= most) continue;
         const entry = &listed.?[count];
-        const own = region.chain.top();
+        const own = region.known().top();
         @memset(std.mem.asBytes(entry), 0);
         entry.region = region.name;
         entry.own = own.name;
@@ -372,6 +380,10 @@ fn writePages(argument: *abi.Write) c_int {
         kernel.lock.release();
         return failed(argument, .no_such_region);
     };
+    if (region.isHealing()) {
+        kernel.lock.release();
+        return failed(argument, .healing);
+    }
     // The memory the write lays into is the one it began laying into, kept
     // here: the region's own may be read again only under the module's lock.
     const laying = region.memory;
@@ -416,7 +428,8 @@ fn locked(command: u32, argument: [*]u8) c_int {
     kernel.lock.hold();
     const answer = switch (command) {
         abi.control.import => importLayer(@ptrCast(@alignCast(argument))),
-        abi.control.create => createRegion(@ptrCast(@alignCast(argument))),
+        // Its list of the layers under the region is on a frame of its own.
+        abi.control.create => @call(.never_inline, createRegion, .{@as(*abi.Create, @ptrCast(@alignCast(argument)))}),
         abi.control.map => mapRegion(@ptrCast(@alignCast(argument))),
         abi.control.freeze => freezeRegion(@ptrCast(@alignCast(argument))),
         abi.control.receive => receiveLayer(@ptrCast(@alignCast(argument))),

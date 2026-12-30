@@ -72,9 +72,37 @@ static inline void virtax_hold_looked(void)
 }
 
 /* A module without the hooks destroys no page. */
-static inline int virtax_heal_destroy(void *page)
+static inline int virtax_heal_destroy(void *page, bool marked)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline void virtax_heal_allocates(bool now)
+{
+}
+
+static inline void virtax_hold_heal_off(void)
+{
+}
+
+static inline void virtax_hold_heal_fold(void)
+{
+}
+
+static inline void virtax_hold_heal_safe_read(void)
+{
+}
+
+static inline void virtax_hold_heal_switch(void)
+{
+}
+
+static inline void virtax_hold_heal_rebuilt(void)
+{
+}
+
+static inline void virtax_hold_heal_back(void)
+{
 }
 #endif
 

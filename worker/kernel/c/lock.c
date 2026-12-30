@@ -43,6 +43,35 @@ void virtax_bucket_unlock(struct mutex *table, u32 bucket)
 	mutex_unlock(&table[bucket]);
 }
 
+/*
+ * The lock of one memory's healing: a mutex of its own class, apart from the
+ * buckets', as it is held while a bucket is taken.
+ */
+struct mutex *virtax_heal_lock_new(void)
+{
+	struct mutex *lock = virtax_alloc(sizeof(*lock));
+
+	if (lock)
+		mutex_init(lock);
+	return lock;
+}
+
+void virtax_heal_lock_free(struct mutex *lock)
+{
+	mutex_destroy(lock);
+	virtax_free(lock);
+}
+
+void virtax_heal_lock(struct mutex *lock)
+{
+	mutex_lock(lock);
+}
+
+void virtax_heal_unlock(struct mutex *lock)
+{
+	mutex_unlock(lock);
+}
+
 void virtax_full_barrier(void)
 {
 	smp_mb();

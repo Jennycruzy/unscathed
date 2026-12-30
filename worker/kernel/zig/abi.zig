@@ -27,9 +27,9 @@ pub const Failure = enum(u32) {
     not_healing = 14,
     /// The processor or the kernel cannot mark a lost page, or read one and go on.
     cannot_survive_bad_read = 15,
-    /// A layer of the memory is still being received.
+    /// The memory is taken open: pages may still be laid into it.
     not_whole = 16,
-    /// The step before is frozen and not yet safe.
+    /// The step before is frozen and not yet safe, or the one to go back to is not the safe one.
     step_not_safe = 17,
     /// Pages are being put away.
     put_away_in_use = 18,
@@ -350,7 +350,7 @@ pub const HealCounts = extern struct {
     fold_us_max: u64,
     stop_reason: u64,
     state: HealState,
-    reserved: u32,
+    folds_given_up: u32,
 };
 
 const kind = 'x';
