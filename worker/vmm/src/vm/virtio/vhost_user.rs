@@ -449,9 +449,11 @@ pub struct OtherQueues {
 
 impl Join {
     /// Asks the storage server for the volume and opens a new link to it,
-    /// served with the queues the block was made with.
+    /// served with the queues the block was made with. A volume whose writes
+    /// are kept pending has them kept again before anything of it is served.
     fn open(&self) -> anyhow::Result<(Link, Lease)> {
         let lease = self.storage.attach(&self.volume, &self.block)?;
+        self.storage.pend_again(&self.volume)?;
         let stream = connect(lease.socket())?;
         let link = Link::open(stream, self.volume.clone(), self.cpus)?;
         if link.queues != self.queues {
@@ -1123,6 +1125,16 @@ impl Backend for VhostUserBlock {
         let Err(first) = self.start(&activation) else {
             return Ok(());
         };
+        // Here and nowhere else a new link's rings start. The machine's
+        // requests since its last step were answered by the storage server
+        // that kept them pending, and are on the disk of no other: what
+        // serves the block next may lack them, so the machine goes on with
+        // it only from a step it is set back to.
+        if activation.activated != super::Activated::SteppedBack
+            && self.join.storage.pends(&self.volume)
+        {
+            return Err(first.context(super::OnlySetBack(self.volume.to_string())));
+        }
         tracing::warn!(volume = %self.volume, error = format!("{first:#}"), "the block's link is down; the block is joined to the storage server again");
         self.connect()
             .and_then(|()| self.start(&activation))
@@ -1252,6 +1264,9 @@ impl Backend for VhostUserBlock {
         let (join, ready) = (self.join.clone(), Arc::downgrade(&self.ready));
         Some(Arc::new(move |keep: &super::Keep<'_>| {
             let ready = ready.upgrade().ok_or(super::Unjoined::Gone)?;
+            if join.storage.pends(&join.volume) {
+                return Err(super::Unjoined::OnlySetBack);
+            }
             if ready
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2446,6 +2461,155 @@ mod tests {
             at(&refusing, SET_INFLIGHT_FD) < at(&refusing, SET_VRING_NUM),
             "the rings are set after the refused region: {refusing:?}"
         );
+    }
+
+    /// A storage server that keeps each volume's writes pending and says how
+    /// many attaches it was asked for.
+    #[derive(Default, Clone)]
+    struct Pending(Arc<AtomicU64>);
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for Pending {
+        async fn attach(
+            &self,
+            request: tonic::Request<virtax_storage::AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::AttachAnswer {
+                attached: request.into_inner().volume,
+                attachment: self.0.fetch_add(1, Ordering::SeqCst) + 1,
+            }))
+        }
+
+        async fn detach(
+            &self,
+            request: tonic::Request<virtax_storage::DetachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::DetachAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::DetachAnswer {
+                detached: request.into_inner().volume,
+                superseded: false,
+            }))
+        }
+
+        async fn pend(
+            &self,
+            request: tonic::Request<virtax_storage::PendRequest>,
+        ) -> Result<tonic::Response<virtax_storage::PendAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::PendAnswer {
+                pending: 7,
+                committed: request.into_inner().step,
+            }))
+        }
+    }
+
+    /// A block whose writes are kept pending and whose link is down is not
+    /// joined to another session as its machine goes on, only as the machine
+    /// is set back.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_block_whose_writes_are_kept_pending_is_joined_again_only_as_its_machine_is_set_back() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = Arc::new(
+            crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
+        );
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 2, 0).expect("MSI-X"));
+        let backing = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        backing.set_len(0x10000).unwrap();
+        let memory = GuestMemoryMmap::from_ranges_with_files([(
+            GuestAddress(0),
+            0x10000,
+            Some(vm_memory::FileOffset::new(backing, 0)),
+        )])
+        .unwrap();
+        let activation = |activated| {
+            let mut queue = Queue::new(256).unwrap();
+            queue.set_size(16);
+            queue.set_desc_table_address(Some(0x1000), Some(0));
+            queue.set_avail_ring_address(Some(0x2000), Some(0));
+            queue.set_used_ring_address(Some(0x3000), Some(0));
+            queue.set_ready(true);
+            Activation {
+                activated,
+                memory: memory.clone(),
+                features: VERSION_1,
+                queues: vec![Some(Active {
+                    queue,
+                    kick: EventFd::new(0).unwrap(),
+                    interrupt: Interrupt {
+                        msix: msix.clone(),
+                        vector: 0,
+                    },
+                })],
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let blocks = directory.path().join("blocks.sock");
+        let vhost = directory.path().join("vhost");
+        std::fs::create_dir(&vhost).unwrap();
+        let volume = VolumeName::from("kept");
+        let server = Pending::default();
+        let stop = tokio_util::sync::CancellationToken::new();
+        runtime.block_on(async {
+            let router = tonic::transport::Server::builder().add_service(
+                virtax_storage::storage_server::StorageServer::new(server.clone()),
+            );
+            let (at, stopping) = (blocks.clone(), stop.clone());
+            tokio::spawn(async move { virtax_program::serve_unix(router, &at, stopping).await });
+            while !blocks.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let listener =
+            std::os::unix::net::UnixListener::bind(crate::storage::socket(&vhost, &volume))
+                .unwrap();
+        let asked = Asked::default();
+        let serving = std::thread::spawn({
+            let asked = asked.clone();
+            move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_inflight_refusing(stream, asked, false);
+            }
+        });
+        let storage = crate::storage::Storage::new(&blocks, runtime.handle().clone());
+        let mut block = VhostUserBlock::pending(
+            storage.clone(),
+            volume.clone(),
+            virtax_machine::BlockName::from("root"),
+            1,
+            1,
+        );
+        storage.pend(&volume, 0).unwrap();
+        for activated in [
+            Activated::AfterPause,
+            Activated::ByDriver,
+            Activated::FromState,
+        ] {
+            let refused = block.activate(activation(activated)).unwrap_err();
+            assert!(
+                refused
+                    .downcast_ref::<crate::vm::virtio::OnlySetBack>()
+                    .is_some(),
+                "{refused:#}"
+            );
+        }
+        let rejoin = block.rejoiner().expect("a block can be joined again");
+        assert!(matches!(
+            rejoin(&|_| true),
+            Err(crate::vm::virtio::Unjoined::OnlySetBack)
+        ));
+        assert_eq!(server.0.load(Ordering::SeqCst), 0, "nothing was attached");
+        block
+            .activate(activation(Activated::SteppedBack))
+            .expect("the machine is set back");
+        assert_eq!(server.0.load(Ordering::SeqCst), 1);
+        // Read once the server has taken everything sent.
+        drop(block);
+        serving.join().unwrap();
+        assert!(at(&asked.lock().unwrap(), SET_VRING_NUM).is_some());
+        stop.cancel();
     }
 
     const SET_VRING_KICK: u32 = 12;

@@ -183,7 +183,17 @@ pub enum Unjoined {
     Held,
     /// The backend cannot be had yet.
     Failed(anyhow::Error),
+    /// A block whose writes are kept pending: it is joined only as its
+    /// machine is set back.
+    OnlySetBack,
 }
+
+/// Why a block whose link broke is not joined to another and carried on.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the link of {0} broke while its writes are kept pending: it is joined again only once the machine is set back to its last step"
+)]
+pub struct OnlySetBack(pub String);
 
 pub trait Backend: Send {
     fn id(&self) -> u16;

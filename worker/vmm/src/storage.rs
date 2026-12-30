@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::runtime::Handle;
@@ -9,7 +11,10 @@ use tracing::Instrument;
 use virtax_machine::{BlockName, MachineId, VolumeName};
 use virtax_program::telemetry::grpc::{GrpcClientService, always_traced, traced_channel};
 use virtax_storage::storage_client::StorageClient;
-use virtax_storage::{AttachRequest, DetachRequest};
+use virtax_storage::{
+    AbandonRequest, AttachRequest, CommitRequest, CutAnswer, CutRequest, DetachRequest, GoRequest,
+    NotPending, PendAnswer, PendRequest,
+};
 
 /// The longest a vmm waits for the storage server to answer that it let a
 /// volume go: past it the vmm goes on, and its end closes the volume's link.
@@ -21,6 +26,12 @@ pub const DETACH_BOUND: Duration = Duration::from_secs(10);
 /// server that is wedged.
 pub const ATTACH_BOUND: Duration = Duration::from_secs(10);
 
+/// The longest a vmm waits for the answer to an order about a volume's
+/// pending writes: longer than the storage server waits for the volume's
+/// rings to stand still. A commit of many writes may take longer; it goes on
+/// there, and is asked for again.
+pub const ORDER_BOUND: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 pub struct Storage {
     client: StorageClient<GrpcClientService<Channel>>,
@@ -30,6 +41,70 @@ pub struct Storage {
     attach_bound: Duration,
     /// The machine this vmm runs, said at every attach.
     machine: Option<MachineId>,
+    /// The volumes whose writes this vmm has kept pending.
+    pended: Arc<Mutex<HashMap<VolumeName, Pended>>>,
+}
+
+/// What this vmm knows of a volume whose writes are kept pending: what it
+/// needs to tell, of a storage server that no longer has them, whether the
+/// machine can be set back to what the disk holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pended {
+    /// What the orders name them by, in the storage server that has them.
+    number: u64,
+    /// The last step known to be on the disk.
+    committed: u64,
+    /// The last step whose commit was asked for: past `committed` until it
+    /// is answered done, some of it may be on the disk and some not.
+    asked: u64,
+    /// Whether the machine may have been answered writes that are on no disk:
+    /// from the go, until it is set back to `committed`.
+    owes: bool,
+}
+
+/// Why an order about a volume's pending writes was not carried out.
+#[derive(Debug, thiserror::Error)]
+pub enum Undone {
+    #[error("the writes of {0} are not kept pending for this machine")]
+    NotKept(VolumeName),
+    /// Whether it was carried out is not known: it is to be asked again.
+    #[error(
+        "the storage server has not answered the order about the pending writes of {volume}: {status}"
+    )]
+    Unanswered {
+        volume: VolumeName,
+        status: tonic::Status,
+    },
+    /// The storage server was started again since: the machine is to be set
+    /// back to step `committed`, which is what the disk is at.
+    #[error(
+        "the storage server no longer has the writes of {volume} since step {committed}: the machine must be set back to that step"
+    )]
+    Gone { volume: VolumeName, committed: u64 },
+    /// Writes of a step the machine cannot be set back before are gone, or
+    /// may be: its disk can no longer be made what the machine was told it
+    /// is, and the machine must stop.
+    #[error(
+        "writes of {volume} up to step {step} were answered and are lost: the storage server that kept them ended before step {step} was known to be on the disk. The machine cannot go on"
+    )]
+    Lost { volume: VolumeName, step: u64 },
+    /// A pending write changed in the storage server's memory: the step can
+    /// never be committed, and the machine must stop if it cannot be set back
+    /// before it.
+    #[error("the pending writes of {volume} are damaged: {reason}")]
+    Damaged { volume: VolumeName, reason: String },
+    #[error("the storage server refuses the order about the pending writes of {volume}: {reason}")]
+    Refused { volume: VolumeName, reason: String },
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the storage server says that what kept a volume's writes pending
+/// is not there.
+fn is_gone(status: &tonic::Status) -> bool {
+    virtax_program::failure_detail::<NotPending>(status, "virtax.storage.NotPending").is_some()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +190,7 @@ impl Storage {
             detach_bound: DETACH_BOUND,
             attach_bound: ATTACH_BOUND,
             machine: None,
+            pended: Arc::default(),
         }
     }
 
@@ -187,6 +263,254 @@ impl Storage {
                 },
             }),
         }
+    }
+}
+
+/// The orders about the writes of a volume that the storage server keeps
+/// pending, step by step (`heal/docs/disk.md`). Each may be asked for again
+/// after [`Undone::Unanswered`].
+impl Storage {
+    /// Has the writes of `volume`, which is attached, kept pending from here
+    /// on, its disk being at `step`. Nothing is taken from its rings until
+    /// [`Self::go`].
+    pub fn pend(&self, volume: &VolumeName, step: u64) -> Result<(), Undone> {
+        let answer = self.ask_to_pend(volume, step)?;
+        locked(&self.pended).insert(
+            volume.clone(),
+            Pended {
+                number: answer.pending,
+                committed: answer.committed,
+                asked: answer.committed,
+                owes: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn ask_to_pend(&self, volume: &VolumeName, step: u64) -> Result<PendAnswer, Undone> {
+        let request = PendRequest {
+            volume: volume.to_string(),
+            on: true,
+            step,
+        };
+        let mut client = self.client.clone();
+        self.order(async move { client.pend(request).await })
+            .map_err(|status| undone(volume, status))
+    }
+
+    /// Has the writes of `volume` go straight to its disk again: refused
+    /// while any is pending.
+    pub fn pend_no_more(&self, volume: &VolumeName) -> Result<(), Undone> {
+        self.known(volume)?;
+        let request = PendRequest {
+            volume: volume.to_string(),
+            on: false,
+            step: 0,
+        };
+        let mut client = self.client.clone();
+        self.order(async move { client.pend(request).await })
+            .map_err(|status| undone(volume, status))?;
+        locked(&self.pended).remove(volume);
+        Ok(())
+    }
+
+    /// Whether the writes of `volume` are kept pending for this vmm.
+    pub fn pends(&self, volume: &VolumeName) -> bool {
+        locked(&self.pended).contains_key(volume)
+    }
+
+    /// Asked as `volume` is attached again, once its machine is set back and
+    /// before any of its rings starts: has its writes kept pending again. The
+    /// storage server that kept them still does, or the machine owes nothing
+    /// of what it kept; otherwise the volume is not to be served.
+    pub(crate) fn pend_again(&self, volume: &VolumeName) -> Result<(), Undone> {
+        let Ok(known) = self.known(volume) else {
+            return Ok(());
+        };
+        let answer = self.ask_to_pend(volume, known.committed)?;
+        if answer.pending != known.number && known.owes {
+            return Err(known.without(volume));
+        }
+        if let Some(pended) = locked(&self.pended).get_mut(volume) {
+            pended.number = answer.pending;
+        }
+        Ok(())
+    }
+
+    /// Ends step `step` of `volume`: everything taken from its rings is
+    /// answered and pending, and nothing more is taken until [`Self::go`].
+    pub fn cut(&self, volume: &VolumeName, step: u64) -> Result<CutAnswer, Undone> {
+        let known = self.known(volume)?;
+        let request = CutRequest {
+            volume: volume.to_string(),
+            pending: known.number,
+            step,
+        };
+        let mut client = self.client.clone();
+        self.order(async move { client.cut(request).await })
+            .map_err(|status| match is_gone(&status) {
+                true => known.without(volume),
+                false => undone(volume, status),
+            })
+    }
+
+    /// Has the rings of `volume` taken from again.
+    pub fn go(&self, volume: &VolumeName) -> Result<(), Undone> {
+        // Owed from before it is asked: an answer lost is no writes unmade.
+        let known = self.note(volume, |pended| pended.owes = true)?;
+        let request = GoRequest {
+            volume: volume.to_string(),
+            pending: known.number,
+        };
+        let mut client = self.client.clone();
+        self.order(async move { client.go(request).await })
+            .map(drop)
+            .map_err(|status| match is_gone(&status) {
+                true => known.without(volume),
+                false => undone(volume, status),
+            })
+    }
+
+    /// Has every write of `volume` up to step `step` written to its disk and
+    /// flushed. It is asked for once the machine can no longer be set back
+    /// before `step`: a storage server that no longer has the writes, having
+    /// ended before the commit or in it, has lost them.
+    pub fn commit(&self, volume: &VolumeName, step: u64) -> Result<(), Undone> {
+        let known = self.known(volume)?;
+        if step <= known.committed {
+            return Ok(());
+        }
+        self.note(volume, |pended| pended.asked = pended.asked.max(step))?;
+        let request = CommitRequest {
+            volume: volume.to_string(),
+            pending: known.number,
+            step,
+        };
+        let mut client = self.client.clone();
+        self.order(async move { client.commit(request).await })
+            .map_err(|status| match is_gone(&status) {
+                true => Undone::Lost {
+                    volume: volume.clone(),
+                    step,
+                },
+                false => undone(volume, status),
+            })?;
+        self.note(volume, |pended| {
+            pended.committed = pended.committed.max(step);
+        })?;
+        Ok(())
+    }
+
+    /// Has every write of `volume` since step `after` forgotten, the machine
+    /// being set back to it. What was taken is answered first, into the
+    /// machine's memory as it is: the memory is put back only after this.
+    /// Nothing is taken until [`Self::go`].
+    ///
+    /// A storage server that no longer has the writes has forgotten those
+    /// since the last commit, so this is done if `after` is that step.
+    pub fn abandon(&self, volume: &VolumeName, after: u64) -> Result<(), Undone> {
+        let known = self.known(volume)?;
+        if after < known.asked {
+            return Err(Undone::Refused {
+                volume: volume.clone(),
+                reason: format!(
+                    "step {} may be on the disk, and the machine cannot be set back to step {after}",
+                    known.asked
+                ),
+            });
+        }
+        let request = AbandonRequest {
+            volume: volume.to_string(),
+            pending: known.number,
+            after,
+        };
+        let mut client = self.client.clone();
+        let abandoned = self.order(async move { client.abandon(request).await });
+        match abandoned {
+            Ok(_) => {}
+            Err(status) if is_gone(&status) && after == known.committed => {
+                tracing::warn!(%volume, after, "the storage server no longer has what was pending: its disk is at the step the machine is set back to");
+            }
+            Err(status) if is_gone(&status) => {
+                return Err(Undone::Lost {
+                    volume: volume.clone(),
+                    step: after,
+                });
+            }
+            Err(status) => return Err(undone(volume, status)),
+        }
+        self.note(volume, |pended| pended.owes = after != pended.committed)?;
+        Ok(())
+    }
+
+    fn known(&self, volume: &VolumeName) -> Result<Pended, Undone> {
+        self.note(volume, |_| {})
+    }
+
+    /// Changes what is known of `volume` with `change`, and answers it.
+    fn note(
+        &self,
+        volume: &VolumeName,
+        change: impl FnOnce(&mut Pended),
+    ) -> Result<Pended, Undone> {
+        let mut pended = locked(&self.pended);
+        let known = pended
+            .get_mut(volume)
+            .ok_or_else(|| Undone::NotKept(volume.clone()))?;
+        change(known);
+        Ok(*known)
+    }
+
+    fn order<T: Send>(
+        &self,
+        order: impl Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send,
+    ) -> Result<T, tonic::Status> {
+        wait(&self.runtime, async move {
+            tokio::time::timeout(ORDER_BOUND, order).await
+        })
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(format!(
+                "no answer within {} s",
+                ORDER_BOUND.as_secs()
+            )))
+        })
+        .map(tonic::Response::into_inner)
+    }
+}
+
+impl Pended {
+    /// What it means that the storage server no longer has the writes.
+    fn without(&self, volume: &VolumeName) -> Undone {
+        match self.asked > self.committed {
+            true => Undone::Lost {
+                volume: volume.clone(),
+                step: self.asked,
+            },
+            false => Undone::Gone {
+                volume: volume.clone(),
+                committed: self.committed,
+            },
+        }
+    }
+}
+
+/// How an order the storage server answered with `status` stands, where what
+/// keeps the writes is not the question.
+fn undone(volume: &VolumeName, status: tonic::Status) -> Undone {
+    let volume = volume.clone();
+    match status.code() {
+        Code::DataLoss => Undone::Damaged {
+            volume,
+            reason: status.message().to_owned(),
+        },
+        Code::FailedPrecondition
+        | Code::NotFound
+        | Code::PermissionDenied
+        | Code::Unimplemented => Undone::Refused {
+            volume,
+            reason: status.message().to_owned(),
+        },
+        _ => Undone::Unanswered { volume, status },
     }
 }
 
@@ -487,6 +811,208 @@ mod tests {
             "the machine is said, and none by a storage made for no machine"
         );
         stop.cancel();
+    }
+
+    /// A storage server that keeps writes pending under `number`: 0 while it
+    /// is started again and answers nothing, another once it was. An order
+    /// that names an earlier number is told that nothing is there.
+    #[derive(Default, Clone)]
+    struct Keeping {
+        number: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Keeping {
+        fn is(&self, number: u64) {
+            self.number
+                .store(number, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn number(&self) -> Result<u64, tonic::Status> {
+            match self.number.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => Err(tonic::Status::unavailable("it is starting")),
+                number => Ok(number),
+            }
+        }
+
+        fn takes(&self, volume: String, named: u64) -> Result<(), tonic::Status> {
+            match self.number()? == named {
+                true => Ok(()),
+                false => Err(virtax_program::failure(
+                    Code::FailedPrecondition,
+                    "nothing keeps them",
+                    "virtax.storage.NotPending",
+                    &NotPending { volume },
+                )),
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for Keeping {
+        async fn attach(
+            &self,
+            request: tonic::Request<AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::AttachAnswer {
+                attached: request.into_inner().volume,
+                attachment: 1,
+            }))
+        }
+
+        async fn pend(
+            &self,
+            request: tonic::Request<PendRequest>,
+        ) -> Result<tonic::Response<PendAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(PendAnswer {
+                pending: self.number()?,
+                committed: request.into_inner().step,
+            }))
+        }
+
+        async fn cut(
+            &self,
+            request: tonic::Request<CutRequest>,
+        ) -> Result<tonic::Response<CutAnswer>, tonic::Status> {
+            let request = request.into_inner();
+            self.takes(request.volume, request.pending)?;
+            Ok(tonic::Response::new(CutAnswer::default()))
+        }
+
+        async fn go(
+            &self,
+            request: tonic::Request<GoRequest>,
+        ) -> Result<tonic::Response<virtax_storage::GoAnswer>, tonic::Status> {
+            let request = request.into_inner();
+            self.takes(request.volume, request.pending)?;
+            Ok(tonic::Response::new(virtax_storage::GoAnswer {}))
+        }
+
+        async fn commit(
+            &self,
+            request: tonic::Request<CommitRequest>,
+        ) -> Result<tonic::Response<virtax_storage::CommitAnswer>, tonic::Status> {
+            let request = request.into_inner();
+            self.takes(request.volume, request.pending)?;
+            Ok(tonic::Response::new(virtax_storage::CommitAnswer {}))
+        }
+
+        async fn abandon(
+            &self,
+            request: tonic::Request<AbandonRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AbandonAnswer>, tonic::Status> {
+            let request = request.into_inner();
+            self.takes(request.volume, request.pending)?;
+            Ok(tonic::Response::new(virtax_storage::AbandonAnswer {}))
+        }
+    }
+
+    /// Runs `with` on a [`Keeping`] that goes by 7 and has kept the volume's
+    /// writes from step 0 on, two steps committed and the machine gone on.
+    fn keeping(with: impl FnOnce(&Keeping, &Storage, &VolumeName)) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let directory = tempfile::tempdir().expect("a directory");
+        let blocks = directory.path().join("blocks.sock");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = Keeping::default();
+        server.is(7);
+        runtime.block_on(async {
+            let router = tonic::transport::Server::builder().add_service(
+                virtax_storage::storage_server::StorageServer::new(server.clone()),
+            );
+            let (at, stopping) = (blocks.clone(), stop.clone());
+            tokio::spawn(async move { virtax_program::serve_unix(router, &at, stopping).await });
+            while !blocks.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let storage = Storage::new(&blocks, runtime.handle().clone());
+        let volume = VolumeName::from("v");
+        assert!(matches!(storage.cut(&volume, 1), Err(Undone::NotKept(_))));
+        storage.pend(&volume, 0).expect("kept");
+        for step in 1..=2 {
+            storage.go(&volume).expect("gone on");
+            storage.cut(&volume, step).expect("cut");
+            storage.commit(&volume, step).expect("committed");
+        }
+        storage.go(&volume).expect("gone on");
+        with(&server, &storage, &volume);
+        stop.cancel();
+    }
+
+    /// The storage server ended with nothing but writes since the last commit
+    /// pending: the machine can be set back to that step, and only then is
+    /// what serves the volume next taken.
+    #[test]
+    fn a_storage_server_that_lost_only_writes_since_the_commit_has_the_machine_set_back_to_it() {
+        keeping(|server, storage, volume| {
+            storage.cut(volume, 3).expect("cut");
+            storage.go(volume).expect("gone on");
+            server.is(0);
+            assert!(matches!(
+                storage.abandon(volume, 2),
+                Err(Undone::Unanswered { .. })
+            ));
+            server.is(8);
+            let is_gone = |undone: Result<(), Undone>| {
+                matches!(undone, Err(Undone::Gone { committed: 2, .. }))
+            };
+            assert!(is_gone(storage.cut(volume, 4).map(drop)));
+            assert!(is_gone(storage.go(volume)));
+            assert!(is_gone(storage.pend_again(volume)), "it is not set back");
+            storage.abandon(volume, 2).expect("it has none of them");
+            storage.pend_again(volume).expect("kept anew");
+            storage.go(volume).expect("gone on");
+            storage.cut(volume, 3).expect("cut");
+            storage.commit(volume, 3).expect("committed");
+        });
+    }
+
+    /// The storage server ended with a step pending that the machine can no
+    /// longer be set back before: its commit is told lost, however often it
+    /// is asked for, and so is the setting back to that step.
+    #[test]
+    fn a_step_whose_commit_finds_its_writes_gone_is_lost() {
+        keeping(|server, storage, volume| {
+            storage.cut(volume, 3).expect("cut");
+            server.is(8);
+            let is_lost =
+                |undone: Result<(), Undone>| matches!(undone, Err(Undone::Lost { step: 3, .. }));
+            assert!(is_lost(storage.abandon(volume, 3)));
+            assert!(is_lost(storage.commit(volume, 3)));
+            assert!(is_lost(storage.commit(volume, 3)));
+            assert!(is_lost(storage.go(volume)));
+            assert!(is_lost(storage.pend_again(volume)));
+            assert!(matches!(
+                storage.abandon(volume, 2),
+                Err(Undone::Refused { .. })
+            ));
+        });
+    }
+
+    /// A commit whose answer is lost is neither done nor lost until it is
+    /// asked for again, and until then the machine is not set back before it.
+    #[test]
+    fn a_commit_not_answered_is_asked_for_again_and_nothing_goes_back_before_it() {
+        keeping(|server, storage, volume| {
+            storage.cut(volume, 3).expect("cut");
+            server.is(0);
+            assert!(matches!(
+                storage.commit(volume, 3),
+                Err(Undone::Unanswered { .. })
+            ));
+            server.is(7);
+            assert!(matches!(
+                storage.abandon(volume, 2),
+                Err(Undone::Refused { .. })
+            ));
+            storage.commit(volume, 3).expect("committed");
+            storage.abandon(volume, 3).expect("set back to it");
+            storage.pend_no_more(volume).expect("no longer kept");
+            assert!(!storage.pends(volume));
+        });
     }
 
     #[test]

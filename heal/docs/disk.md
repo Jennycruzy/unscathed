@@ -25,7 +25,7 @@ nothing here does.
 ## The orders
 
 The vmm that has the volume sends five orders over the storage server's socket
-(`storage.proto`).
+(`storage.proto`). `Storage` in `worker/vmm/src/storage.rs` has a call for each.
 
 | Order | What it does | Asked again |
 |---|---|---|
@@ -62,16 +62,28 @@ waits for no room. Each time a ring is left alone is counted; `Cut` answers the 
 What is pending belongs to the vmm's process, not to its link. It goes by a number that
 is never given twice.
 
-| What goes | What becomes of the writes | What the vmm is answered |
+| What goes | What becomes of the writes | What the vmm sees |
 |---|---|---|
-| The link, the storage server lives | kept | `Pend` after the next attach answers the same number |
-| The storage server, between commits | gone; the disk is at the last commit | every order but `Pend` is refused with `NotPending` |
-| The storage server, before or in the commit of a step the machine can no longer be set back before | gone; the disk has the first of the step's writes, or none | the same |
+| The link, the storage server lives | kept | the block is lost; `Pend` after the next attach answers the same number |
+| The storage server, between commits | gone; the disk is at the last commit | `Cut` and `Go` answer `Undone::Gone` with that step; `Abandon` to that step is done |
+| The storage server, before or in the commit of a step the machine can no longer be set back before | gone; the disk has the first of the step's writes, or none | `Commit` answers `Undone::Lost`, however often it is asked. The machine must stop |
 | The vmm | forgotten, as its process ends. A commit under way goes on; one that waits for room in the pool stops where it is | |
 
 The storage server cannot tell the second row from the third: it knows nothing after
 it starts again. The vmm can, since it knows which commits it asked for and which were
-answered.
+answered. An order with no answer is `Undone::Unanswered`: it is not known whether it was
+done, and it is asked again.
+
+A vmm joins a block whose link broke to a new session by itself, and the machine goes
+on. It does not do so for a block whose writes are kept: the machine was answered writes
+the next session may not have. `VhostUserBlock::activate`
+(`worker/vmm/src/vm/virtio/vhost_user.rs`) refuses it unless the machine was set back. It
+is checked there because that is the one place where rings start on a new link, whoever
+asks: the mending of a broken link, a resume or the machine's driver. Until then the
+block is lost, its requests wait in the ring, and a resume is refused.
+
+As the machine set back starts, the vmm attaches the volume, sends `Pend`, and starts no
+ring if other writes than it knows of are missing.
 
 ## What is not covered
 

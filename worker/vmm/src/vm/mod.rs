@@ -416,6 +416,15 @@ fn mend(
                 }
                 true
             }
+            Err(virtio::Unjoined::OnlySetBack) => {
+                // Its start finds the link down and refuses another, unless
+                // the machine was set back and it goes on already.
+                root.repair(slot);
+                if root.waiting_at(slot) {
+                    tracing::warn!(device = %label.name, "a block whose writes are kept pending lost its link: it is lost, its requests waiting, until its machine is set back");
+                }
+                return;
+            }
             Err(virtio::Unjoined::Failed(error)) => {
                 if tries == 1 {
                     tracing::warn!(device = %label.name, error = format!("{error:#}"), "a device whose link broke cannot be joined again yet: it is lost, and tried again until it can be had, its requests waiting meanwhile");
