@@ -15,7 +15,7 @@ does `HEAL_PATROL`.
 
 The code is in `worker/kernel/zig`: `Heal.zig` (what is kept of a region that
 heals; turning it on and off), `steps.zig` (steps) and `losses.zig` (lost
-pages).
+pages). `worker/kernel/c/watch.c` listens for the frames the kernel says are lost.
 
 ## Turning it on
 
@@ -111,6 +111,10 @@ lost at once, or a page and the group's parity, or the page of zeros every
 machine shares, or a page is lost before the first step is safe. The calls then
 answer `stopped`, and an access to a page lost a bus error.
 
+- **A page under a newer one**, which the machine does not see: it is taken out
+  where the layer is healing's own, and left where it is a layer other regions may
+  lie on. Either way it is counted and stops nothing.
+
 Who comes upon a lost page has it healed before going on: a fault, a copy-up,
 the module's read call, an export, the storage device, and `HEAL_SAFE` itself. A
 read call of a region that must go back fails with `EHWPOISON`: what the region
@@ -120,12 +124,37 @@ The frame of a lost page is kept out of use until the server starts again: the
 module never gives its reference back, whether or not the kernel has marked the
 frame.
 
+### `HEAL_NOW`
+
+The kernel tells the module of each memory error the processor reports
+(`mce_register_decode_chain`), after it has marked the frame itself. One that was
+corrected, or that does not say where, is passed over. The number of the frame is
+kept for every memory that heals, up to 64 for each, and the eventfd given to
+`HEAL_ON` is signalled; it is signalled too when an access finds a page lost that
+cannot be made again.
+
+`HEAL_NOW` takes those frames one after another. Each page of a region that heals
+carries, in the field of its frame that the kernel leaves to the page's owner
+(`page->private`), its index plus one, and a parity page its group with the
+highest bit set. The page is taken for the memory's only if it is found at that
+place. A frame that is nowhere in it is counted (`not_ours`) and left alone.
+
+Where the kernel told of none, or of more than were kept, the call looks at the
+frame of every page and parity page instead, for the kernel's mark. It answers
+how many lost frames it found, pages it rebuilt and parity pages it made; with
+`stopped`, `found` is all that were found since healing was turned on.
+
+A page of the frozen step's new parity that is lost is dropped, and `HEAL_SAFE`
+goes through its group again before it switches the step in.
+
 ## Locks
 
 The module's lock, then the healing's lock of the memory, then one bucket of one
 region at a time, then the kernel's own. A fault lets its bucket go before it
 heals. A page is made again under healing's lock alone, and takes the lost one's
-place under the module's lock too, which keeps the list of regions still.
+place under the module's lock too, which keeps the list of regions still. What the
+kernel tells of a lost frame takes none of these: only a spinlock of its own, which
+is taken inside any of them.
 
 ## While it heals
 
@@ -152,6 +181,8 @@ memory's regions; the others stay 0:
 | `silent` | those of them whose frame was not marked |
 | `last_bad_frame`, `last_bad_index` | the last found |
 | `stopped`, `stop_reason` | 1 once healing has stopped, and why |
+| `not_ours` | frames the kernel said are lost that are not the memory's |
+| `walk_us_last` | how long the last look at every page took, in microseconds |
 | `retired_frames` | frames kept out of use, for every memory of the module |
 | `parity_pages` | parity pages held |
 | `heal_layers` | layers healing has on top |
@@ -188,3 +219,7 @@ hooks has these parameters for them, beside those that destroy pages:
   a group is gone through, and before it is switched in.
 - `hold_heal_rebuilt`: holds a page made again before it takes the lost one's
   place.
+- `heal_report`, written `<frame> <uncorrected> <address>`: a memory error of the
+  processor's in that frame, told to the module's listener as the kernel tells it.
+  `0` for *uncorrected* is one the hardware corrected, and for *address* one that
+  does not say where.

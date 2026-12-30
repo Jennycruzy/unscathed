@@ -87,7 +87,7 @@ pub fn makeSafe(memory: *Memory, call: *abi.Heal) c_int {
     kernel.hooks.healAllocates(false);
     memory.holdHeal();
     defer memory.releaseHeal();
-    memory.making_safe = false;
+    memory.together.making_safe = false;
     var region = @atomicLoad(?*Region, &memory.regions, .acquire);
     while (region) |mapped| : (region = mapped.sibling) {
         // None any more, once healing was turned off meanwhile.
@@ -117,11 +117,11 @@ fn begin(memory: *Memory, call: *abi.Heal) bool {
         call.failure = .not_healing;
         return false;
     }
-    if (memory.making_safe) {
+    if (memory.together.making_safe) {
         call.failure = .step_not_safe;
         return false;
     }
-    memory.making_safe = true;
+    memory.together.making_safe = true;
     return true;
 }
 

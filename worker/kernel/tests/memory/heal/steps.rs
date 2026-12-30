@@ -45,7 +45,7 @@ pub(super) fn on(control: &Opened, size: u64, name: &str) -> (Region, Mapping) {
         // The last of each group apart from the others, so that no group is
         // all zeros together.
         let last = u8::from(index + size.div_ceil(8) >= size) << 7;
-        mapping.write(index, index as u8 | 1 | last);
+        mapping.write(index, (index as u8 | 1) ^ last);
     }
     built(&mapping.memory);
     assert_eq!(step(&mapping.memory), 1);

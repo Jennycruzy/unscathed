@@ -454,3 +454,339 @@ fn a_read_that_heals_on_its_way_gives_every_byte_and_every_run_of_zeros_once() {
     );
     removed(&control, vec![(region, mapping)]);
 }
+
+/// An eventfd that a read of it empties, and a read of an empty one ends at once.
+fn eventfd() -> std::fs::File {
+    // SAFETY: the call takes no pointer.
+    let made = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    assert!(made >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: the descriptor was just made, and nothing else owns it.
+    std::fs::File::from(unsafe { OwnedFd::from_raw_fd(made) })
+}
+
+/// Whether the eventfd was signalled since last asked.
+fn signalled(wake: &mut std::fs::File) -> bool {
+    match wake.read(&mut [0; 8]) {
+        Ok(read) => {
+            assert_eq!(read, 8);
+            true
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            false
+        }
+    }
+}
+
+/// What a call of `heal_now` that found something says it did: how many lost
+/// frames it found, pages it rebuilt, parity pages it made, and frames that
+/// are not the memory's.
+fn now(memory: &Memory) -> (u32, u32, u32, u32) {
+    let done = healed(memory.heal_now());
+    (done.found, done.rebuilt, done.parity_made, done.not_ours)
+}
+
+/// Pages of every layer are lost, that nothing touches: the caller is told by
+/// its eventfd, and one call makes them all again. Another finds nothing more.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_call_to_heal_rebuilds_every_page_the_kernel_said_is_lost() {
+    test_hooks();
+    const REGION: u64 = 64;
+    let control = crate::common::open().unwrap();
+    let base = Base::imported(&control, "heal-told", REGION);
+    let name = format!("heal-told-{}", std::process::id());
+    let over = std::slice::from_ref(&base.layer);
+    let (region, mapping) = mapped(&control, REGION, over, &name);
+    mapping.write(KNOWN_OWN, 0x71);
+    let mut wake = eventfd();
+    healed(mapping.memory.heal_on(Some(wake.as_fd())));
+    healed(mapping.memory.heal_build());
+    mapping.write(FROM_STEP, 0x72);
+    step(&mapping.memory);
+    let expected = bytes_of(&control, &region, REGION);
+    let _ = mapping.frame(FROM_BASE);
+    assert!(!signalled(&mut wake), "nothing is lost yet");
+    for index in [FROM_BASE, KNOWN_OWN, FROM_STEP] {
+        hit(&name, "safe", index);
+        assert!(signalled(&mut wake), "page {index}");
+    }
+    assert_eq!(now(&mapping.memory), (3, 3, 0, 0));
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert_eq!((counts.hits_found, counts.rebuilt), (3, 3));
+    assert_eq!(now(&mapping.memory), (0, 0, 0, 0));
+    assert_eq!(wrong_group(&name), None);
+    sees(&control, &region, &mapping, &expected, "all rebuilt");
+    removed(&control, vec![(region, mapping)]);
+    base.forgotten(&control);
+}
+
+/// A parity page is lost, and is made again with the bytes it had; the group's
+/// pages can be made from it again.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_lost_parity_page_is_made_again_from_its_group() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-parity-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    hit(&name, "parity", 3);
+    assert_eq!(wrong_group(&name), Some(3));
+    assert_eq!(now(&mapping.memory), (1, 0, 1, 0));
+    assert_eq!(wrong_group(&name), None);
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert_eq!((counts.parity_made, counts.parity_pages), (1, 8));
+    assert_eq!(
+        (counts.last_bad_frame, counts.last_bad_index),
+        (frame_hit(), 3)
+    );
+    hit(&name, "safe", 11);
+    assert_eq!(touch(&mapping, 11, None), Ok(11));
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// A page of the parity being made for the frozen step is lost: once while
+/// other groups are still to come, and once when all are done. Its group is
+/// gone through again before the step becomes safe.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_new_parity_page_lost_before_the_switch_is_built_again() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-new-parity-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    let healing = &mapping.memory;
+    for (round, at) in [(1, "hold_heal_safe_read"), (2, "hold_heal_switch")] {
+        for index in [1, 2, 10] {
+            mapping.write(index, 0x72 + round);
+        }
+        let frozen = healed(healing.heal_step()).step;
+        let held = Hold::next(at);
+        std::thread::scope(|scope| {
+            let making = scope.spawn(|| healing.heal_safe(frozen));
+            held.reached();
+            hit(&name, "next_parity", 1);
+            let answer = healing.heal_now();
+            drop(held);
+            let done = healed(answer);
+            assert_eq!((done.found, done.parity_made), (1, 1), "at {at}");
+            let safe = healed(making.join().expect("the call ends"));
+            assert_eq!((safe.step, safe.pages), (frozen, 4), "page 1 twice");
+        });
+        assert_eq!(wrong_group(&name), None, "at {at}");
+        let counts = healing.heal_counts().unwrap();
+        assert_eq!(counts.parity_made, u64::from(round), "at {at}");
+    }
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// One call finds a page of the open step lost, and the next one that the
+/// memory must go back still.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_call_to_heal_takes_out_what_is_lost_above_the_safe_step() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-now-back-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    mapping.write(7, 0x75);
+    mapping.write(8, 0x75);
+    healed(mapping.memory.heal_step());
+    mapping.write(8, 0x76);
+    hit(&name, "frozen", 7);
+    hit(&name, "own", 8);
+    assert_eq!(goes_back(mapping.memory.heal_now()).found, 2);
+    assert_eq!(goes_back(mapping.memory.heal_now()).found, 0);
+    assert_eq!(mapping.page(7)[100], 7, "the safe step's page");
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert_eq!((counts.hits_found, counts.rebuilt), (2, 0));
+    assert_eq!(wrong_group(&name), None);
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// Two pages of one group, and the page of zeros: the call that finds them
+/// lost says that healing has stopped.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_call_to_heal_what_cannot_be_healed_says_that_healing_has_stopped() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-now-stops-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    let healing = &mapping.memory;
+    hit(&name, "safe", 7);
+    hit(&name, "safe", 15);
+    stops(healing, healing.heal_now(), HealStop::TwoOfAGroup);
+    assert_eq!(healing.heal_now().unwrap().unwrap().found, 2);
+    healed(healing.heal_off());
+    removed(&control, vec![(region, mapping)]);
+    let (region, mapping) = on(&control, 64, &name);
+    let healing = &mapping.memory;
+    let lost = Set::on("heal_zero_lost");
+    let answer = healing.heal_now();
+    drop(lost);
+    stops(healing, answer, HealStop::ZeroPage);
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// More frames are said to be lost than are kept: every page is looked at
+/// instead, and all are found, those of parity among them.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn more_lost_frames_than_are_kept_are_found_by_a_look_at_every_page() {
+    test_hooks();
+    // 2048 groups, more than are looked at at once in pages.
+    const REGION: u64 = 16384;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-many-{}", std::process::id());
+    let (region, mapping) = on(&control, REGION, &name);
+    let expected = bytes_of(&control, &region, REGION);
+    // Each of another group, and of all parts of the region.
+    let lost: Vec<u64> = (0..100).map(|at| at * 163 + 1).collect();
+    for &index in &lost {
+        hit(&name, "safe", index);
+    }
+    for group in [0, 2047] {
+        hit(&name, "parity", group);
+    }
+    assert_eq!(now(&mapping.memory), (102, 100, 2, 0));
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert!(counts.walk_us_last > 0, "the look took some time");
+    assert_eq!(wrong_group(&name), None);
+    sees(&control, &region, &mapping, &expected, "all rebuilt");
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// A page lost under a newer one is seen by nobody: that of a step of
+/// healing's is taken out, and that of a layer other regions may lie on is left
+/// for them, and counted once. The second was lost before healing was turned
+/// on, so that no frame was said to be: a look at every page finds it.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_lost_under_a_newer_one_is_out_of_use_and_stops_nothing() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-hidden-{}", std::process::id());
+    let (region, mapping) = mapped(&control, 64, &[], &name);
+    for index in 0..64 {
+        mapping.write(index, index as u8 | 1);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    mapping.write(9, 0x77);
+    hit(&name, "below", 9);
+    built(&mapping.memory);
+    step(&mapping.memory);
+    let healing = &mapping.memory;
+    assert_eq!(now(healing), (1, 0, 0, 0));
+    assert_eq!(now(healing), (0, 0, 0, 0), "counted once");
+    assert_eq!(healing.heal_counts().unwrap().state, HealState::On);
+    let retired = healing.heal_counts().unwrap().retired_frames;
+    // The safe page is lost as a newer one becomes the safe one.
+    mapping.write(20, 0x78);
+    step(healing);
+    mapping.write(20, 0x79);
+    let second = healed(healing.heal_step()).step;
+    let held = Hold::next("hold_heal_switch");
+    std::thread::scope(|scope| {
+        let making = scope.spawn(|| healing.heal_safe(second));
+        held.reached();
+        hit(&name, "safe", 20);
+        drop(held);
+        healed(making.join().expect("the call ends"));
+    });
+    assert_eq!(now(healing), (1, 0, 0, 0));
+    assert_eq!(healing.heal_counts().unwrap().retired_frames, retired + 1);
+    assert_eq!(wrong_group(&name), None);
+    assert_eq!(mapping.page(9)[100], 0x77);
+    assert_eq!(mapping.page(20)[100], 0x79);
+    healed(healing.heal_off());
+    assert_eq!(mapping.page(20)[100], 0x79);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+}
+
+/// A page of a region that does not heal is lost: a memory that heals is told
+/// of the frame, finds it is not its own, says so and touches nothing.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_marked_frame_that_is_not_ours_is_left_alone() {
+    test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-ours-{run}");
+    let (region, mapping) = on(&control, 64, &name);
+    let beside = format!("heal-not-ours-{run}");
+    let (other, other_mapping) = mapped(&control, 64, &[], &beside);
+    other_mapping.write(5, 0x7a);
+    hit(&beside, "own", 5);
+    assert_eq!(now(&mapping.memory), (0, 0, 0, 1));
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert_eq!((counts.not_ours, counts.hits_found), (1, 0));
+    assert_eq!(touch(&other_mapping, 5, None), LOST, "as ever");
+    assert_eq!(wrong_group(&name), None);
+    removed(&control, vec![(region, mapping), (other, other_mapping)]);
+}
+
+/// Two memories heal, and the page one of them has at an index is lost: its
+/// frame carries the number of that index, which the other has a page at too,
+/// and that page is left as it is. So is it with the parity of a group.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_frame_whose_tag_points_at_another_page_is_not_taken_for_ours() {
+    test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let names = [format!("heal-one-{run}"), format!("heal-other-{run}")];
+    let (region, mapping) = on(&control, 64, &names[0]);
+    let (other, other_mapping) = on(&control, 64, &names[1]);
+    let frame = mapping.frame(5);
+    hit(&names[1], "safe", 5);
+    hit(&names[1], "parity", 3);
+    assert_eq!(now(&mapping.memory), (0, 0, 0, 2));
+    assert_eq!(mapping.frame(5), frame, "the page it has there is left");
+    assert_eq!(now(&other_mapping.memory), (2, 1, 1, 0));
+    for name in &names {
+        assert_eq!(wrong_group(name), None);
+    }
+    assert_eq!(other_mapping.page(5)[100], 5);
+    removed(&control, vec![(region, mapping), (other, other_mapping)]);
+}
+
+/// The processor reports memory errors: one it corrected and one that does not
+/// say where are passed over; an uncorrected one has the caller told, and the
+/// page made again, though no frame was marked for it.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_memory_error_the_processor_reports_is_told_to_the_memory_that_heals() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-report-{}", std::process::id());
+    let (region, mapping) = mapped(&control, 64, &[], &name);
+    for index in 0..64 {
+        mapping.write(index, index as u8 | 1);
+    }
+    let mut wake = eventfd();
+    healed(mapping.memory.heal_on(Some(wake.as_fd())));
+    healed(mapping.memory.heal_build());
+    step(&mapping.memory);
+    change(&name, "safe", 20);
+    let report = |uncorrected: u32, address: u32| {
+        let said = format!("{} {uncorrected} {address}\n", frame_hit());
+        std::fs::write(hook("heal_report"), said).expect("the kernel takes it for a memory error");
+    };
+    report(0, 1);
+    report(1, 0);
+    assert!(
+        !signalled(&mut wake),
+        "nothing was lost, or nobody knows what"
+    );
+    assert_eq!(now(&mapping.memory), (0, 0, 0, 0));
+    report(1, 1);
+    assert!(signalled(&mut wake));
+    assert_eq!(now(&mapping.memory), (1, 1, 0, 0));
+    assert_eq!(mapping.memory.heal_counts().unwrap().silent, 1);
+    assert_eq!(mapping.page(20)[100], 21);
+    assert_eq!(wrong_group(&name), None);
+    removed(&control, vec![(region, mapping)]);
+}

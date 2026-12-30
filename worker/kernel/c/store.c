@@ -2,6 +2,7 @@
 #include <linux/spinlock.h>
 #include <linux/refcount.h>
 #include <linux/highmem.h>
+#include <linux/rcupdate_wait.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
 
@@ -574,6 +575,34 @@ bool virtax_store_next_page(struct xarray *store, u64 *index)
 		}
 	}
 	return false;
+}
+
+/*
+ * Moves `*index` on to the next page before `end` whose frame the kernel has
+ * marked. No lock is held but RCU's, let go of as it goes: a page that comes
+ * or goes meanwhile may be passed over, and what is found is to be looked at
+ * again by the caller.
+ */
+bool virtax_store_next_bad(struct xarray *store, u64 *index, u64 end)
+{
+	XA_STATE(state, store, *index);
+	bool found = false;
+	void *entry;
+
+	rcu_read_lock();
+	xas_for_each(&state, entry, end - 1) {
+		if (!xas_retry(&state, entry) && !xa_is_value(entry) && virtax_heal_bad(entry)) {
+			*index = state.xa_index;
+			found = true;
+			break;
+		}
+		if (need_resched()) {
+			xas_pause(&state);
+			cond_resched_rcu();
+		}
+	}
+	rcu_read_unlock();
+	return found;
 }
 
 /*

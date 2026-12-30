@@ -1630,10 +1630,10 @@ fn healing_that_runs_out_of_memory_at_any_point_undoes_itself() {
     println!(
         "virtax-try: {in_on} allocations failed in turning healing on, {in_build} in building"
     );
-    // Of each region its healing, the chain kept, the sums and two pages, and
+    // The frames said to be lost; of each region its healing, the chain kept, the sums and two pages, and
     // the chain, layer, marks and store its freeze makes; and a parity
     // page for each group.
-    assert_eq!(in_on, 2 * 9, "each allocation of both regions: {in_on}");
+    assert_eq!(in_on, 1 + 2 * 9, "each allocation of both regions: {in_on}");
     assert_eq!(in_build, 2 * 3, "each group's parity page: {in_build}");
     assert_eq!(wrong_group(&name), None, "with none failing it heals");
     healed(mapping.memory.heal_off());
@@ -1676,10 +1676,7 @@ fn a_hit_before_healing_is_on_is_answered_as_with_healing_off() {
         std::io::ErrorKind::WouldBlock,
         "nothing is lost yet"
     );
-    assert_eq!(
-        mapping.memory.heal_now().unwrap(),
-        Err(HealFailure::NotHealing)
-    );
+    assert_eq!(healed(mapping.memory.heal_now()).found, 0);
     for (found, (place, index)) in [(1, ("own", OWN)), (2, ("below", BELOW))] {
         hit(&name, place, index);
         assert_eq!(touch(&mapping, index, None), LOST);
@@ -1699,7 +1696,6 @@ fn a_hit_before_healing_is_on_is_answered_as_with_healing_off() {
             (HealState::Stopped, 1, Some(HealStop::BeforeOn))
         );
         assert_eq!(wake.read(&mut signals).unwrap(), 8, "signalled");
-        assert_eq!(u64::from_ne_bytes(signals), 1);
         let now = mapping.memory.heal_now().unwrap().unwrap();
         assert_eq!(
             (now.answer, u64::from(now.found)),
@@ -1828,10 +1824,7 @@ fn healing_is_refused_on_a_kernel_or_processor_that_cannot_mark_or_survive_a_bad
     assert_eq!(healing.heal_on(None).unwrap(), Err(HealFailure::Healing));
     refuses("its parity not built", &steps());
     healed(healing.heal_build());
-    refuses(
-        "its parity built",
-        &[("safe", healing.heal_safe(1)), ("now", healing.heal_now())],
-    );
+    refuses("its parity built", &[("safe", healing.heal_safe(1))]);
     refuses("built already", &[("build", healing.heal_build())]);
     healed(healing.heal_off());
     refuses("turned off", &[("off", healing.heal_off())]);

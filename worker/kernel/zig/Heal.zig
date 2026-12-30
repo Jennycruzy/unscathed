@@ -94,8 +94,6 @@ scratch: *kernel.Page,
 second: *kernel.Page,
 /// A page of zeros to gather a group in, kept from a group that needed none.
 spare: ?*kernel.Page,
-/// Signalled when a page is found lost.
-wake: ?*kernel.Wake,
 steps_made: u64,
 steps_safe: u64,
 parity_pages: u64,
@@ -106,6 +104,20 @@ parity_made: u64,
 silent: u64,
 last_bad_frame: u64,
 last_bad_index: u64,
+
+/// What the healing of all the regions of a memory has in common, while the
+/// memory heals.
+pub const Together = struct {
+    /// The frames said to be lost; null while healing is off.
+    watch: ?*kernel.Watch = null,
+    /// A page above the safe step was lost and taken out: the memory must go
+    /// back to that step. A read looks at it without the lock.
+    must_back: bool = false,
+    /// A call is making a step safe.
+    making_safe: bool = false,
+    not_ours: u64 = 0,
+    walk_us_last: u64 = 0,
+};
 
 /// A group as it is once the frozen step is safe.
 pub const Next = struct {
@@ -120,8 +132,7 @@ pub const Next = struct {
 /// page has its index plus one.
 pub const parity_tag: u64 = 1 << 63;
 
-fn make(region: *Region, wake: c_int, failed: *c_int) ?*Heal {
-    failed.* = -E.NOMEM;
+fn make(region: *Region) ?*Heal {
     const groups = (region.pages + members - 1) / members;
     const heal = kernel.heap.make(Heal) orelse return null;
     const before = kernel.heap.make(Chain) orelse {
@@ -152,7 +163,6 @@ fn make(region: *Region, wake: c_int, failed: *c_int) ?*Heal {
         .scratch = undefined,
         .second = undefined,
         .spare = null,
-        .wake = null,
         .steps_made = 0,
         .steps_safe = 0,
         .parity_pages = 0,
@@ -164,15 +174,15 @@ fn make(region: *Region, wake: c_int, failed: *c_int) ?*Heal {
         .last_bad_frame = 0,
         .last_bad_index = 0,
     };
-    if (heal.furnish(wake, failed)) return heal;
+    if (heal.furnish()) return heal;
     kernel.heap.free(before);
     kernel.heap.free(heal);
     return null;
 }
 
 /// What a new healing holds beside itself; all of it let go of again when
-/// some of it cannot be had, `failed` then saying why.
-fn furnish(heal: *Heal, wake: c_int, failed: *c_int) bool {
+/// some of it cannot be had.
+fn furnish(heal: *Heal) bool {
     const pages = heal.region.pages;
     const words = kernel.heap.words(pages + 3 * heal.groups + heal.region.words) orelse return false;
     const scratch = kernel.page.new() orelse {
@@ -184,14 +194,6 @@ fn furnish(heal: *Heal, wake: c_int, failed: *c_int) bool {
         kernel.heap.free(words);
         return false;
     };
-    failed.* = 0;
-    const signalled = if (wake == no_wake) null else kernel.wake.get(wake, failed);
-    if (failed.* != 0) {
-        kernel.page.put(second);
-        kernel.page.put(scratch);
-        kernel.heap.free(words);
-        return false;
-    }
     heal.sums = words;
     heal.parity_sums = words + pages;
     heal.parity = @ptrCast(words + pages + heal.groups);
@@ -199,12 +201,8 @@ fn furnish(heal: *Heal, wake: c_int, failed: *c_int) bool {
     heal.lost = words + pages + 3 * heal.groups;
     heal.scratch = scratch;
     heal.second = second;
-    heal.wake = signalled;
     return true;
 }
-
-/// The caller of `heal_on` gives no eventfd.
-const no_wake = -1;
 
 pub fn hold(heal: *Heal) void {
     _ = @atomicRmw(u32, &heal.refs, .Add, 1, .monotonic);
@@ -215,7 +213,6 @@ pub fn put(heal: *Heal) void {
     heal.dropNext();
     for (heal.parity[0..heal.groups]) |parity| if (parity) |page| kernel.page.put(page);
     if (heal.spare) |page| kernel.page.put(page);
-    if (heal.wake) |wake| kernel.wake.put(wake);
     kernel.page.put(heal.second);
     kernel.page.put(heal.scratch);
     kernel.heap.free(heal.sums);
@@ -281,7 +278,7 @@ pub fn settles(region: *const Region) bool {
 /// that bucket are found: one taken out before that was said to be first.
 pub fn mustGoBack(region: *const Region) bool {
     const heal = of(region) orelse return false;
-    return @atomicLoad(bool, &heal.owner().must_back, .acquire);
+    return @atomicLoad(bool, &heal.owner().together.must_back, .acquire);
 }
 
 /// Has the page carry its index, so that its frame, once lost, says which
@@ -301,18 +298,25 @@ pub fn foundLost(heal: *Heal, index: u64, page: *kernel.Page) void {
     if (heal.at() != .on and (heal.stop_reason == 0 or heal.stop_reason == @backingInt(Reason.before_on))) heal.before_on += 1;
 }
 
+/// A page at `index` is lost and stays where it is: counted once, however often
+/// it is found. False when it was before. Under the lock.
+pub fn foundOnce(heal: *Heal, index: u64, page: *kernel.Page) bool {
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    if (heal.lost[index / 64] & bit != 0) return false;
+    heal.lost[index / 64] |= bit;
+    heal.foundLost(index, page);
+    return true;
+}
+
 /// Page `index` is lost, and stays where it is: each such page is counted
 /// once, however often it is found. A page lost before there is a step to go
 /// back to is lost for good. Under the lock.
 pub fn leftLost(heal: *Heal, index: u64) void {
-    const bit = @as(u64, 1) << @intCast(index % 64);
-    if (heal.lost[index / 64] & bit != 0) return;
-    heal.lost[index / 64] |= bit;
     const chain = heal.region.chain;
     // Once healing is on only a safe page is left: one above it is taken out.
     const depth = if (heal.at() == .on) heal.safe_depth else chain.depth;
-    heal.foundLost(index, chain.resident(index, depth) orelse kernel.page.zero());
-    if (heal.at() == .built) heal.stop(.before_on) else heal.signal();
+    const first = heal.foundOnce(index, chain.resident(index, depth) orelse kernel.page.zero());
+    if (heal.at() == .built) heal.stop(.before_on) else if (first) heal.signal();
 }
 
 /// The safe bytes of page `index` in `into`; false where it reads as zeros
@@ -433,8 +437,16 @@ pub fn stop(heal: *Heal, reason: Reason) void {
     heal.signal();
 }
 
+/// The page of zeros every machine shares is lost: there is no other to put in
+/// its place. Under the lock.
+pub fn lostZero(heal: *Heal) void {
+    if (heal.at() == .stopped) return;
+    heal.foundLost(0, kernel.page.zero());
+    heal.stop(.zero_page);
+}
+
 pub fn signal(heal: *Heal) void {
-    if (heal.wake) |wake| kernel.wake.signal(wake);
+    if (heal.owner().together.watch) |watch| kernel.watch.signal(watch);
 }
 
 /// Freezes the region for healing: what was its own layer is safe from here
@@ -539,7 +551,7 @@ fn refused(memory: *Memory) abi.Failure {
     if (memory.isHealing()) return .healing;
     // A call made while the memory healed before still goes through its pages.
     memory.holdHeal();
-    const leaving = memory.making_safe;
+    const leaving = memory.together.making_safe;
     memory.releaseHeal();
     if (leaving) return .healing;
     // Not sealed yet, a memory may still have pages laid into it from
@@ -565,7 +577,6 @@ fn turnOn(memory: *Memory, holder: *anyopaque, call: *abi.Heal) c_int {
     if (call.failure == .none) {
         memory.healing = .turning_on;
         memory.healed_by = holder;
-        memory.must_back = false;
     }
     kernel.lock.release();
     if (call.failure != .none) return 0;
@@ -581,10 +592,14 @@ fn turnOn(memory: *Memory, holder: *anyopaque, call: *abi.Heal) c_int {
 }
 
 fn turnRegionsOn(memory: *Memory, wake: c_int) c_int {
+    var failed: c_int = 0;
+    const watch = kernel.watch.new(wake, &failed) orelse return failed;
+    memory.holdHeal();
+    memory.together = .{ .watch = watch };
+    memory.releaseHeal();
     var region = @atomicLoad(?*Region, &memory.regions, .acquire);
     while (region) |mapped| : (region = mapped.sibling) {
-        var failed: c_int = 0;
-        const heal = make(mapped, wake, &failed) orelse return failed;
+        const heal = make(mapped) orelse return -E.NOMEM;
         kernel.lock.hold();
         failed = heal.enter();
         kernel.lock.release();
@@ -604,6 +619,11 @@ fn turnRegionsOff(memory: *Memory) u64 {
         // Only this call ends it: the claim keeps every other out.
         if (of(mapped)) |heal| moved += heal.leave();
     }
+    memory.holdHeal();
+    const watch = memory.together.watch;
+    memory.together.watch = null;
+    memory.releaseHeal();
+    if (watch) |last| kernel.watch.free(last);
     memory.setHealing(.off);
     return moved;
 }
@@ -663,7 +683,7 @@ pub fn standing(memory: *const Memory) enum { off, building, built, on, back, st
         }
     }
     if (stopped) return .stopped;
-    if (memory.must_back) return .back;
+    if (memory.together.must_back) return .back;
     return switch (least) {
         .building => .building,
         .built => .built,
@@ -735,18 +755,6 @@ fn buildAll(memory: *Memory, call: *abi.Heal) c_int {
     return 0;
 }
 
-/// Says what is known to be lost: a page lost before healing is on has
-/// nothing to be rebuilt from, and the machine must stop. With none found
-/// there is nothing this call is for yet.
-fn dealNow(memory: *Memory, call: *abi.Heal) void {
-    memory.holdHeal();
-    defer memory.releaseHeal();
-    if (goesOn(memory, call)) call.failure = .not_healing;
-    if (call.answer != .stopped) return;
-    var region = @atomicLoad(?*Region, &memory.regions, .acquire);
-    while (region) |mapped| : (region = mapped.sibling) call.found += @intCast(of(mapped).?.hits_found);
-}
-
 /// What healing has done to the memory, summed over its regions; its state is
 /// the one furthest behind, but for a region that has stopped, which stops the
 /// memory. Left as it is, all zeros, where the memory is not healing, or is
@@ -781,6 +789,8 @@ fn tell(memory: *Memory, counts: *abi.HealCounts) void {
         counts.last_bad_index = heal.last_bad_index;
     }
     if (counts.stopped != 0) counts.state = .stopped;
+    counts.not_ours = memory.together.not_ours;
+    counts.walk_us_last = memory.together.walk_us_last;
     counts.retired_frames = losses.retiredFrames();
 }
 
@@ -806,7 +816,7 @@ export fn virtax_heal_ioctl(memory: *Memory, holder: *anyopaque, command: u32, a
         abi.memory.heal_build => return buildAll(memory, call),
         abi.memory.heal_step => return steps.freezeOpen(memory, call),
         abi.memory.heal_safe => return steps.makeSafe(memory, call),
-        abi.memory.heal_now => dealNow(memory, call),
+        abi.memory.heal_now => return losses.healNow(memory, call),
         abi.memory.heal_off => turnOff(memory, call),
         abi.memory.heal_back => return notBuilt(memory, call),
         abi.memory.heal_patrol => return notBuilt(memory, call),
@@ -981,9 +991,13 @@ export fn virtax_heal_hit_at(name: *const abi.Name, which: u32, place: u32, inde
         return -E.NOENT;
     };
     defer kernel.page.put(page);
+    // Unmapped first, or the machine would read what is written over it,
+    // which destroyed memory never gives.
+    if (marked) region.zap(index % region.pages, 1);
     const answer = kernel.hooks.destroy(page, marked);
     kernel.lock.releaseBucket(region.table, bucket);
     if (!marked) return answer;
+    kernel.watch.frameLost(kernel.page.frame(page));
     for (chain.layers[0..chain.depth]) |layer| {
         if (kernel.store.get(layer.store, index) == page) losses.unmap(layer, index);
     }

@@ -14,6 +14,7 @@
 //! not marked is lost all the same when its bytes are not those of its sum.
 
 const std = @import("std");
+const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Chain = @import("Chain.zig");
 const Heal = @import("Heal.zig");
@@ -95,8 +96,7 @@ fn look(region: *Region, index: u64, within: Within) Layer.Error!Looked {
     if (heal.safely(index, heal.scratch)) |has| {
         if (has or !kernel.heal.bad(kernel.page.zero())) return .{ .ended = .whole };
         // The page of zeros every machine shares: there is no other.
-        heal.leftLost(index);
-        heal.stop(.zero_page);
+        heal.lostZero();
         return .{ .ended = .stopped };
     } else |failure| if (failure != error.Lost) return failure;
     // A page only a layer's file has is no memory of the module's to replace.
@@ -201,7 +201,14 @@ pub fn unmap(layer: *const Layer, index: u64) void {
 pub fn takeOut(heal: *Heal, index: u64, layer: *Layer) void {
     if (heal.at() != .on) return heal.leftLost(index);
     // First, so that a read that finds the page gone finds this said.
-    @atomicStore(bool, &heal.owner().must_back, true, .release);
+    @atomicStore(bool, &heal.owner().together.must_back, true, .release);
+    drop(heal, index, layer);
+    heal.signal();
+}
+
+/// Takes a lost page out of a layer which only this region has, and out of the
+/// region's mappings. Under healing's lock.
+fn drop(heal: *Heal, index: u64, layer: *Layer) void {
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(heal.region.table, bucket);
     const taken = kernel.store.take(layer.store, index);
@@ -211,7 +218,6 @@ pub fn takeOut(heal: *Heal, index: u64, layer: *Layer) void {
         heal.foundLost(index, page);
         retire(page);
     }
-    heal.signal();
 }
 
 /// Makes the group's parity page again from its members, the one there being
@@ -243,6 +249,235 @@ pub fn remakeParity(heal: *Heal, group: u64) error{OutOfMemory}!bool {
     heal.parity_made += 1;
     retire(lost);
     return true;
+}
+
+/// Finds what is lost of the memory and heals it: the frames the kernel said
+/// are lost since the last call; and, where it said none, or more than were
+/// kept, every page of the memory's whose frame is marked.
+pub fn healNow(memory: *Memory, call: *abi.Heal) c_int {
+    findAndHeal(memory, call) catch |failure| return switch (failure) {
+        error.Interrupted => -kernel.E.INTR,
+        else => |unread| Layer.errno(unread),
+    };
+    memory.holdHeal();
+    defer memory.releaseHeal();
+    _ = Heal.goesOn(memory, call);
+    if (call.answer != .stopped) return 0;
+    // Whichever call or access found them.
+    call.found = 0;
+    var region = @atomicLoad(?*Region, &memory.regions, .acquire);
+    while (region) |mapped| : (region = mapped.sibling) call.found += @intCast(Heal.of(mapped).?.hits_found);
+    return 0;
+}
+
+const Finding = Layer.Error || error{Interrupted};
+
+fn findAndHeal(memory: *Memory, call: *abi.Heal) Finding!void {
+    var told = false;
+    while (nextTold(memory)) |frame| {
+        told = true;
+        try healFrame(memory, frame, call);
+    }
+    if (told and !missed(memory)) return;
+    const from = kernel.watch.now();
+    try walk(memory, call);
+    memory.holdHeal();
+    defer memory.releaseHeal();
+    memory.together.walk_us_last = kernel.watch.now() - from;
+}
+
+/// The next frame said to be lost, once parity is built: before, there is
+/// nothing to do about it, and it is kept.
+fn nextTold(memory: *Memory) ?u64 {
+    memory.holdHeal();
+    defer memory.releaseHeal();
+    if (!isBuilt(memory)) return null;
+    var frame: u64 = 0;
+    return if (kernel.watch.next(memory.together.watch.?, &frame)) frame else null;
+}
+
+fn missed(memory: *Memory) bool {
+    memory.holdHeal();
+    defer memory.releaseHeal();
+    return isBuilt(memory) and kernel.watch.missed(memory.together.watch.?);
+}
+
+/// Under healing's lock.
+fn isBuilt(memory: *const Memory) bool {
+    return switch (Heal.standing(memory)) {
+        .off, .building => false,
+        .built, .on, .back, .stopped => true,
+    };
+}
+
+/// Where a page of a region that heals lies.
+const Place = union(enum) {
+    page: struct { index: u64, level: u32 },
+    /// A group's parity page, or the one it has once the frozen step is safe.
+    parity: u64,
+    next_parity: u64,
+};
+
+/// Whose the frame is says the number its page carries; that it is, that the
+/// page is found there: a frame may carry any number, one of another memory's
+/// page or what another owner of the frame left.
+fn healFrame(memory: *Memory, frame: u64, call: *abi.Heal) Layer.Error!void {
+    const page = kernel.watch.page(frame);
+    const region, const index = found: {
+        memory.holdHeal();
+        defer memory.releaseHeal();
+        var region = @atomicLoad(?*Region, &memory.regions, .acquire);
+        while (region) |mapped| : (region = mapped.sibling) {
+            const heal = Heal.of(mapped) orelse return;
+            if (page == kernel.page.zero()) return heal.lostZero();
+            const place = placeOf(heal, page orelse break) orelse continue;
+            if (!try healThere(heal, place, page.?, call)) return;
+            break :found .{ mapped, place.page.index };
+        }
+        // One this module took out of use is known already.
+        if (page) |lost| if (kernel.heal.tagOf(lost) == retired_tag) return;
+        call.not_ours += 1;
+        memory.together.not_ours += 1;
+        return;
+    };
+    _ = try healSeen(region, index, call);
+}
+
+/// Under healing's lock.
+fn placeOf(heal: *const Heal, page: *kernel.Page) ?Place {
+    const carried = kernel.heal.tagOf(page);
+    if (carried == 0 or carried == retired_tag) return null;
+    if (carried & Heal.parity_tag != 0) {
+        const group = carried & ~Heal.parity_tag;
+        if (group >= heal.groups) return null;
+        if (heal.parity[group] == page) return .{ .parity = group };
+        const next = heal.next[group] orelse return null;
+        return if (next.parity == page) .{ .next_parity = group } else null;
+    }
+    const index = carried - 1;
+    if (index >= heal.region.pages) return null;
+    const level = levelOf(heal.region.chain, index, page) orelse return null;
+    return .{ .page = .{ .index = index, .level = level } };
+}
+
+/// Heals the page there if it is lost, but for one that the safe step sees:
+/// true for that, which is to be healed with no lock held. Under healing's
+/// lock.
+fn healThere(heal: *Heal, place: Place, page: *kernel.Page, call: *abi.Heal) error{OutOfMemory}!bool {
+    switch (place) {
+        .parity => |group| {
+            _ = heal.parityInto(group, heal.scratch) catch {
+                call.found += 1;
+                if (try remakeParity(heal, group)) call.parity_made += 1;
+            };
+        },
+        .next_parity => |group| {
+            const next = heal.next[group].?;
+            if (kernel.heal.read(heal.scratch, page) and kernel.heal.sum(heal.scratch, heal.seed) == next.parity_sum) return false;
+            // Made again, with the group, before the step is switched in.
+            next.parity = null;
+            heal.dropNextOf(group);
+            heal.again = true;
+            heal.foundLost(group, page);
+            heal.parity_made += 1;
+            retire(page);
+            call.found += 1;
+            call.parity_made += 1;
+        },
+        .page => |at| {
+            const chain = heal.region.chain;
+            if (chain.resident(at.index, heal.safe_depth) == page) return true;
+            if (kernel.heal.read(heal.scratch, page)) return false;
+            if (at.level >= heal.safe_depth) {
+                takeOut(heal, at.index, chain.layers[at.level]);
+            } else if (chain.layers[at.level].healing) {
+                // Only this region has the layer, and a page over it is what
+                // it sees: nobody will ever read this one.
+                drop(heal, at.index, chain.layers[at.level]);
+            } else if (!heal.foundOnce(at.index, page)) {
+                // Another region over the layer may see it, and it is that
+                // region's to heal, or to answer as lost.
+                return false;
+            }
+            call.found += 1;
+        },
+    }
+    return false;
+}
+
+/// Heals the page the region sees at the safe step, with no lock held. False
+/// once healing cannot go on.
+fn healSeen(region: *Region, index: u64, call: *abi.Heal) Layer.Error!bool {
+    switch (try healPage(region, index, .safe)) {
+        .whole => return true,
+        .healed => {
+            call.found += 1;
+            call.rebuilt += 1;
+            return true;
+        },
+        .back, .stopped, .off => return false,
+    }
+}
+
+/// How many pages of the region, or groups, are gone through in one hold of
+/// healing's lock: in all layers of them, so that a merge of layers between two
+/// holds has none passed over.
+const walk_pages = 4096;
+
+/// Looks at the frame of every page of the memory's, and of every parity page,
+/// for the kernel's mark. A frame the kernel has not marked is not found so:
+/// that takes the reading of its page (`patrol`).
+fn walk(memory: *Memory, call: *abi.Heal) Finding!void {
+    var region = @atomicLoad(?*Region, &memory.regions, .acquire);
+    while (region) |mapped| : (region = mapped.sibling) {
+        var at: u64 = 0;
+        while (at < mapped.pages) {
+            if (kernel.away.dying()) return error.Interrupted;
+            kernel.page.resched();
+            var lost: u64 = 0;
+            switch (try walkSome(memory, mapped, at, &lost, call)) {
+                .ended => return,
+                .gone_through => at += walk_pages,
+                // Gone through again from its start: healed, it is not found there.
+                .seen => if (!try healSeen(mapped, lost, call)) return,
+            }
+        }
+    }
+}
+
+fn walkSome(memory: *Memory, region: *Region, at: u64, lost: *u64, call: *abi.Heal) error{OutOfMemory}!enum { ended, gone_through, seen } {
+    memory.holdHeal();
+    defer memory.releaseHeal();
+    switch (Heal.standing(memory)) {
+        .off, .building, .stopped => return .ended,
+        .built, .on, .back => {},
+    }
+    const heal = Heal.of(region).?;
+    if (kernel.heal.bad(kernel.page.zero())) {
+        heal.lostZero();
+        return .ended;
+    }
+    const chain = region.chain;
+    const end = @min(at + walk_pages, region.pages);
+    for (chain.layers[0..chain.depth], 0..) |layer, level| {
+        var index = at;
+        while (index < end and kernel.store.nextBad(layer.store, &index, end)) : (index += 1) {
+            const page = kernel.store.get(layer.store, index) orelse continue;
+            if (!try healThere(heal, .{ .page = .{ .index = index, .level = @intCast(level) } }, page, call)) continue;
+            lost.* = index;
+            return .seen;
+        }
+    }
+    for (@min(at, heal.groups)..@min(end, heal.groups)) |group| {
+        if (heal.parity[group]) |page| if (kernel.heal.bad(page)) {
+            _ = try healThere(heal, .{ .parity = group }, page, call);
+        };
+        const next = heal.next[group] orelse continue;
+        if (next.parity) |page| if (kernel.heal.bad(page)) {
+            _ = try healThere(heal, .{ .next_parity = group }, page, call);
+        };
+    }
+    return .gone_through;
 }
 
 /// The frames kept out of use, for every memory of the module.

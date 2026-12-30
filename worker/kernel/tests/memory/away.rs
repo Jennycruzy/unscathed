@@ -2870,6 +2870,7 @@ pub(crate) fn test_hooks() {
     hook("hold_heal_rebuilt");
     hook("heal_change");
     hook("heal_zero_lost");
+    hook("heal_report");
     hook("heal_frame");
     hook("heal_no_erms");
 }

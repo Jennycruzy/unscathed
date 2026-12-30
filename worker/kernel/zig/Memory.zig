@@ -2,6 +2,7 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const list = @import("list.zig");
 const names = @import("names.zig");
+const Heal = @import("Heal.zig");
 const Region = @import("Region.zig");
 
 const Memory = @This();
@@ -24,11 +25,9 @@ healed_by: ?*anyopaque,
 /// The lock of the healing of all its regions (Heal.zig), which go from step
 /// to step together. Held by [`holdHeal`].
 heal_lock: *kernel.Mutex,
-/// A page above the safe step was lost and taken out: the memory must go back
-/// to that step. Under the healing's lock; a read looks at it without.
-must_back: bool,
-/// A call is making a step safe. Under the healing's lock.
-making_safe: bool,
+/// What the healing of all its regions has in common. Under the healing's
+/// lock.
+together: Heal.Together,
 next: ?*Memory,
 
 pub const Healing = enum { off, turning_on, on, turning_off };
@@ -60,8 +59,7 @@ pub fn create(name: abi.Name) ?*Memory {
         .healing = .off,
         .healed_by = null,
         .heal_lock = heal_lock,
-        .must_back = false,
-        .making_safe = false,
+        .together = .{},
         .next = all,
     };
     all = memory;

@@ -1,4 +1,3 @@
-#include <linux/eventfd.h>
 #include <linux/highmem.h>
 #include <linux/moduleparam.h>
 #include <linux/page-flags.h>
@@ -117,28 +116,6 @@ void virtax_heal_combine(struct page *into, struct page *with)
 		to[word] ^= from[word];
 	kunmap_local(to);
 	kunmap_local(from);
-}
-
-struct eventfd_ctx *virtax_wake_get(int descriptor, int *failed)
-{
-	struct eventfd_ctx *wake = eventfd_ctx_fdget(descriptor);
-
-	*failed = PTR_ERR_OR_ZERO(wake);
-	return *failed ? NULL : wake;
-}
-
-void virtax_wake_signal(struct eventfd_ctx *wake)
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	eventfd_signal(wake);
-#else
-	eventfd_signal(wake, 1);
-#endif
-}
-
-void virtax_wake_put(struct eventfd_ctx *wake)
-{
-	eventfd_ctx_put(wake);
 }
 
 #ifdef VIRTAX_TEST_HOOKS

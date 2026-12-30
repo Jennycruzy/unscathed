@@ -22,7 +22,7 @@ pub const File = opaque {};
 pub const Inode = opaque {};
 pub const Buckets = opaque {};
 pub const Mutex = opaque {};
-pub const Wake = opaque {};
+pub const Watch = opaque {};
 pub const VmFault = opaque {};
 
 pub const parallel = struct {
@@ -114,6 +114,9 @@ pub const store = struct {
     pub const put = virtax_store_put;
     extern fn virtax_store_bring(of: *Store, index: u64, entry: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
+    extern fn virtax_store_next_bad(of: *Store, index: *u64, end: u64) bool;
+    /// Moves `index` on to the next page before `end` whose frame is marked.
+    pub const nextBad = virtax_store_next_bad;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
     extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page, failed: *c_int) ?*Page;
     extern fn virtax_store_set(of: *Store, index: u64, page: *Page) c_int;
@@ -213,15 +216,33 @@ pub const heal = struct {
     pub const combine = virtax_heal_combine;
 };
 
-/// An eventfd of the caller's, signalled when there is something to heal.
-pub const wake = struct {
-    extern fn virtax_wake_get(descriptor: c_int, failed: *c_int) ?*Wake;
-    extern fn virtax_wake_signal(which: *Wake) void;
-    extern fn virtax_wake_put(which: *Wake) void;
-    /// The eventfd `descriptor` names, held, or null with why in `failed`.
-    pub const get = virtax_wake_get;
-    pub const signal = virtax_wake_signal;
-    pub const put = virtax_wake_put;
+/// The frames the kernel says are lost, kept for one memory that heals, and
+/// the eventfd its caller is told by (c/watch.c).
+pub const watch = struct {
+    extern fn virtax_watch_new(descriptor: c_int, failed: *c_int) ?*Watch;
+    extern fn virtax_watch_free(which: *Watch) void;
+    extern fn virtax_watch_signal(which: *Watch) void;
+    extern fn virtax_watch_next(which: *Watch, frame: *u64) bool;
+    extern fn virtax_watch_missed(which: *Watch) bool;
+    extern fn virtax_frame_lost(frame: u64) void;
+    extern fn virtax_frame_page(frame: u64) ?*Page;
+    extern fn virtax_now_us() u64;
+    /// One that signals the eventfd `descriptor`, or none for -1; null on a
+    /// failure, `failed` saying which.
+    pub const new = virtax_watch_new;
+    pub const free = virtax_watch_free;
+    pub const signal = virtax_watch_signal;
+    /// The next frame said to be lost.
+    pub const next = virtax_watch_next;
+    /// Whether some were said to be that there was no room for, since last
+    /// asked.
+    pub const missed = virtax_watch_missed;
+    /// Says to every memory that heals that the frame is lost.
+    pub const frameLost = virtax_frame_lost;
+    /// The page of a frame, or null where there is no memory.
+    pub const page = virtax_frame_page;
+    /// A clock that only goes forward, in microseconds.
+    pub const now = virtax_now_us;
 };
 
 pub const file = struct {
