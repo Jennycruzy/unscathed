@@ -29,3 +29,54 @@ async fn a_call_dropped_just_after_it_is_made_asks_nothing() {
     assert!(fake.asked::<m::MoveRequest>("Machine.Move").is_empty());
     assert!(fake.asked::<i::LogsRequest>("Inside.Logs").is_empty());
 }
+
+/// A call under way is given up by dropping what it answers with: the call goes with it, and the other end sees the
+/// caller's side end, though nothing it was given ended it.
+#[tokio::test]
+async fn a_call_dropped_under_way_ends_then_and_there() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.hold_open("Inside.Exec");
+    let answers = machine
+        .exec(virtax::Exec::new(["cat"]), tokio_stream::pending())
+        .await
+        .expect("the exec is made");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fake.closed("Inside.Exec"), "under way, it is open");
+    drop(answers);
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        while !fake.closed("Inside.Exec") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the exec dropped under way ends at the other end"
+    );
+}
+
+/// A join is a call answered as it is sent too: dropped under way, it ends at the other end.
+#[tokio::test]
+async fn a_join_dropped_under_way_ends_then_and_there() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.hold_open("Inside.Join");
+    let answers = machine
+        .join("kept", tokio_stream::pending())
+        .await
+        .expect("the join is made");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fake.closed("Inside.Join"), "under way, it is open");
+    drop(answers);
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        while !fake.closed("Inside.Join") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the join dropped under way ends at the other end"
+    );
+}
