@@ -70,7 +70,8 @@ back by as much (`IA32_TSC_ADJUST` says how much).
 | A block's link that went down since | joined again as the block starts; until it can be, the resume is refused, as after a pause. A block whose writes are kept pending is joined again only here |
 | Requests a storage server has in flight | waited for as the devices are quieted; if one is not answered in time the set is refused |
 | What was typed into the serial port since | gone |
-| What the machine wrote to its serial port, or sent on its net, since | stays written and sent |
+| What the machine wrote to its serial port since | stays written |
+| What the machine sent on its net since | stays sent, unless its frames are kept pending: [network.md](network.md) |
 | How much memory the machine is asked to have | stays what it is asked now, and the machine is told again |
 | A disk's new size | stays, and the machine is told again |
 | An event of the vmm's (a processor or a device to add or remove, the power button) the machine read since | not raised again |
@@ -90,7 +91,8 @@ and a vhost-net tap, and runs `worker/vmm/try/unbroken.c` in it: sums whose resu
 it knows, clocks that may not go back, 1 ms sleeps that must end, writes to the
 disk read back past the page cache, and answers to the host by UDP. It needs KVM,
 `/dev/vhost-net`, gcc and sudo. Two of its tests (`worker/vmm/tests/step_back.rs`) are of
-this alone, the third of a [disk set back with its machine](disk.md):
+this alone, one of a [disk set back with its machine](disk.md), and three of a
+[net whose frames are kept pending](network.md):
 
 - `a_machine_set_back_to_the_state_just_taken_again_and_again_works_on_unbroken`:
   held, its state taken, set back to that state and resumed, 10,000 times, a few

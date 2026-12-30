@@ -1,14 +1,16 @@
 // Run inside a machine that is set back to states it had: does work whose
 // result it knows, and says when any of it comes out otherwise. Six threads:
 // sums over integers and floating point, the clocks, short sleeps, writes to
-// the disk read back past the page cache, and answers to the host by UDP.
-// Usage: unbroken DIRECTORY, on the disk to write to.
+// the disk read back past the page cache, and answers to the host by UDP. Given
+// an address and a port, a seventh sends the host numbered datagrams there.
+// Usage: unbroken DIRECTORY [ADDRESS PORT], the directory on the disk to write to.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,6 +209,45 @@ static void *writing(void *directory)
 	return NULL;
 }
 
+/* What a numbered datagram starts with, each a little-endian u64; the rest of
+ * it, whose length is of its number, is filled from the number. The number is
+ * counted here, in the machine's memory: a machine set back sends again the
+ * numbers it sent since, so that a host that got one from before gets it twice.
+ * The clock is not set back, and tells the two apart. */
+struct numbered {
+	uint64_t number, marked, broken, now;
+	uint8_t rest[1200];
+};
+
+static void *numbering(void *to)
+{
+	int host = socket(AF_INET, SOCK_DGRAM, 0);
+	struct numbered next = { 0 };
+
+	if (host < 0 || connect(host, to, sizeof(struct sockaddr_in))) {
+		wrong("the numbered datagrams: %s", strerror(errno));
+		return NULL;
+	}
+	for (;;) {
+		struct timespec apart = { .tv_nsec = 1000000 };
+
+		for (int i = 0; i < 4; i++) {
+			size_t length = ++next.number * 37 % sizeof(next.rest);
+
+			next.marked = marked;
+			next.broken = broken;
+			next.now = at(CLOCK_MONOTONIC);
+			for (size_t j = 0; j < length; j++)
+				next.rest[j] = next.number + j;
+			length += offsetof(struct numbered, rest);
+			if (send(host, &next, length, 0) != (ssize_t)length)
+				wrong("datagram %llu is not sent: %s", (unsigned long long)next.number, strerror(errno));
+		}
+		nanosleep(&apart, NULL);
+	}
+	return NULL;
+}
+
 /* Answers each datagram of the host's: two u64, what it asks (sent back) and,
  * if not 0, a number to remember. */
 static void answering(void)
@@ -238,15 +279,19 @@ static void answering(void)
 
 int main(int count, char **arguments)
 {
+	static struct sockaddr_in to = { .sin_family = AF_INET };
 	pthread_t thread;
 
-	if (count != 2) {
-		fprintf(stderr, "usage: unbroken DIRECTORY\n");
+	if (count != 2 && (count != 4 || !inet_aton(arguments[2], &to.sin_addr))) {
+		fprintf(stderr, "usage: unbroken DIRECTORY [ADDRESS PORT]\n");
 		return 2;
 	}
+	if (count == 4)
+		to.sin_port = htons(atoi(arguments[3]));
 	if (pthread_create(&thread, NULL, summing, NULL) || pthread_create(&thread, NULL, watching, NULL) ||
 	    pthread_create(&thread, NULL, sleeping, NULL) ||
-	    pthread_create(&thread, NULL, writing, arguments[1])) {
+	    pthread_create(&thread, NULL, writing, arguments[1]) ||
+	    (count == 4 && pthread_create(&thread, NULL, numbering, &to))) {
 		perror("a thread");
 		return 1;
 	}

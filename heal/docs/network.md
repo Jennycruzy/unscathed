@@ -94,8 +94,47 @@ second device to bring a tap's incoming packets to it. That was not used:
 ## Trying it
 
     cargo test --package virtax-vmm --lib -- --include-ignored net_pending    # as root, with KVM and vhost-net
+    worker/vmm/try/step-back-here no_frame_of
+    worker/vmm/try/step-back-here pings_and_carries
+    worker/vmm/try/step-back-here a_net_cut
 
 - `net_pending_tests.rs` holds the frames alone, then a ring that a driver of the test's
   own fills, then the net with vhost-net on a tap. In one, 30,000 frames are sent through a
   ring of 16 places, cut into tens of thousands of steps meanwhile, and what serves the ring
   is ended and started anew at every seventh: each frame is heard once and in order.
+- `no_frame_of_a_step_abandoned_reaches_the_host_and_every_frame_of_one_sent_does_in_order`
+  (`worker/vmm/tests/step_back.rs`) boots a machine that sends the host numbered datagrams
+  without end. It counts them in its own memory, so set back it sends the same numbers
+  again, with a later clock and with what it was told since. A frame of an abandoned step
+  that got out would be a number heard twice; a frame lost would be one missing.
+- `a_machine_whose_frames_are_kept_pending_pings_and_carries_tcp_both_ways_as_it_did`: ping
+  and 23 MB of TCP each way, compared byte for byte, first with the frames straight to the
+  tap, then kept with a step every 10 ms.
+- `a_net_cut_as_it_stands_goes_on_and_what_that_takes_is_told` times a cut.
+
+On an AMD host that is itself a virtual machine (Linux 6.18), with a machine of one processor
+and 256 MiB, all three passed. In the first the machine was set back 300 times: 16,909 of its
+frames were sent and 22,528 forgotten. Its frames were then kept no more and kept again 100
+times as it ran, and the host heard numbers up to 20,496, each once and in order.
+
+What the net takes of a cut, 300 times, microseconds, median / 99th percentile / largest:
+
+| | The machine at its own work | The host sends it 20,000 datagrams of 1,200 bytes a second as well |
+|---|---|---|
+| `cut_net` | 35 / 3898 / 6006 | 32 / 202 / 594 |
+| `go_net` | 11 / 23 / 27 | 12 / 58 / 148 |
+| Both | 46 / 3918 / 6033 | 46 / 218 / 615 |
+| Quieted by a save instead, beside it | 239 / 5537 / 6736 | 253 / 5221 / 8242 |
+
+The medians are the same from run to run, the tails are not: in another run of the same code
+the 99th percentile of both was 63 and 282. Other work ran on the host.
+
+537 MB over one TCP connection from the machine, ten times each, MB a second, least / median /
+most:
+
+| Straight to the tap | Kept, with a step every 10 ms |
+|---|---|
+| 119 / 124 / 135 | 119 / 121 / 127 |
+
+The machine makes the bytes with `dd` and sends them with `nc`, on its one processor. The two
+being so near says that this machine is held up by neither, not that neither ever costs more.

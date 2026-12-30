@@ -2,14 +2,19 @@
 //! work that knows its own results (try/unbroken.c), first to the state just
 //! taken, again and again, then to one it ran on from for a while, its memory
 //! and its disk put back by hand, then with its disk put back by the storage
-//! server that keeps its writes pending, whose link breaks meanwhile.
+//! server that keeps its writes pending, whose link breaks meanwhile, then with
+//! the frames it sent kept pending too, none of which reaches the host before
+//! its step is sent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::net::UdpSocket;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +36,7 @@ use virtax_storage::{
 use virtax_vmm::fitting::{self, Fittings, Largest, Tap, TapName};
 use virtax_vmm::proto::saved;
 use virtax_vmm::storage::{Storage, Undone};
+use virtax_vmm::vm::virtio::net_pending::Pending;
 use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
 
 const UP: &str = "virtax-guest: up";
@@ -335,13 +341,13 @@ impl Console {
     }
 
     async fn wait(&self, wanted: &str) {
+        self.wait_since(wanted, 0).await;
+    }
+
+    /// Waits for `wanted` after the first `from` bytes of what was said.
+    async fn wait_since(&self, wanted: &str, from: usize) {
         let until = Instant::now() + Duration::from_secs(60);
-        while !self
-            .0
-            .lock()
-            .expect("the lock is not poisoned")
-            .contains(wanted)
-        {
+        while !self.0.lock().expect("the lock is not poisoned")[from..].contains(wanted) {
             if Instant::now() >= until {
                 let seen = self.0.lock().expect("the lock is not poisoned").clone();
                 let tail: String = seen
@@ -403,16 +409,21 @@ impl Asking {
         Self { socket, asked: 0 }
     }
 
+    /// Asks the machine as [`Self::ask`] does, and waits for no answer.
+    fn tell(&mut self, mark: u64) {
+        self.asked += 1;
+        let mut words = Vec::from(self.asked.to_le_bytes());
+        words.extend(mark.to_le_bytes());
+        // Refused while nothing listens yet: asked again.
+        let _ = self.socket.send(&words);
+    }
+
     /// Asks the machine how it is, and to remember `mark` unless it is 0. A
     /// datagram may be lost on its way: it is asked again, for 10 s at most.
     fn ask(&mut self, mark: u64) -> Told {
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
-            self.asked += 1;
-            let mut words = Vec::from(self.asked.to_le_bytes());
-            words.extend(mark.to_le_bytes());
-            // Refused while nothing listens yet: asked again.
-            let _ = self.socket.send(&words);
+            self.tell(mark);
             let mut answer = [0u8; 80];
             while let Ok(80) = self.socket.recv(&mut answer) {
                 let mut words = answer
@@ -488,8 +499,8 @@ struct Running {
 
 /// Boots a machine of one processor with its root on a vhost-user disk, the
 /// program VIRTAX_TRY_PROGRAM on a second, and a net on VIRTAX_TRY_TAP, and
-/// starts the program in it.
-async fn running() -> Running {
+/// starts the program in it, given `more` besides its directory.
+async fn running(more: &str) -> Running {
     virtax_program::logs();
     let tap = wanted("VIRTAX_TRY_TAP");
     let directory = tempfile::tempdir().expect("a directory");
@@ -609,7 +620,9 @@ async fn running() -> Running {
     console.wait(UP).await;
     type_line(
         &vm,
-        "dd if=/dev/vdb of=/unbroken bs=1M 2>/dev/null; chmod 755 /unbroken; /unbroken / &",
+        &format!(
+            "dd if=/dev/vdb of=/unbroken bs=1M 2>/dev/null; chmod 755 /unbroken; /unbroken / {more} &"
+        ),
     )
     .await;
     console.wait("unbroken: running").await;
@@ -709,7 +722,7 @@ fn differing(now: &saved::State, then: &saved::State) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
 async fn a_machine_set_back_to_the_state_just_taken_again_and_again_works_on_unbroken() {
-    let mut running = running().await;
+    let mut running = running("").await;
     let rounds = number("VIRTAX_TRY_ROUNDS", SAME);
     let mut steps = Steps::default();
     let mut told = running.sound(None, 0);
@@ -824,7 +837,7 @@ impl Kept {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
 async fn a_machine_set_back_with_its_memory_goes_on_from_then_and_its_clock_from_now() {
-    let mut running = running().await;
+    let mut running = running("").await;
     let rounds = number("VIRTAX_TRY_ROUNDS", BEFORE);
     let (mut memory, mut disk) = (Kept::new(&running.memory), Kept::new(&running.disk));
     let mut steps = Steps::default();
@@ -930,7 +943,7 @@ async fn ordered<T: Send + 'static>(
 #[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
 async fn a_machine_whose_writes_are_kept_pending_is_set_back_with_its_disk_though_its_link_breaks()
 {
-    let mut running = running().await;
+    let mut running = running("").await;
     let rounds = number("VIRTAX_TRY_ROUNDS", BEFORE);
     let mut memory = Kept::new(&running.memory);
     let mut steps = Steps::default();
@@ -1047,5 +1060,570 @@ async fn a_machine_whose_writes_are_kept_pending_is_set_back_with_its_disk_thoug
     }
     let _ = running.vm.pause();
     assert_eq!(running.vm.resume().expect_err("it never runs on"), ["root"]);
+    running.end().await;
+}
+
+const NET: &str = "eth0";
+
+/// What the host has of the numbered datagrams the machine sends it.
+#[derive(Default)]
+struct Heard {
+    /// The last number, and the machine's clock as it sent it.
+    number: u64,
+    now: u64,
+    marks: BTreeSet<u64>,
+    /// What was not as it is to be: each number once and in order, whole, from
+    /// a clock later than the last, and of no step that was abandoned.
+    wrong: Vec<String>,
+}
+
+impl Heard {
+    fn hear(&mut self, datagram: &[u8]) {
+        let words = datagram.as_chunks::<8>().0;
+        let [number, marked, broken, now] =
+            std::array::from_fn(|at| words.get(at).map_or(0, |word| u64::from_le_bytes(*word)));
+        let rest = datagram.get(32..).unwrap_or_default();
+        if self.number != 0 && number != self.number + 1 {
+            self.wrong
+                .push(format!("number {number} after {}", self.number));
+        }
+        if now <= self.now {
+            self.wrong
+                .push(format!("number {number}, sent at {now} after {}", self.now));
+        }
+        // What the machine is told in a step to be abandoned is odd.
+        if marked % 2 != 0 {
+            self.wrong
+                .push(format!("number {number} is of a step abandoned: {marked}"));
+        }
+        let whole = rest.len() as u64 == number * 37 % 1200
+            && (number..).zip(rest).all(|(from, byte)| from as u8 == *byte);
+        if broken != 0 || !whole {
+            self.wrong
+                .push(format!("number {number}: whole: {whole}, broken: {broken}"));
+        }
+        self.number = number;
+        self.now = now;
+        self.marks.insert(marked);
+    }
+}
+
+/// The host's end of the numbered datagrams.
+struct Numbered {
+    port: u16,
+    heard: Arc<Mutex<Heard>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Numbered {
+    fn new() -> Self {
+        let socket = UdpSocket::bind("10.99.0.1:0").expect("the tap has the host's address");
+        let room: libc::c_int = 64 << 20;
+        // SAFETY: SO_RCVBUFFORCE reads one int through the pointer, which outlives the call.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                (&raw const room).cast(),
+                size_of_val(&room) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "room for a step's datagrams at once");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("a time to wait");
+        let port = socket.local_addr().expect("its address").port();
+        let (heard, stop) = (Arc::<Mutex<Heard>>::default(), Arc::<AtomicBool>::default());
+        let (hearing, stopped) = (heard.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut datagram = [0; 2048];
+            while !stopped.load(Ordering::Acquire) {
+                if let Ok(length) = socket.recv(&mut datagram) {
+                    hearing
+                        .lock()
+                        .expect("the lock is not poisoned")
+                        .hear(&datagram[..length]);
+                }
+            }
+        });
+        Self { port, heard, stop }
+    }
+
+    /// Waits up to `patience` until `there` of what was heard, which holds
+    /// nothing wrong; whether it came to be.
+    async fn wait(&self, patience: Duration, when: &str, there: impl Fn(&Heard) -> bool) -> bool {
+        let until = Instant::now() + patience;
+        loop {
+            {
+                let heard = self.heard.lock().expect("the lock is not poisoned");
+                assert!(
+                    heard.wrong.is_empty(),
+                    "{when}: {:?}",
+                    &heard.wrong[..heard.wrong.len().min(8)]
+                );
+                if there(&heard) {
+                    return true;
+                }
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn number(&self) -> u64 {
+        self.heard.lock().expect("the lock is not poisoned").number
+    }
+}
+
+impl Drop for Numbered {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Whether this vmm has a thread that takes a net's frames.
+fn takes_frames() -> bool {
+    std::fs::read_dir("/proc/self/task")
+        .expect("this process's threads")
+        .flatten()
+        .any(|thread| {
+            std::fs::read_to_string(thread.path().join("comm"))
+                .is_ok_and(|name| name.trim() == "virtax-heal-tx")
+        })
+}
+
+impl Running {
+    /// Holds the machine and ends step `step` of its disk and its net, kept
+    /// pending both, and lets it run on; its state and, with `memory`, what its
+    /// memory was then. With `light`, its net is cut as it stands, before
+    /// anything else quiets it, and is held to stand where the state says.
+    async fn cut(&self, step: u64, memory: Option<&mut Kept>, light: bool) -> saved::State {
+        let net = NetName::from(NET);
+        let _ = self.vm.pause();
+        let stood = light.then(|| self.vm.cut_net(&net, step).expect("the net is cut"));
+        let state = self.vm.save().expect("the state is taken");
+        match stood {
+            None => {
+                self.vm.cut_net(&net, step).expect("the net is cut");
+            }
+            Some(stood) => {
+                let device = state.devices.iter().find(|device| device.name == NET);
+                let queues = &device
+                    .and_then(|device| device.transport.as_ref())
+                    .expect("the net's state")
+                    .queues;
+                let saved: Vec<_> = queues
+                    .iter()
+                    .map(|queue| queue.position.map(|at| (at.next_avail, at.next_used)))
+                    .collect();
+                let stood: Vec<_> = stood
+                    .iter()
+                    .map(|at| at.map(|at| (at.next_avail.into(), at.next_used.into())))
+                    .collect();
+                assert_eq!(stood, saved, "step {step}: where the net's rings stood");
+            }
+        }
+        ordered(&self.storage, move |storage, root| storage.cut(root, step))
+            .await
+            .expect("the disk is cut");
+        if let Some(memory) = memory {
+            memory.keep();
+        }
+        self.vm.resume().expect("the machine runs on");
+        ordered(&self.storage, |storage, root| storage.go(root))
+            .await
+            .expect("gone on");
+        state
+    }
+
+    /// Lets step `step` out: its writes to the disk, then its frames.
+    async fn let_out(&self, frames: &Pending, step: u64) {
+        ordered(&self.storage, move |storage, root| {
+            storage.commit(root, step)
+        })
+        .await
+        .expect("the step is committed");
+        frames.send(step).expect("the step is sent");
+    }
+}
+
+/// The machine sends the host numbered datagrams without end, its frames and
+/// its writes kept pending. Step after step is let out, and the machine set
+/// back to it from the middle of the next, or of the one after, whose frames are
+/// forgotten. It counts the datagrams in its own memory, so it sends the
+/// numbers of those forgotten again: one that got out would be heard twice, or
+/// would tell of what the machine was only told in the step abandoned, and one
+/// lost of a step let out would be missed. Then its frames are kept and kept no
+/// more, over and over, as it runs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
+async fn no_frame_of_a_step_abandoned_reaches_the_host_and_every_frame_of_one_sent_does_in_order() {
+    let numbered = Numbered::new();
+    let mut running = running(&format!("10.99.0.1 {}", numbered.port)).await;
+    let rounds = number("VIRTAX_TRY_ROUNDS", BEFORE);
+    let net = NetName::from(NET);
+    let mut memory = Kept::new(&running.memory);
+    let first = running.sound(None, 0);
+    ordered(&running.storage, |storage, root| {
+        storage.pend(root, 0).expect("kept");
+        storage.go(root).expect("gone on");
+    })
+    .await;
+    let frames = running.vm.pend_net(&net, 0).expect("the frames are kept");
+    assert!(takes_frames());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let refused = running.vm.pend_net_no_more(&net);
+    let refused = refused.expect_err("the machine sent something since");
+    assert!(refused.to_string().contains("pending"), "{refused}");
+    let absent = running.vm.pend_net(&NetName::from("eth9"), 0);
+    assert!(absent.is_err(), "the machine has no such net");
+    let started = Instant::now();
+    let (mut done, mut step, mut sent, mut forgotten) = (0, 0, 0, 0);
+    while done < rounds && started.elapsed() < LONGEST {
+        done += 1;
+        let round = format!("round {done}");
+        let (then, since) = (2 * done as u64, 2 * done as u64 + 1);
+        running.asking.tell(then);
+        // Until the host hears that the machine was told.
+        let mut tries = 0;
+        let state = loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            step += 1;
+            let state = running.cut(step, Some(&mut memory), done % 2 == 0).await;
+            sent += frames.stands().frames;
+            running.let_out(&frames, step).await;
+            if numbered
+                .wait(Duration::from_millis(50), &round, |heard| {
+                    heard.marks.contains(&then)
+                })
+                .await
+            {
+                break state;
+            }
+            tries += 1;
+            assert!(tries < 50, "{round}: the machine is not heard");
+        };
+
+        running.asking.tell(since);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if done % 3 == 0 {
+            running.cut(step + 1, None, done % 2 == 0).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = running.vm.pause();
+        let _ = running.vm.save().expect("the devices are quiet");
+        let pending = frames.stands().frames;
+        assert!(pending > 0, "{round}: the machine sent nothing since");
+        forgotten += pending;
+        ordered(&running.storage, move |storage, root| {
+            storage.abandon(root, step)
+        })
+        .await
+        .expect("the writes since are forgotten");
+        frames
+            .abandon(step)
+            .expect("the frames since are forgotten");
+        assert_eq!(frames.stands().frames, 0);
+        memory.put_back();
+        running
+            .vm
+            .set_in_place(&state)
+            .unwrap_or_else(|error| panic!("{round}: {error}"));
+        running.vm.resume().expect("the machine runs on");
+        ordered(&running.storage, |storage, root| storage.go(root))
+            .await
+            .expect("gone on");
+    }
+    let took = started.elapsed();
+    let kept = frames.stands();
+
+    // Kept no more, and kept again, as the machine sends.
+    let changes = 100;
+    for change in 0..=changes {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = running.vm.pause();
+        let frames = running.vm.pend_net(&net, 0).expect("the frames are kept");
+        let step = frames.stands().cut + 1;
+        running.vm.cut_net(&net, step).expect("the net is cut");
+        frames.send(step).expect("the step is sent");
+        running
+            .vm
+            .pend_net_no_more(&net)
+            .expect("nothing is pending");
+        running.vm.resume().expect("the machine runs on");
+        assert!(!takes_frames());
+        if change < changes {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // The machine runs, and sends, as they come to be kept.
+            running.vm.pend_net(&net, 0).expect("the frames are kept");
+        }
+    }
+    let number = numbered.number();
+    assert!(
+        numbered
+            .wait(Duration::from_secs(10), "at the end", |heard| heard.number
+                > number + 100)
+            .await,
+        "the machine is heard with its frames kept no more"
+    );
+    let last = running.sound(Some(first), done);
+    println!(
+        "\nvirtax-try: set back {done} times in {:.1} s, {sent} frames sent and {forgotten} forgotten, then kept no more and again {changes} times: the host heard numbers up to {} each once and in order; {kept:?}",
+        took.as_secs_f64(),
+        numbered.number(),
+    );
+    println!("virtax-try: the machine, before: {first:?}");
+    println!("virtax-try: the machine, after: {last:?}");
+    assert_eq!((kept.damaged, kept.refused, kept.unread), (0, 0, 0));
+    running.end().await;
+}
+
+/// What stopping the net between two steps, and letting it go on, takes: what
+/// serves it is left set up, unlike at a pause and a save, which are timed
+/// beside it. First with the machine doing no more than unbroken does, then
+/// with the host sending it 20,000 datagrams of 1200 bytes a second.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
+async fn a_net_cut_as_it_stands_goes_on_and_what_that_takes_is_told() {
+    let mut running = running("").await;
+    let rounds = number("VIRTAX_TRY_ROUNDS", BEFORE);
+    let net = NetName::from(NET);
+    let first = running.sound(None, 0);
+    let frames = running.vm.pend_net(&net, 0).expect("the frames are kept");
+    let flooding = Arc::new(AtomicBool::new(false));
+    let mut step = 0;
+    for flooded in [false, true] {
+        let flood = flooded.then(|| {
+            flooding.store(true, Ordering::Release);
+            let flooding = flooding.clone();
+            std::thread::spawn(move || {
+                let socket = UdpSocket::bind("10.99.0.1:0").expect("the host's address");
+                let (started, mut sent) = (Instant::now(), 0u32);
+                while flooding.load(Ordering::Acquire) {
+                    let _ = socket.send_to(&[0x5a; 1200], ("10.99.0.2", 9));
+                    sent += 1;
+                    let due = Duration::from_micros(50) * sent;
+                    if let Some(early) = due.checked_sub(started.elapsed()) {
+                        std::thread::sleep(early);
+                    }
+                }
+                f64::from(sent) / started.elapsed().as_secs_f64()
+            })
+        });
+        let mut steps = Steps::default();
+        for _ in 0..rounds {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            step += 1;
+            let _ = running.vm.pause();
+            let cutting = Instant::now();
+            running.vm.cut_net(&net, step).expect("the net is cut");
+            let cut = cutting.elapsed();
+            running.vm.go_net(&net).expect("the net goes on");
+            let gone = cutting.elapsed();
+            running.vm.resume().expect("the machine runs on");
+            let sending = Instant::now();
+            frames.send(step).expect("the step is sent");
+            steps.add("cut", cut.as_micros());
+            steps.add("go", (gone - cut).as_micros());
+            steps.add("both", gone.as_micros());
+            steps.add("send", sending.elapsed().as_micros());
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = running.vm.pause();
+            let (_, taken) = running.vm.save_timed().expect("the state is taken");
+            let resuming = Instant::now();
+            running.vm.resume().expect("the machine runs on");
+            let resumed = resuming.elapsed();
+            let quiet = taken.iter().find(|(name, _)| name == NET);
+            steps.add("quieted by a save", quiet.expect("the net's part").1);
+            steps.add("a resume, every device", resumed.as_micros());
+        }
+        let rate = flood.map(|flood| {
+            flooding.store(false, Ordering::Release);
+            flood.join().expect("the flood ends")
+        });
+        println!(
+            "\nvirtax-try: a net cut {rounds} times, sent {:.0} datagrams a second: median/p99/largest us: {}",
+            rate.unwrap_or(0.0),
+            steps.said()
+        );
+    }
+    let _ = running.vm.pause();
+    running.vm.cut_net(&net, step + 1).expect("the net is cut");
+    frames.send(step + 1).expect("the step is sent");
+    running
+        .vm
+        .pend_net_no_more(&net)
+        .expect("nothing is pending");
+    running.vm.resume().expect("the machine runs on");
+    running.sound(Some(first), rounds);
+    running.end().await;
+}
+
+impl Running {
+    /// Types `command` to the machine, and answers what it says once it is
+    /// done.
+    async fn runs(&self, command: impl std::fmt::Display) -> String {
+        let seen = || {
+            self.console
+                .0
+                .lock()
+                .expect("the lock is not poisoned")
+                .clone()
+        };
+        let from = seen().len();
+        // What is typed is echoed: the word waited for is not in it.
+        type_line(&self.vm, &format!("{command}; echo done-$((40+2))")).await;
+        self.console.wait_since("done-42", from).await;
+        seen().split_off(from)
+    }
+
+    /// Waits for `until` while the machine goes from step to step of `frames`,
+    /// 10 ms apart, each let out as soon as it is cut; with none, only waits.
+    async fn stepping<T>(&self, frames: Option<&Pending>, until: impl Future<Output = T>) -> T {
+        let net = NetName::from(NET);
+        tokio::pin!(until);
+        loop {
+            tokio::select! {
+                done = &mut until => return done,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let Some(frames) = frames else { continue };
+                    let step = frames.stands().cut + 1;
+                    let _ = self.vm.pause();
+                    self.vm.cut_net(&net, step).expect("the net is cut");
+                    self.vm.go_net(&net).expect("the net goes on");
+                    self.vm.resume().expect("the machine runs on");
+                    frames.send(step).expect("the step is sent");
+                }
+            }
+        }
+    }
+}
+
+/// What the tap was given by its machine: frames and bytes.
+fn given() -> (u64, u64) {
+    let count = |name: &str| {
+        let path = format!(
+            "/sys/class/net/{}/statistics/rx_{name}",
+            wanted("VIRTAX_TRY_TAP")
+        );
+        let count = std::fs::read_to_string(path).expect("the tap's count");
+        count.trim().parse::<u64>().expect("a number")
+    };
+    (count("packets"), count("bytes"))
+}
+
+/// Takes one connection on a port of its own and answers the port, and what
+/// `with` makes of the connection.
+fn accepting<T: Send + 'static>(
+    with: impl FnOnce(TcpStream) -> T + Send + 'static,
+) -> (u16, impl Future<Output = T>) {
+    let listener = TcpListener::bind("10.99.0.1:0").expect("the host's address");
+    let port = listener.local_addr().expect("its address").port();
+    let taking = tokio::task::spawn_blocking(move || {
+        with(listener.accept().expect("the machine connects").0)
+    });
+    (port, async { taking.await.expect("the machine is heard") })
+}
+
+/// The machine's checksums and its cutting of large segments are left to the
+/// tap whoever serves its transmit queue, so all it does over its net goes on
+/// the same: it pings and is pinged, and megabytes go each way over TCP and
+/// arrive as they were sent, in segments larger than the net's MTU.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
+async fn a_machine_whose_frames_are_kept_pending_pings_and_carries_tcp_both_ways_as_it_did() {
+    let running = running("").await;
+    let net = NetName::from(NET);
+    running.runs("killall unbroken").await;
+    // What seq prints, of which no two parts are the same.
+    let mut lines = String::new();
+    for line in 1..=3_000_000 {
+        lines.push_str(&format!("{line}\n"));
+    }
+    let lines = Arc::new(lines.into_bytes());
+    for kept in [false, true] {
+        let frames = kept.then(|| running.vm.pend_net(&net, 0).expect("the frames are kept"));
+        assert_eq!(takes_frames(), kept);
+        let frames = frames.as_deref();
+
+        let pinged = running
+            .stepping(frames, running.runs("ping -c 5 -i 0.2 10.99.0.1"))
+            .await;
+        assert!(pinged.contains("5 packets received"), "{pinged}");
+        let pinging = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("ping")
+                .args(["-c", "5", "-i", "0.2", "10.99.0.2"])
+                .output()
+                .expect("ping runs")
+        });
+        let pinged = running.stepping(frames, pinging).await.expect("ping ends");
+        assert!(pinged.status.success(), "{pinged:?}");
+
+        let before = given();
+        let (port, heard) = accepting(|mut from| {
+            let mut all = Vec::new();
+            from.read_to_end(&mut all).expect("it is read");
+            all
+        });
+        let sending = running.runs(format!("seq 1 3000000 | nc 10.99.0.1 {port}"));
+        let (heard, _) = running
+            .stepping(frames, async { tokio::join!(heard, sending) })
+            .await;
+        let after = given();
+        assert!(heard == *lines, "what the machine sent is what is heard");
+        let longest = (after.1 - before.1) / (after.0 - before.0);
+        assert!(
+            longest > 1514,
+            "frames of {longest} bytes: cut before the tap"
+        );
+
+        let telling = lines.clone();
+        let telling = tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut to = loop {
+                match TcpStream::connect(("10.99.0.2", 9000)) {
+                    Ok(to) => break to,
+                    Err(error) => assert!(Instant::now() < until, "{error}"),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            to.write_all(&telling).expect("it is sent");
+        });
+        let hearing = running.runs(
+            "nc -l -p 9000 </dev/null >/heard; seq 1 3000000 | cmp - /heard && echo as-$((3+4))",
+        );
+        let (_, heard) = running
+            .stepping(frames, async { tokio::join!(telling, hearing) })
+            .await;
+        assert!(heard.contains("as-7"), "{heard}");
+
+        let (port, taking) = accepting(|mut from| {
+            let (started, mut all) = (Instant::now(), 0);
+            let mut piece = vec![0; 1 << 20];
+            while let Ok(length @ 1..) = from.read(&mut piece) {
+                all += length;
+            }
+            all as f64 / 1e6 / started.elapsed().as_secs_f64()
+        });
+        let sending = running.runs(format!(
+            "dd if=/dev/zero bs=64k count=8192 2>/dev/null | nc 10.99.0.1 {port}"
+        ));
+        let (rate, _) = running
+            .stepping(frames, async { tokio::join!(taking, sending) })
+            .await;
+        println!(
+            "\nvirtax-try: frames {}: 537 MB over TCP from the machine at {rate:.0} MB/s, in frames of {longest} bytes on average; {:?}",
+            if kept {
+                "kept pending, a step every 10 ms"
+            } else {
+                "straight to the tap"
+            },
+            frames.map(Pending::stands)
+        );
+    }
     running.end().await;
 }
