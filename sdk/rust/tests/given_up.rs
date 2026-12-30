@@ -80,3 +80,56 @@ async fn a_join_dropped_under_way_ends_then_and_there() {
         "the join dropped under way ends at the other end"
     );
 }
+
+/// Whether the other end sees the caller's side of METHOD end within two seconds.
+async fn ends_at_the_other_end(fake: &Fake, method: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !fake.closed(method) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A console is answered as it is typed into: dropped under way, it ends at the other end.
+#[tokio::test]
+async fn a_console_dropped_under_way_ends_then_and_there() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.hold_open("Machine.Console");
+    let answers = machine
+        .console(tokio_stream::pending::<Vec<u8>>())
+        .await
+        .expect("the console is opened");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fake.closed("Machine.Console"), "under way, it is open");
+    drop(answers);
+    assert!(
+        ends_at_the_other_end(&fake, "Machine.Console").await,
+        "the console dropped under way ends at the other end"
+    );
+}
+
+/// A guest service's call is answered as it is sent: dropped under way, it ends at the other end.
+#[tokio::test]
+async fn a_guest_services_call_dropped_under_way_ends_then_and_there() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.hold_open("Inside.Call");
+    let answers = machine
+        .call(
+            "metrics",
+            "/metrics.Read/Read",
+            tokio_stream::pending::<Vec<u8>>(),
+        )
+        .await
+        .expect("the call is made");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fake.closed("Inside.Call"), "under way, it is open");
+    drop(answers);
+    assert!(
+        ends_at_the_other_end(&fake, "Inside.Call").await,
+        "the guest service's call dropped under way ends at the other end"
+    );
+}
