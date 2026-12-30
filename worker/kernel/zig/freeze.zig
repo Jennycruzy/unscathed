@@ -15,16 +15,22 @@ pub fn region(frozen: *Region, name: abi.Name) Error!void {
 /// that chain, which cannot fail, or [`discard`] gives it up; the module's
 /// lock is held from here to there.
 pub fn prepare(frozen: *Region, name: abi.Name) Error!*Chain {
-    const old = frozen.chain;
-    if (old.depth >= abi.most_layers) return error.TooDeep;
+    const depth = frozen.chain.depth;
+    if (depth >= abi.most_layers) return error.TooDeep;
+    return prepareOver(frozen, depth, name);
+}
+
+/// As [`prepare`], the new own layer on the lowest `depth` layers only, fewer
+/// than a region can have.
+pub fn prepareOver(over: *const Region, depth: u32, name: abi.Name) error{OutOfMemory}!*Chain {
     const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
     errdefer kernel.heap.free(chain);
-    const own = Layer.create(name, .own, .kept, frozen.pages) orelse return error.OutOfMemory;
+    const own = Layer.create(name, .own, .kept, over.pages) orelse return error.OutOfMemory;
     own.under += 1;
     own.hold();
-    chain.* = old.*;
-    chain.layers[chain.depth] = own;
-    chain.depth += 1;
+    chain.* = over.chain.*;
+    chain.layers[depth] = own;
+    chain.depth = depth + 1;
     return chain;
 }
 

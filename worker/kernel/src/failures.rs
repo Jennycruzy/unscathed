@@ -130,7 +130,9 @@ pub enum HealFailure {
     CannotSurviveBadRead,
     #[error("the memory is not sealed: pages may still be laid into it")]
     NotWhole,
-    #[error("the step before is frozen and not yet safe")]
+    #[error(
+        "the step before is frozen and not yet safe, or the one to go back to is not the safe one"
+    )]
     StepNotSafe,
     #[error("the host module is putting memory away")]
     PutAwayInUse,

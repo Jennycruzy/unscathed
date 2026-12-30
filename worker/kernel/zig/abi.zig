@@ -29,7 +29,7 @@ pub const Failure = enum(u32) {
     cannot_survive_bad_read = 15,
     /// The memory is taken open: pages may still be laid into it.
     not_whole = 16,
-    /// The step before is frozen and not yet safe.
+    /// The step before is frozen and not yet safe, or the one to go back to is not the safe one.
     step_not_safe = 17,
     /// Pages are being put away.
     put_away_in_use = 18,

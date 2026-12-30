@@ -251,14 +251,21 @@ pub fn markAllMappedBelow(region: *Region) void {
     for (region.below[0..region.words]) |*word| @atomicStore(u64, word, ~@as(u64, 0), .monotonic);
 }
 
-/// Marks a page given back as written, so that `written` tells it: what the
-/// machine sees there changed to what the layers below have, or zeros, and
-/// whoever reads the region in rounds must read it again. It is mapped
-/// nowhere afterwards, so it is not writable.
+/// Marks as written a page its own layer no longer has, given back or gone with
+/// a step of healing's, so that `written` tells it: what the machine sees there
+/// changed to what the layers below have, or zeros, and whoever reads the region
+/// in rounds must read it again. It is mapped nowhere afterwards, so it is not
+/// writable.
 pub fn markReleased(region: *Region, index: u64) void {
     const bit = @as(u64, 1) << @intCast(index % 64);
     _ = @atomicRmw(u64, &region.written[index / 64], .Or, bit, .monotonic);
     _ = @atomicRmw(u64, &region.writable[index / 64], .And, ~bit, .monotonic);
+}
+
+/// Whether the region may map the page writable: its own layer then has it.
+pub fn isWritable(region: *const Region, index: u64) bool {
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    return @atomicLoad(u64, &region.writable[index / 64], .monotonic) & bit != 0;
 }
 
 pub fn markWritten(region: *Region, index: u64) void {

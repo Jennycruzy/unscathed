@@ -5,15 +5,21 @@
 //! step's layer are switched in as safe in one hold of healing's lock. Until
 //! then what was safe before is safe still, with the parity it had.
 //!
+//! What is above the safe step can be given up: the memory goes back to that
+//! step by dropping the layers above it.
+//!
 //! The regions of a memory are one machine's, and go together: a step is
-//! frozen in all of them or in none, and made safe in all or in none.
+//! frozen in all of them or in none, made safe in all or in none, and gone back
+//! from in all or in none.
 
+const std = @import("std");
 const abi = @import("abi.zig");
 const freeze = @import("freeze.zig");
 const kernel = @import("kernel.zig");
 const losses = @import("losses.zig");
 const merge = @import("merge.zig");
 const names = @import("names.zig");
+const Chain = @import("Chain.zig");
 const Heal = @import("Heal.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
@@ -105,6 +111,7 @@ pub fn makeSafe(memory: *Memory, call: *abi.Heal) c_int {
     memory.holdHeal();
     defer memory.releaseHeal();
     memory.together.making_safe = false;
+    memory.together.called_off = false;
     var region = @atomicLoad(?*Region, &memory.regions, .acquire);
     while (region) |mapped| : (region = mapped.sibling) {
         // None any more, once healing was turned off meanwhile.
@@ -149,6 +156,15 @@ fn isFrozen(heal: *const Heal, step: u64) bool {
 const Error = Layer.Error || error{Interrupted};
 /// `ended`: the call says why the step is not safe.
 const End = enum { done, ended };
+
+/// Whether the making safe of a step goes on. Under healing's lock.
+fn stepGoesOn(memory: *const Memory, call: *abi.Heal) bool {
+    if (memory.together.called_off) {
+        call.answer = .called_off;
+        return false;
+    }
+    return Heal.goesOn(memory, call);
+}
 
 fn goThrough(memory: *Memory, call: *abi.Heal) Error!End {
     while (true) {
@@ -201,7 +217,7 @@ const most_passed = 64;
 fn gather(memory: *Memory, region: *Region, at: *u64, call: *abi.Heal) Error!Gathered {
     memory.holdHeal();
     defer memory.releaseHeal();
-    if (!Heal.goesOn(memory, call)) return .ended;
+    if (!stepGoesOn(memory, call)) return .ended;
     const heal = Heal.of(region).?;
     if (!isFrozen(heal, call.step)) {
         call.failure = .not_healing;
@@ -275,12 +291,12 @@ fn makeNext(heal: *Heal, layer: *Layer, group: u64, lost: *u64) (Layer.Error || 
 
 /// The one place where what is safe moves on. How the memory stands is looked
 /// at again: a page of the step may have been lost, and taken out, since it was
-/// read. `again` when a page of the new parity was, and its group is to be
-/// gone through again.
+/// read, or the memory gone back from it. `again` when a page of the new parity
+/// was lost, and its group is to be gone through again.
 fn switchIn(memory: *Memory, call: *abi.Heal) enum { done, ended, again } {
     memory.holdHeal();
     defer memory.releaseHeal();
-    if (!Heal.goesOn(memory, call)) return .ended;
+    if (!stepGoesOn(memory, call)) return .ended;
     var again = false;
     var region = @atomicLoad(?*Region, &memory.regions, .acquire);
     while (region) |mapped| : (region = mapped.sibling) {
@@ -325,6 +341,154 @@ fn takeNext(heal: *Heal, group: u64) void {
         if (sum != 0) heal.sums[group + member * heal.groups] = sum;
     }
     heal.dropNextOf(group);
+}
+
+/// Takes the memory back to its safe step `call.step`: every byte is again what
+/// it was when that step was frozen, and the next open step is empty. Nothing
+/// may write the memory meanwhile, neither its machine nor a device: such a
+/// write may be lost. The making safe of a step is called off; a merge of safe
+/// layers under way is given up. On a failure the regions have the layers they
+/// had, and the call can be made again.
+pub fn goBack(memory: *Memory, call: *abi.Heal) c_int {
+    kernel.hooks.healAllocates(true);
+    kernel.lock.hold();
+    memory.holdHeal();
+    const failed = backAll(memory, call);
+    const went = failed == 0 and call.failure == .none and call.answer == .done;
+    memory.releaseHeal();
+    const discarded = Layer.takeGone();
+    kernel.lock.release();
+    kernel.hooks.healAllocates(false);
+    Layer.freeGone(discarded);
+    if (!went) return failed;
+    kernel.hooks.holdHealBack();
+    // Only now, that every fault finds the safe layers: a page unmapped before
+    // could be mapped again from the layer dropped.
+    var region = @atomicLoad(?*Region, &memory.regions, .acquire);
+    while (region) |mapped| : (region = mapped.sibling) {
+        // The healing stays while the memory goes back (Heal.waitForBack).
+        const heal = Heal.of(mapped).?;
+        const dropped = heal.dropped.?;
+        for (dropped.layers[0..dropped.depth]) |layer| {
+            dropAllBad(heal, layer);
+            call.pages += unmapAll(mapped, layer);
+        }
+    }
+    kernel.lock.hold();
+    memory.holdHeal();
+    region = memory.regions;
+    while (region) |mapped| : (region = mapped.sibling) letGo(Heal.of(mapped).?);
+    memory.together.going_back = false;
+    memory.releaseHeal();
+    const gone = Layer.takeGone();
+    kernel.lock.release();
+    Layer.freeGone(gone);
+    return 0;
+}
+
+/// Gives every region a chain of its safe layers and an empty one on top, or
+/// none of them. Under the module's lock and healing's.
+fn backAll(memory: *Memory, call: *abi.Heal) c_int {
+    // Not while it is being turned on or off, which holds neither lock throughout.
+    const standing = if (memory.healing == .on) Heal.standing(memory) else .off;
+    switch (standing) {
+        // Until a step is safe there is none to go back to.
+        .off, .building, .built => {
+            call.failure = .not_healing;
+            return 0;
+        },
+        .on, .back, .stopped => {},
+    }
+    const safe_step = Heal.of(memory.regions.?).?.safe_step;
+    if (standing == .stopped) {
+        call.answer = .stopped;
+        call.step = safe_step;
+        return 0;
+    }
+    if (call.step != safe_step or memory.together.going_back) {
+        call.failure = .step_not_safe;
+        return 0;
+    }
+    // Before anything that can fail, so that what is safe does not move on
+    // before the call is made again. What that call has made it lets go of.
+    if (memory.together.making_safe) memory.together.called_off = true;
+    var region = memory.regions;
+    while (region) |mapped| : (region = mapped.sibling) {
+        const heal = Heal.of(mapped).?;
+        heal.ready = freeze.prepareOver(mapped, heal.safe_depth, names.freshHeal(heal.seed, &heal.layers_made)) catch {
+            discardReady(memory);
+            return -E.NOMEM;
+        };
+    }
+    region = memory.regions;
+    while (region) |mapped| : (region = mapped.sibling) {
+        const heal = Heal.of(mapped).?;
+        const old = mapped.chain;
+        const chain = heal.ready.?;
+        heal.ready = null;
+        chain.top().healing = true;
+        @atomicStore(*Chain, &mapped.chain, chain, .release);
+        freeze.waitForFaults(mapped);
+        // No one uses the old chain any more: it keeps the layers dropped.
+        old.depth -= heal.safe_depth;
+        std.mem.copyForwards(*Layer, old.layers[0..old.depth], old.layers[heal.safe_depth..][0..old.depth]);
+        heal.dropped = old;
+        heal.step = safe_step + 1;
+        // A merge that is gathering is given up.
+        heal.swaps += 1;
+    }
+    // Only once no read that found a page of the old chains is still to look.
+    @atomicStore(bool, &memory.together.must_back, false, .release);
+    memory.together.going_back = true;
+    memory.together.stepped_back += 1;
+    return 0;
+}
+
+/// Keeps the frames of the layer that the kernel has marked out of use, as many
+/// pages of it looked at in one hold of healing's lock as in a look at every page.
+fn dropAllBad(heal: *Heal, layer: *Layer) void {
+    const memory = heal.owner();
+    var from: u64 = 0;
+    while (from < heal.region.pages) : (from += losses.walk_pages) {
+        memory.holdHeal();
+        losses.dropBad(heal, layer, from, @min(from + losses.walk_pages, heal.region.pages));
+        memory.releaseHeal();
+        kernel.page.resched();
+    }
+}
+
+/// Unmaps every page the layer has, which the region no longer sees, a run of
+/// pages of one bucket at a time, and has `written` tell each. How many.
+pub fn unmapAll(region: *Region, layer: *Layer) u64 {
+    var pages: u64 = 0;
+    var index: u64 = 0;
+    while (kernel.store.next(layer.store, &index)) {
+        const bucket = Region.bucketOf(index);
+        const last = @min((index | 63) + 1, region.pages);
+        kernel.lock.holdBucket(region.table, bucket);
+        var end = index + 1;
+        while (end < last and kernel.store.get(layer.store, end) != null) end += 1;
+        region.zap(index, end - index);
+        for (index..end) |at| region.markReleased(at);
+        kernel.lock.releaseBucket(region.table, bucket);
+        pages += end - index;
+        index = end;
+        kernel.page.resched();
+    }
+    return pages;
+}
+
+/// Lets go of the layers the region dropped. Under the module's lock and
+/// healing's.
+fn letGo(heal: *Heal) void {
+    const dropped = heal.dropped.?;
+    heal.dropped = null;
+    for (dropped.layers[0..dropped.depth]) |layer| {
+        layer.under -= 1;
+        layer.putLater();
+        layer.unlistLater();
+    }
+    freeze.retire(dropped);
 }
 
 /// How many safe layers of healing's a region gathers before they are merged

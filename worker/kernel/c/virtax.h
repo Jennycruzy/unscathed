@@ -70,6 +70,7 @@ void virtax_hold_heal_fold(void);
 void virtax_hold_heal_safe_read(void);
 void virtax_hold_heal_switch(void);
 void virtax_hold_heal_rebuilt(void);
+void virtax_hold_heal_back(void);
 void virtax_hold(uint *hook);
 bool virtax_heal_alloc_fails(void);
 

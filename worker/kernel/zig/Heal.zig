@@ -8,7 +8,8 @@
 //! exclusive or of its members, and each page a sum. The machine then goes on
 //! in steps: each is frozen, and made safe while the next is written
 //! (steps.zig). A page lost from what is safe is made again from its group;
-//! one lost above it takes its step with it (losses.zig). Turning healing off
+//! one lost above it takes its step with it (losses.zig), and the machine goes
+//! back to the last safe one (steps.zig). Turning healing off
 //! moves the pages of healing's layers into the layer the worker knew and
 //! puts the region's chain back as it was.
 //!
@@ -57,8 +58,12 @@ settling: u32,
 /// allocates nothing and cannot fail; its healing chain is then here
 /// instead, to be freed.
 before: *Chain,
-/// The region's next chain, while a step of the whole memory is frozen.
+/// The region's next chain, while a step of the whole memory is frozen, or the
+/// memory goes back.
 ready: ?*Chain,
+/// Of a chain the region had when its memory went back, the layers above the
+/// safe step, until no page of theirs is mapped any more.
+dropped: ?*Chain,
 /// How many layers of the region's chain, from the lowest, are safe. Above
 /// them are the frozen step's, while there is one, and the open step's.
 safe_depth: u32,
@@ -118,6 +123,14 @@ pub const Together = struct {
     must_back: bool = false,
     /// A call is making a step safe.
     making_safe: bool = false,
+    /// The memory went back from the step that call makes safe, which is to end:
+    /// there may be another step of that number by then.
+    called_off: bool = false,
+    /// The regions have the layers of the safe step again, but pages of the
+    /// layers they dropped may still be mapped: until none is, the memory must
+    /// go back as far as any other call can tell, and healing is not turned off.
+    going_back: bool = false,
+    stepped_back: u64 = 0,
     not_ours: u64 = 0,
     patrolled: u64 = 0,
     walk_us_last: u64 = 0,
@@ -153,6 +166,7 @@ fn make(region: *Region) ?*Heal {
         .settling = 0,
         .before = before,
         .ready = null,
+        .dropped = null,
         .safe_depth = 0,
         .step = 0,
         .safe_step = 0,
@@ -481,12 +495,21 @@ fn enter(heal: *Heal) c_int {
     return 0;
 }
 
+/// What of a memory's steps it has once healing is off.
+const Kept = enum {
+    /// All that was written.
+    all,
+    /// What was safe, once a step was: whoever ran the machine is gone, and has
+    /// told nobody of more. Before that nothing was promised, and all is kept.
+    safe,
+};
+
 /// Turns the healing of the region off, its machine running: the pages of
 /// healing's layers become the layer's the worker knew, none copied, and that
 /// layer the region's own again. Every fault on the region waits meanwhile
 /// (`settles`). Called once for each region of a memory `claimOff` claimed.
 /// How many pages were moved.
-fn leave(heal: *Heal) u64 {
+fn leave(heal: *Heal, kept: Kept) u64 {
     const region = heal.region;
     const depth = heal.before.depth;
     const own = heal.before.top();
@@ -499,8 +522,16 @@ fn leave(heal: *Heal) u64 {
         heal.moveTo(.off);
         @atomicStore(u32, &heal.settling, 1, .release);
         freeze.waitForFaults(region);
+        const chain = region.chain;
+        const upto = if (kept == .safe and heal.steps_safe != 0) heal.safe_depth else chain.depth;
         // The lowest first: of a page several have, the highest's stays.
-        for (region.chain.layers[depth..region.chain.depth]) |layer| moved += heal.settle(layer, own);
+        for (chain.layers[depth..upto]) |layer| moved += heal.settle(layer, own);
+        // No fault maps a page of these again: it waits, and then finds the
+        // chain without them.
+        for (chain.layers[upto..chain.depth]) |layer| {
+            losses.dropBad(heal, layer, 0, region.pages);
+            _ = steps.unmapAll(region, layer);
+        }
     }
     kernel.hooks.holdHealOff();
     kernel.lock.hold();
@@ -591,7 +622,7 @@ fn turnOn(memory: *Memory, holder: *anyopaque, call: *abi.Heal) c_int {
     const failed = turnRegionsOn(memory, call.wake);
     kernel.hooks.healAllocates(false);
     if (failed != 0) {
-        _ = turnRegionsOff(memory);
+        _ = turnRegionsOff(memory, .all);
         return failed;
     }
     memory.setHealing(.on);
@@ -619,12 +650,13 @@ fn turnRegionsOn(memory: *Memory, wake: c_int) c_int {
 
 /// Turns the healing of every region that heals off, for the one call that
 /// claimed the memory. How many pages were moved.
-fn turnRegionsOff(memory: *Memory) u64 {
+fn turnRegionsOff(memory: *Memory, kept: Kept) u64 {
+    waitForBack(memory);
     var moved: u64 = 0;
     var region = @atomicLoad(?*Region, &memory.regions, .acquire);
     while (region) |mapped| : (region = mapped.sibling) {
         // Only this call ends it: the claim keeps every other out.
-        if (of(mapped)) |heal| moved += heal.leave();
+        if (of(mapped)) |heal| moved += heal.leave(kept);
     }
     memory.holdHeal();
     const watch = memory.together.watch;
@@ -633,6 +665,18 @@ fn turnRegionsOff(memory: *Memory) u64 {
     if (watch) |last| kernel.watch.free(last);
     memory.setHealing(.off);
     return moved;
+}
+
+/// Waits until no step back is under way: it holds no lock while it unmaps what
+/// it dropped, and none begins once the memory is claimed.
+fn waitForBack(memory: *Memory) void {
+    while (true) {
+        memory.holdHeal();
+        const going = memory.together.going_back;
+        memory.releaseHeal();
+        if (!going) return;
+        kernel.nap();
+    }
 }
 
 /// Claims the memory for turning its healing off: true for one call only.
@@ -671,7 +715,7 @@ fn turnOff(memory: *Memory, call: *abi.Heal) void {
     const claimed = call.failure == .none and call.answer == .done;
     if (claimed) memory.healing = .turning_off;
     kernel.lock.release();
-    if (claimed) call.pages = turnRegionsOff(memory);
+    if (claimed) call.pages = turnRegionsOff(memory, .all);
 }
 
 /// How the healing of the whole memory stands. Under healing's lock.
@@ -690,7 +734,7 @@ pub fn standing(memory: *const Memory) enum { off, building, built, on, back, st
         }
     }
     if (stopped) return .stopped;
-    if (memory.together.must_back) return .back;
+    if (memory.together.must_back or memory.together.going_back) return .back;
     return switch (least) {
         .building => .building,
         .built => .built,
@@ -744,7 +788,7 @@ fn buildAll(memory: *Memory, call: *abi.Heal) c_int {
             // The caller is being killed: healing goes when its file does.
             error.Interrupted => return -E.INTR,
             else => |unread| {
-                if (claimOff(memory, null, first)) _ = turnRegionsOff(memory);
+                if (claimOff(memory, null, first)) _ = turnRegionsOff(memory, .all);
                 return Layer.errno(unread);
             },
         };
@@ -796,6 +840,7 @@ fn tell(memory: *Memory, counts: *abi.HealCounts) void {
         counts.last_bad_index = heal.last_bad_index;
     }
     if (counts.stopped != 0) counts.state = .stopped;
+    counts.stepped_back = memory.together.stepped_back;
     counts.not_ours = memory.together.not_ours;
     counts.patrolled = memory.together.patrolled;
     counts.walk_us_last = memory.together.walk_us_last;
@@ -829,44 +874,34 @@ export fn virtax_heal_ioctl(memory: *Memory, holder: *anyopaque, command: u32, a
         abi.memory.heal_safe => return steps.makeSafe(memory, call),
         abi.memory.heal_now => return losses.healNow(memory, call),
         abi.memory.heal_off => turnOff(memory, call),
-        abi.memory.heal_back => return notBuilt(memory, call),
+        abi.memory.heal_back => return steps.goBack(memory, call),
         abi.memory.heal_patrol => return losses.patrol(memory, pages, call),
         else => return -E.NOTTY,
     }
     return 0;
 }
 
-/// A call this module does not have, whatever the memory's state: the kernel's
-/// word for that (EOPNOTSUPP), which no failure of the ABI stands for. A memory
-/// that is not healing is told so first, as by every call.
-fn notBuilt(memory: *Memory, call: *abi.Heal) c_int {
-    memory.holdHeal();
-    defer memory.releaseHeal();
-    switch (standing(memory)) {
-        .off, .building => call.failure = .not_healing,
-        else => return -E.OPNOTSUPP,
-    }
-    return 0;
-}
-
 /// The file `holder`, which has the memory taken, goes (c/memory.c): the
 /// healing it turned on is turned off, so that the memory is left with the
-/// layers the worker knew.
+/// layers the worker knew, as it was at the safe step.
 export fn virtax_heal_let_go(memory: *Memory, holder: *anyopaque) callconv(.c) void {
-    if (claimOff(memory, holder, null)) _ = turnRegionsOff(memory);
+    if (claimOff(memory, holder, null)) _ = turnRegionsOff(memory, .safe);
 }
 
 /// Whether group `group` is as its members are: each has the tag and the sum
-/// of its bytes, and their parity is theirs. Under the lock.
+/// of its bytes, and their parity is theirs; and none is taken to be mapped
+/// writable that the open step has not. Under the lock.
 fn holds(heal: *Heal, group: u64, parity: *kernel.Page) Layer.Error!bool {
     var index = group;
     while (index < heal.region.pages) : (index += heal.groups) {
         const bucket = Region.bucketOf(index);
         kernel.lock.holdBucket(heal.region.table, bucket);
+        const own = heal.region.chain.top();
+        const writable = !heal.region.isWritable(index) or kernel.store.get(own.store, index) != null;
         const page = heal.region.chain.resident(index, heal.safe_depth);
         const tagged = page == null or page == kernel.page.zero() or kernel.heal.tagOf(page.?) == index + 1;
         kernel.lock.releaseBucket(heal.region.table, bucket);
-        if (!tagged) return false;
+        if (!tagged or !writable) return false;
         const has = try heal.sight(index, heal.scratch);
         if (heal.sums[index] != if (has) kernel.heal.sum(heal.scratch, heal.seed) else 0) return false;
         if (has) kernel.heal.combine(parity, heal.scratch);

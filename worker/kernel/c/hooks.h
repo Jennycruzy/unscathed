@@ -100,6 +100,10 @@ static inline void virtax_hold_heal_switch(void)
 static inline void virtax_hold_heal_rebuilt(void)
 {
 }
+
+static inline void virtax_hold_heal_back(void)
+{
+}
 #endif
 
 #endif

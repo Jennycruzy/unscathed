@@ -230,9 +230,9 @@ MODULE_PARM_DESC(heal_audit, "for tests: a memory's name has its parity and sums
 
 /*
  * For the module's tests: set to N, the N-th allocation healing makes from
- * then on, in turning on, building, freezing a step or making it safe, fails,
- * as on a host short of memory: its own, a page, or one of the freeze or the
- * merge it makes. It counts down to 0.
+ * then on, in turning on, building, freezing a step, making it safe or going
+ * back, fails, as on a host short of memory: its own, a page, or one of the
+ * freeze or the merge it makes. It counts down to 0.
  */
 static uint fail_heal_alloc;
 module_param(fail_heal_alloc, uint, 0600);
@@ -297,6 +297,15 @@ MODULE_PARM_DESC(hold_heal_fold, "for tests: 1 holds the next merge of safe step
 void virtax_hold_heal_fold(void)
 {
 	virtax_hold(&hold_heal_fold);
+}
+
+static uint hold_heal_back;
+module_param(hold_heal_back, uint, 0600);
+MODULE_PARM_DESC(hold_heal_back, "for tests: 1 holds the next step back once the regions have their safe layers again, before the pages it dropped are unmapped, reading 2 while held, until set to 0");
+
+void virtax_hold_heal_back(void)
+{
+	virtax_hold(&hold_heal_back);
 }
 
 /*

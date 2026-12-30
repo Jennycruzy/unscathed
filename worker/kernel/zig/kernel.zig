@@ -12,7 +12,6 @@ pub const E = struct {
     pub const FBIG = 27;
     pub const NOSPC = 28;
     pub const INTR = 4;
-    pub const OPNOTSUPP = 95;
     pub const HWPOISON = 133;
 };
 
@@ -393,6 +392,10 @@ pub const hooks = struct {
     /// For the module's tests only (hold_heal_rebuilt): holds a page made again
     /// from its group before it takes the lost one's place.
     pub const holdHealRebuilt = virtax_hold_heal_rebuilt;
+    extern fn virtax_hold_heal_back() void;
+    /// For the module's tests only (hold_heal_back): holds a step back once the
+    /// regions have their safe layers, before the pages it dropped are unmapped.
+    pub const holdHealBack = virtax_hold_heal_back;
 };
 
 pub const away = struct {

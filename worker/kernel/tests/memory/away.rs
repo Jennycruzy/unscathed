@@ -2869,6 +2869,7 @@ pub(crate) fn test_hooks() {
     hook("hold_heal_switch");
     hook("hold_heal_rebuilt");
     hook("hold_heal_fold");
+    hook("hold_heal_back");
     hook("heal_change");
     hook("heal_zero_lost");
     hook("heal_report");

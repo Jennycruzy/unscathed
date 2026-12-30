@@ -9,12 +9,12 @@ those beside it).
 
 A caller turns healing on (`HEAL_ON`), builds the parity (`HEAL_BUILD`), and
 then again and again freezes a step (`HEAL_STEP`) and makes it safe
-(`HEAL_SAFE`). `HEAL_BACK`, which would take the memory back to its safe step,
-is declared and not built: on a memory that heals it answers `EOPNOTSUPP`.
+(`HEAL_SAFE`). When a page is lost that is not safe yet, it takes the memory back
+to the last safe step (`HEAL_BACK`) and goes on from there.
 
 The code is in `worker/kernel/zig`: `Heal.zig` (what is kept of a region that
-heals; turning it on and off), `steps.zig` (steps) and `losses.zig` (lost
-pages). `worker/kernel/c/watch.c` listens for the frames the kernel says are lost.
+heals; turning it on and off), `steps.zig` (steps, and going back from them) and
+`losses.zig` (lost pages). `worker/kernel/c/watch.c` listens for the frames the kernel says are lost.
 
 ## Turning it on
 
@@ -103,10 +103,48 @@ on, as the last merged layer is one of the eight. It costs the caller of
 `HEAL_SAFE` that time, once in seven steps, and the machine nothing;
 `fold_us_max` is the longest.
 
+### Going back
+
+`HEAL_BACK` gives up what the frozen step and the open one wrote. Each region
+gets a chain of its safe layers and a new, empty one on top; the open step then
+has the number after the safe one again. Every byte of the memory is what it was
+when the safe step was frozen. Parity and sums are the safe step's all along, so
+none of them changes. The caller names the safe step, and is refused if it is
+another: the memory cannot go back further, and what a caller goes back to has to
+be the step it has the rest of the machine's state of.
+
+**Nothing may write the memory during the call**: the machine's processors stand
+still, and every device has ended its work. A write that comes all the same does
+no harm to the safe step's pages, but may be lost, or be of the next step.
+
+1. Under the module's lock and healing's, everything the new chains need is
+   allocated for all regions, or the call fails and no region has changed. Then
+   the chains are put in place, and every fault that may have loaded an old one is
+   waited for.
+2. With neither lock held, the pages of the layers dropped are unmapped, each
+   under its bucket. This comes second: a page unmapped while the old chain was
+   still there could be mapped from it again. A frame of theirs that the kernel has
+   marked is counted, and kept out of use. `control.written` tells each page as
+   written, as whoever reads the region in rounds may have read what is no more.
+3. Under both locks the layers are let go of; their pages are freed once the
+   locks are released.
+
+Between the first and the last of these every other call answers that the memory
+must go back, a second `HEAL_BACK` is refused, and healing is not turned off.
+`pages` is how many pages were dropped, one written in both steps counting twice.
+
+A `HEAL_SAFE` under way is called off: it ends with the answer `called_off` and
+makes nothing safe. The step after has the same number, and until that call has
+returned no other `HEAL_SAFE` is taken. It is called off also when `HEAL_BACK`
+fails for want of memory, so that the call can be made again for the same step. A
+merge of safe layers under way is given up, and made after the next step.
+
+A call that answers `stopped` has done nothing: the machine must not go on.
+
 | Failure | When |
 |---|---|
-| `not_healing` | the memory does not heal, its parity is not built, or the step is not the frozen one |
-| `step_not_safe` | `HEAL_STEP`, `HEAL_OFF`: a step is frozen and not yet safe. `HEAL_SAFE`: another call is making it safe |
+| `not_healing` | the memory does not heal, its parity is not built, or, for `HEAL_SAFE`, the step is not the frozen one. `HEAL_BACK`: no step is safe yet |
+| `step_not_safe` | `HEAL_STEP`, `HEAL_OFF`: a step is frozen and not yet safe. `HEAL_SAFE`: another call is making it safe, or has not ended since it was called off. `HEAL_BACK`: the step is not the safe one, or another call is going back |
 | `too_deep` | `HEAL_STEP`: a region has 64 layers, and they could not be merged |
 
 ## Lost pages
@@ -121,7 +159,8 @@ its bytes are not what its sum is of. What is done depends on where it lies:
 - **A page of the open or of the frozen step** has its bytes nowhere else. It is
   taken out of its layer, so that the machine sees the safe step's page there,
   and the memory must go back to the safe step: `HEAL_STEP`, `HEAL_SAFE`,
-  `HEAL_NOW` and `HEAL_OFF` answer `back`, and do nothing.
+  `HEAL_PATROL` and `HEAL_OFF` answer `back`, and do nothing; `HEAL_NOW` answers
+  so once it has healed what it can. `HEAL_BACK` ends that.
 - **A parity page** is made again from its group.
 
 Healing stops, for good, when a page cannot be made again: two of a group are
@@ -194,14 +233,14 @@ is taken inside any of them.
   refused as `region_in_use`, as for every taken memory.
 - `VIRTAX_MEMORY_RELEASE` gives back no page.
 
-`HEAL_COUNTS` is never refused. Its counts are summed over the memory's regions;
-`stepped_back` stays 0, there being no step back yet.
+`HEAL_COUNTS` is never refused. Its counts are summed over the memory's regions.
 
 | Count | |
 |---|---|
 | `state` | off, building, built, on or stopped |
 | `step`, `safe_step` | the open step, and the last safe one |
 | `steps_made`, `steps_safe` | steps frozen, and made safe |
+| `stepped_back` | times the memory went back to its safe step |
 | `hits_found` | lost pages found |
 | `before_on` | those found before the first step was safe |
 | `rebuilt`, `parity_made` | pages, and parity pages, made again |
@@ -228,9 +267,11 @@ may run: an access that needs a fault while the pages
 move waits until the chain is back.
 
 When the file whose call turned healing on is closed, its process killed among
-the ways, healing is turned off in the same way, whatever it was at: every page
-written is kept. A page that was taken out of a step is not there; what the
-region then has at its place is the safe step's.
+the ways, healing is turned off in the same way, whatever it was at, and the
+memory is left as it was at the safe step: that is all anyone outside was told of.
+What the frozen step and the open one wrote is dropped as by `HEAL_BACK`, but with
+nothing allocated, so that it cannot fail. Before a first step is safe nothing was
+promised, and every page written is kept.
 
 ## Trying it
 
@@ -239,8 +280,9 @@ The module's tests are in `worker/kernel/tests/memory/heal.rs` and `heal/`
 hooks has these parameters for them, beside those that destroy pages:
 
 - `heal_audit`: a memory's name written has every group checked against its
-  pages, their sums and its parity; read, it is the first wrong group plus one,
-  or 0.
+  pages, their sums and its parity, and that no page is taken to be mapped
+  writable which the open step has not; read, it is the first wrong group plus
+  one, or 0.
 - `fail_heal_alloc`: *N* has the *N*-th allocation that healing makes from then
   on fail.
 - `hold_heal_off`: holds the turning off of healing once a region's pages are
@@ -254,3 +296,5 @@ hooks has these parameters for them, beside those that destroy pages:
   `0` for *uncorrected* is one the hardware corrected, and for *address* one that
   does not say where.
 - `hold_heal_fold`: holds a merge of safe steps once their pages are gathered.
+- `hold_heal_back`: holds a step back once the regions have their safe layers,
+  before the pages dropped are unmapped.

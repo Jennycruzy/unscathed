@@ -216,11 +216,21 @@ fn drop(heal: *Heal, index: u64, layer: *Layer) void {
     const taken = kernel.store.take(layer.store, index);
     heal.swaps += 1;
     heal.region.zap(index, 1);
+    // Whoever reads the region in rounds may have read the page lost.
+    heal.region.markReleased(index);
     kernel.lock.releaseBucket(heal.region.table, bucket);
     if (taken) |page| {
         heal.foundLost(index, page);
         retire(page);
     }
+}
+
+/// Takes the pages from `from` to `to` whose frames are marked out of a layer
+/// which is let go of, so that the kernel does not get them back with it. Under
+/// healing's lock.
+pub fn dropBad(heal: *Heal, layer: *Layer, from: u64, to: u64) void {
+    var index = from;
+    while (index < to and kernel.store.nextBad(layer.store, &index, to)) : (index += 1) drop(heal, index, layer);
 }
 
 /// Makes the group's parity page again from its members, the one there being
@@ -305,8 +315,10 @@ fn missed(memory: *Memory) bool {
     return isBuilt(memory) and kernel.watch.missed(memory.together.watch.?);
 }
 
-/// Under healing's lock.
+/// While the memory goes back a frame lost may be of a layer it has dropped and
+/// not gone through yet: it is kept until then. Under healing's lock.
 fn isBuilt(memory: *const Memory) bool {
+    if (memory.together.going_back) return false;
     return switch (Heal.standing(memory)) {
         .off, .building => false,
         .built, .on, .back, .stopped => true,
@@ -425,7 +437,7 @@ fn healSeen(region: *Region, index: u64, call: *abi.Heal) Layer.Error!bool {
 /// How many pages of the region, or groups, are gone through in one hold of
 /// healing's lock: in all layers of them, so that a merge of layers between two
 /// holds has none passed over.
-const walk_pages = 4096;
+pub const walk_pages = 4096;
 
 /// Looks at the frame of every page of the memory's, and of every parity page,
 /// for the kernel's mark. A frame the kernel has not marked is not found so:

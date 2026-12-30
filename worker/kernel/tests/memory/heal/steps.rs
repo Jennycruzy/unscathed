@@ -192,22 +192,6 @@ fn a_step_is_frozen_only_once_the_one_before_it_is_safe() {
     removed(&control, vec![(region, mapping)]);
 }
 
-/// The one call of healing this module has not: said by the kernel's word for
-/// it, and nothing is changed.
-#[test]
-#[ignore = "needs root and the host module loaded"]
-fn a_step_back_is_answered_as_a_call_the_module_does_not_have() {
-    test_hooks();
-    let control = crate::common::open().unwrap();
-    let name = format!("heal-no-back-{}", std::process::id());
-    let (region, mapping) = on(&control, 64, &name);
-    let error = mapping.memory.heal_back(1).unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP));
-    assert_eq!(mapping.memory.heal_counts().unwrap().state, HealState::On);
-    assert_eq!(wrong_group(&name), None);
-    removed(&control, vec![(region, mapping)]);
-}
-
 /// A page of the frozen step is lost once the group before its own has been
 /// gone through: its bytes are not used, the step does not become safe, and
 /// the parity stays that of the step before. The machine sees that step's page
@@ -510,12 +494,12 @@ fn a_step_that_runs_out_of_memory_at_any_point_changes_nothing() {
     }
 }
 
-/// The file whose call turned healing on goes while a step is frozen and not
-/// yet safe: with nothing lost, all of it is kept, in the layers the worker
-/// knew.
+/// The file whose call turned healing on goes while the first step is frozen and
+/// not yet safe: nothing was promised of any, and all that was written is kept,
+/// in the layers the worker knew.
 #[test]
 #[ignore = "needs root and the host module loaded"]
-fn closing_the_memory_with_a_step_frozen_keeps_what_both_steps_wrote() {
+fn closing_the_memory_before_a_step_is_safe_keeps_what_was_written() {
     test_hooks();
     let control = crate::common::open().unwrap();
     let name = format!("heal-close-step-{}", std::process::id());
