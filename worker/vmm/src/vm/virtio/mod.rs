@@ -98,6 +98,11 @@ pub enum Activated {
     ByDriver,
     AfterPause,
     FromState,
+    /// The machine was set back, in this vmm, to a state it had before
+    /// ([`Transport::set_in_place`]): the rings go on from where they stood
+    /// then, and what the machine and this device told each other since never
+    /// was, to the machine.
+    SteppedBack,
 }
 
 pub struct Activation {
@@ -219,6 +224,16 @@ pub trait Backend: Send {
     fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Whether [`Self::set_more_in_place`] can take `device`.
+    fn fits_in_place(&self, _device: &saved::Device) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// As [`Self::restore_more`], on the device `device` was taken of, which
+    /// ran on since and is reset. As a restore unless the device says
+    /// otherwise.
+    fn set_more_in_place(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.restore_more(device)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +316,21 @@ impl Windows {
 
 const SAVED_CONFIG: usize = 64;
 
+/// What of a transport's saved state its driver set, read whole and checked
+/// before any of it is set.
+struct Set {
+    device_feature_select: u32,
+    driver_feature_select: u32,
+    driver_features: u64,
+    config_vector: u16,
+    status: u8,
+    started_again: bool,
+    generation: u8,
+    queue_select: u16,
+    settings: Vec<Setting>,
+    positions: Positions,
+}
+
 pub struct Transport {
     label: Label,
     stale: bool,
@@ -340,6 +370,9 @@ pub struct Transport {
     /// Whether the device needs a reset because its driver set DRIVER_OK
     /// again without one: its status is restored as it is.
     started_again: bool,
+    /// Whether the device was set back to a state it had before, and has not
+    /// started since: its next start is told so.
+    stepped_back: bool,
 }
 
 /// Whether a driver's `queue` can be handed to its device: inside the
@@ -478,6 +511,7 @@ impl Transport {
             ending: Ending::default(),
             begun: false,
             started_again: false,
+            stepped_back: false,
         })
     }
 
@@ -790,6 +824,7 @@ impl Transport {
         tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device's queues cannot be taken up again; it needs a reset by its driver");
         self.held = None;
         self.lost = false;
+        self.stepped_back = false;
         self.unusable = true;
         self.status |= NEEDS_RESET;
         self.config_changed();
@@ -808,6 +843,7 @@ impl Transport {
         self.status = 0;
         self.begun = false;
         self.started_again = false;
+        self.stepped_back = false;
         self.driver_features = 0;
         self.device_feature_select = 0;
         self.driver_feature_select = 0;
@@ -858,9 +894,14 @@ impl Transport {
         let Some(positions) = self.held.take() else {
             return;
         };
-        match self.start(Activated::AfterPause, &positions) {
+        let activated = match self.stepped_back {
+            true => Activated::SteppedBack,
+            false => Activated::AfterPause,
+        };
+        match self.start(activated, &positions) {
             Ok(()) => {
                 self.lost = false;
+                self.stepped_back = false;
                 if self.label.kind == saved::Kind::Block {
                     self.announce();
                 }
@@ -1041,17 +1082,10 @@ impl Transport {
         }
     }
 
-    pub fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
-        let name = self.label.name.clone();
-        anyhow::ensure!(
-            device.kind() == self.label.kind && device.name == name,
-            "the state has the device {} where the machine has {name}",
-            device.name
-        );
-        self.stale = self.backend.adopt(&device.device_config);
-        self.backend
-            .restore_more(device)
-            .with_context(|| format!("{name} cannot take its state back"))?;
+    /// What the driver had set in `device`, a state of this device, refused
+    /// where this device, offering `offered`, cannot be set so.
+    fn read_set(&self, device: &saved::Device, offered: u64) -> anyhow::Result<Set> {
+        let name = &self.label.name;
         let transport = device
             .transport
             .as_ref()
@@ -1065,7 +1099,7 @@ impl Transport {
         // Features settled (FEATURES_OK) that the device no longer offers
         // are refused: its driver runs with them. Unsettled ones were never
         // in force, and are left out (a state of a build before kept them).
-        let beyond = transport.driver_features & !self.backend.features();
+        let beyond = transport.driver_features & !offered;
         let settled = transport.status & u32::from(FEATURES_OK) != 0;
         anyhow::ensure!(
             beyond == 0 || !settled,
@@ -1074,40 +1108,19 @@ impl Transport {
         if beyond != 0 {
             tracing::warn!(device = %name, features = format!("{beyond:#x}"), "a saved device holds features its driver asked for and never had: they are left out");
         }
-        self.config.restore(&device.config)?;
-        self.msix.restore(
-            device
-                .msix
-                .as_ref()
-                .with_context(|| format!("the state of {name} has no interrupts"))?,
-        )?;
         let narrow = |value: u32| u16::try_from(value).context("a saved number is out of range");
         let byte = |value: u32| u8::try_from(value).context("a saved number is out of range");
-        self.device_feature_select = transport.device_feature_select;
-        self.driver_feature_select = transport.driver_feature_select;
-        // Settled, they are taken whole: the check above refused any bit
-        // beyond the offer, and a block whose link is down offers nothing
-        // now though its driver runs with them.
-        self.driver_features = match settled {
-            true => transport.driver_features,
-            false => transport.driver_features & self.backend.features(),
-        };
-        self.config_vector = narrow(transport.config_vector)?;
-        self.status = byte(transport.status)?;
-        self.begun = self.status & DRIVER_OK != 0;
-        self.started_again = transport.started_again;
-        self.generation = byte(transport.generation)?;
-        self.queue_select = narrow(transport.queue_select)?;
+        let mut settings = Vec::with_capacity(transport.queues.len());
         let mut positions = Vec::with_capacity(transport.queues.len());
-        for (setting, queue) in self.settings.iter_mut().zip(&transport.queues) {
-            *setting = Setting {
+        for queue in &transport.queues {
+            settings.push(Setting {
                 size: narrow(queue.size)?,
                 vector: narrow(queue.vector)?,
                 enabled: queue.enabled,
                 desc: queue.desc,
                 avail: queue.avail,
                 used: queue.used,
-            };
+            });
             positions.push(
                 queue
                     .position
@@ -1120,11 +1133,152 @@ impl Transport {
                     .transpose()?,
             );
         }
+        Ok(Set {
+            device_feature_select: transport.device_feature_select,
+            driver_feature_select: transport.driver_feature_select,
+            // Settled, they are taken whole: the check above refused any bit
+            // beyond the offer, and a block whose link is down offers nothing
+            // now though its driver runs with them.
+            driver_features: match settled {
+                true => transport.driver_features,
+                false => transport.driver_features & offered,
+            },
+            config_vector: narrow(transport.config_vector)?,
+            status: byte(transport.status)?,
+            started_again: transport.started_again,
+            generation: byte(transport.generation)?,
+            queue_select: narrow(transport.queue_select)?,
+            settings,
+            positions,
+        })
+    }
+
+    /// Refuses `device` unless it is a state of this device.
+    fn is_of(&self, device: &saved::Device) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            device.kind() == self.label.kind && device.name == self.label.name,
+            "the state has the device {} where the machine has {}",
+            device.name,
+            self.label.name
+        );
+        Ok(())
+    }
+
+    /// Sets the transport as its driver had it in `device`: where its queues
+    /// stood then.
+    fn set(&mut self, device: &saved::Device, offered: u64) -> anyhow::Result<Positions> {
+        let set = self.read_set(device, offered)?;
+        self.config.restore(&device.config)?;
+        self.msix.restore(
+            device
+                .msix
+                .as_ref()
+                .with_context(|| format!("the state of {} has no interrupts", self.label.name))?,
+        )?;
+        self.device_feature_select = set.device_feature_select;
+        self.driver_feature_select = set.driver_feature_select;
+        self.driver_features = set.driver_features;
+        self.config_vector = set.config_vector;
+        self.status = set.status;
+        self.begun = self.status & DRIVER_OK != 0;
+        self.started_again = set.started_again;
+        self.generation = set.generation;
+        self.queue_select = set.queue_select;
+        self.settings = set.settings;
         self.place_notifications();
-        let left_by_its_link = self.label.kind == saved::Kind::Block
+        Ok(set.positions)
+    }
+
+    /// What this device offers its driver, for a state of its own: a block whose
+    /// link is down offers nothing until it is joined again, at its next start,
+    /// and offered all its driver runs with.
+    fn offered_here(&self) -> u64 {
+        match self.backend.features() {
+            0 => u64::MAX,
+            offered => offered,
+        }
+    }
+
+    /// Whether the state set is of a block that needs a reset only because its
+    /// link was down.
+    fn left_by_its_link(&self) -> bool {
+        self.label.kind == saved::Kind::Block
             && !self.started_again
             && self.status & (DRIVER_OK | FEATURES_OK) == DRIVER_OK | FEATURES_OK
-            && self.status & NEEDS_RESET != 0;
+            && self.status & NEEDS_RESET != 0
+    }
+
+    /// Sets the device, quiet and its machine held, back to `device`, a state
+    /// taken of it in this vmm, its machine having run on since. Its queues
+    /// start from where they stood then at the next thaw, so that the rings
+    /// are read only once the machine's memory is what it was then too.
+    pub fn set_in_place(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.fits_in_place(device)?;
+        anyhow::ensure!(
+            self.held.is_some() || !self.running(),
+            "{} is set back while it runs",
+            self.label.name
+        );
+        // As its driver's reset does it: what the backend keeps of the time
+        // since (a storage server's record of the requests in flight, the
+        // connections of a vsock) is of rings that never were.
+        let ended = self.backend.reset();
+        self.ending = std::mem::take(&mut self.ending).and(ended);
+        self.backend
+            .set_more_in_place(device)
+            .with_context(|| format!("{} cannot take its state back", self.label.name))?;
+        let told = self.generation;
+        let positions = self.set(device, self.offered_here())?;
+        self.lost = false;
+        // Its driver's start found its storage server out of reach, and it was
+        // never started: the resume tries it, as it tries one waiting now.
+        self.unjoined = self.left_by_its_link();
+        self.unusable = !self.unjoined
+            && self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
+            && self
+                .queues_from(Activated::SteppedBack, &positions)
+                .is_err();
+        self.held = self.running().then_some(positions);
+        self.stepped_back = self.held.is_some();
+        // A change of the device's configuration told since (a volume grown, a
+        // machine asked to take more memory) stands, and is told again: the
+        // machine has not heard of it.
+        if self.generation != told {
+            self.config_changed();
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::set_in_place`] can take `device`.
+    pub fn fits_in_place(&self, device: &saved::Device) -> anyhow::Result<()> {
+        self.is_of(device)?;
+        self.read_set(device, self.offered_here())?;
+        let name = &self.label.name;
+        anyhow::ensure!(
+            device.config.len() == pci::CONFIG_SIZE,
+            "the state of {name} has a PCI configuration of {} bytes",
+            device.config.len()
+        );
+        let vectors = device.msix.as_ref().map_or(0, |msix| msix.vectors.len());
+        anyhow::ensure!(
+            vectors == usize::from(self.msix.count()),
+            "the state of {name} has {vectors} interrupt vectors where it has {}",
+            self.msix.count()
+        );
+        self.backend
+            .fits_in_place(device)
+            .with_context(|| format!("{name} cannot be set back in place"))
+    }
+
+    pub fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.is_of(device)?;
+        let name = self.label.name.clone();
+        self.stale = self.backend.adopt(&device.device_config);
+        self.backend
+            .restore_more(device)
+            .with_context(|| format!("{name} cannot take its state back"))?;
+        let positions = self.set(device, self.backend.features())?;
+        let left_by_its_link = self.left_by_its_link();
         if left_by_its_link {
             tracing::info!(device = %name, "a block left needing a reset when its link went down goes on where its requests stood");
             self.status &= !NEEDS_RESET;
@@ -1306,6 +1460,14 @@ impl Function for Transport {
 
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
         Self::restore(self, device)
+    }
+
+    fn fits_in_place(&self, device: &saved::Device) -> anyhow::Result<()> {
+        Self::fits_in_place(self, device)
+    }
+
+    fn set_in_place(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        Self::set_in_place(self, device)
     }
 
     fn config_changed(&mut self) {

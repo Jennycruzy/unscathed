@@ -1,10 +1,11 @@
 use anyhow::Context;
 use kvm_bindings::{
     CpuId, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_MAX_CPUID_ENTRIES, Msrs, kvm_clock_data, kvm_cpuid_entry2, kvm_irqchip, kvm_msr_entry,
-    kvm_vcpu_events, kvm_xsave,
+    KVM_MAX_CPUID_ENTRIES, KVM_STATE_NESTED_GUEST_MODE, Msrs, kvm_clock_data, kvm_cpuid_entry2,
+    kvm_debugregs, kvm_irqchip, kvm_lapic_state, kvm_mp_state, kvm_msr_entry, kvm_regs, kvm_sregs,
+    kvm_vcpu_events, kvm_xcrs, kvm_xsave,
 };
-use kvm_ioctls::{Cap, Kvm, VcpuFd, VmFd};
+use kvm_ioctls::{Cap, Kvm, KvmNestedStateBuffer, VcpuFd, VmFd};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::cpu;
@@ -13,7 +14,12 @@ use crate::proto::saved;
 
 const CHUNK: usize = 128;
 const TSC: u32 = 0x10;
+/// How far the machine itself moved its TSC (IA32_TSC_ADJUST).
+const TSC_ADJUST: u32 = 0x3b;
 const TSC_DEADLINE: u32 = 0x6e0;
+/// The counters of time KVM keeps for a machine that takes it for Hyper-V: how
+/// long the processor ran, and how long the machine has.
+const COUNTERS: [u32; 2] = [0x4000_0010, 0x4000_0020];
 /// AMD's TSC ratio, whose reset value is 1.0 in its fixed point.
 const TSC_RATIO: u32 = 0xc000_0104;
 const PAT: u32 = 0x277;
@@ -298,6 +304,78 @@ pub(super) fn nmi_cut_short(events: &mut kvm_vcpu_events) {
 
 const NMI_VECTOR: u8 = 2;
 
+/// What of a processor's saved state is set the same way on a processor made
+/// anew and on one that ran on, read whole before any of it is set.
+struct Registers {
+    regs: kvm_regs,
+    sregs: kvm_sregs,
+    mp_state: kvm_mp_state,
+    xsave: kvm_xsave,
+    xcrs: kvm_xcrs,
+    debug_regs: kvm_debugregs,
+    lapic: kvm_lapic_state,
+    events: kvm_vcpu_events,
+}
+
+impl Registers {
+    fn read(saved: &saved::Processor) -> anyhow::Result<Self> {
+        let mut events = read(&saved.events, "pending events")?;
+        nmi_cut_short(&mut events);
+        Ok(Self {
+            regs: read(&saved.regs, "registers")?,
+            sregs: read(&saved.sregs, "special registers")?,
+            mp_state: read(&saved.mp_state, "processor state")?,
+            xsave: read(&saved.xsave, "XSAVE area")?,
+            xcrs: read(&saved.xcrs, "extended control registers")?,
+            debug_regs: read(&saved.debug_regs, "debug registers")?,
+            lapic: read(&saved.lapic, "local APIC")?,
+            events,
+        })
+    }
+
+    /// Sets all but the MSRs, which go after the local APIC, and the pending
+    /// events, which go last ([`Self::set_events`]).
+    fn set(&self, vcpu: &VcpuFd) -> anyhow::Result<()> {
+        vcpu.set_regs(&self.regs)
+            .context("this host does not take the machine's registers")?;
+        vcpu.set_sregs(&self.sregs)
+            .context("this host does not take the machine's special registers")?;
+        // After the special registers: KVM makes a bootstrap processor at the
+        // reset vector runnable as they are set, whatever state it was given.
+        vcpu.set_mp_state(self.mp_state)
+            .context("this host does not take the machine's processor state")?;
+        // SAFETY: the area is a whole kvm_xsave, the size KVM_SET_XSAVE reads.
+        unsafe { vcpu.set_xsave(&self.xsave) }
+            .context("this host does not take the machine's XSAVE area")?;
+        vcpu.set_xcrs(&self.xcrs)
+            .context("this host does not take the machine's extended control registers")?;
+        vcpu.set_debug_regs(&self.debug_regs)
+            .context("this host does not take the machine's debug registers")?;
+        vcpu.set_lapic(&self.lapic)
+            .context("this host does not take the machine's local APIC")
+    }
+
+    fn set_events(&self, vcpu: &VcpuFd) -> anyhow::Result<()> {
+        vcpu.set_vcpu_events(&self.events)
+            .context("this host does not take the machine's pending events")
+    }
+}
+
+/// Writes `msrs` in their order. KVM stops at the first it refuses, which is
+/// named.
+fn set_msrs(vcpu: &VcpuFd, msrs: &[kvm_msr_entry]) -> anyhow::Result<()> {
+    for chunk in msrs.chunks(CHUNK) {
+        let wrapped = Msrs::from_entries(chunk).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let written = vcpu
+            .set_msrs(&wrapped)
+            .context("this host does not take the machine's MSRs")?;
+        if let Some(refused) = chunk.get(written) {
+            return Err(crate::vm::NotTaken(format!("MSR {:#x}", refused.index)).into());
+        }
+    }
+    Ok(())
+}
+
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,
@@ -309,24 +387,8 @@ pub fn restore_processor(
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
     count_as(vcpu, saved)?;
-    vcpu.set_regs(&read(&saved.regs, "registers")?)
-        .context("this host does not take the machine's registers")?;
-    vcpu.set_sregs(&read(&saved.sregs, "special registers")?)
-        .context("this host does not take the machine's special registers")?;
-    // After the special registers: KVM makes a bootstrap processor at the
-    // reset vector runnable as they are set, whatever state it was given.
-    vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)
-        .context("this host does not take the machine's processor state")?;
-    let xsave: kvm_xsave = read(&saved.xsave, "XSAVE area")?;
-    // SAFETY: the area is a whole kvm_xsave, the size KVM_SET_XSAVE reads.
-    unsafe { vcpu.set_xsave(&xsave) }
-        .context("this host does not take the machine's XSAVE area")?;
-    vcpu.set_xcrs(&read(&saved.xcrs, "extended control registers")?)
-        .context("this host does not take the machine's extended control registers")?;
-    vcpu.set_debug_regs(&read(&saved.debug_regs, "debug registers")?)
-        .context("this host does not take the machine's debug registers")?;
-    vcpu.set_lapic(&read(&saved.lapic, "local APIC")?)
-        .context("this host does not take the machine's local APIC")?;
+    let registers = Registers::read(saved)?;
+    registers.set(vcpu)?;
     // A state carries every MSR its host's KVM let be read, of features the
     // machine was shown or not. One this host's KVM does not list is left out
     // while it holds what a processor made anew holds: it can carry nothing
@@ -358,20 +420,112 @@ pub fn restore_processor(
         TSC_DEADLINE => 2,
         _ => 1,
     });
-    for chunk in msrs.chunks(CHUNK) {
-        let wrapped = Msrs::from_entries(chunk).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let written = vcpu
-            .set_msrs(&wrapped)
-            .context("this host does not take the machine's MSRs")?;
-        if let Some(refused) = chunk.get(written) {
-            return Err(crate::vm::NotTaken(format!("MSR {:#x}", refused.index)).into());
-        }
+    set_msrs(vcpu, &msrs)?;
+    registers.set_events(vcpu)
+}
+
+/// A machine's one processor and its interrupt controllers, as a state of the
+/// same machine holds them: read whole before any of it is set, then set on
+/// the processor and the controllers that ran on since.
+pub struct InPlace {
+    registers: Registers,
+    /// Every MSR but the TSC, its deadline and what else counts time.
+    msrs: Vec<kvm_msr_entry>,
+    deadline: Option<kvm_msr_entry>,
+    adjust: Option<u64>,
+    chips: Vec<kvm_irqchip>,
+}
+
+impl InPlace {
+    /// Refuses a processor that runs a machine of its own now: KVM keeps what
+    /// such a machine has in memory of its own, which no state of ours holds
+    /// and which setting the registers would leave behind them.
+    pub fn read(
+        vcpu: &VcpuFd,
+        processor: &saved::Processor,
+        chips: &saved::Chips,
+    ) -> anyhow::Result<Self> {
+        let mut nested = KvmNestedStateBuffer::empty();
+        // KVM answers nothing where it runs no nested machines at all.
+        let held = vcpu
+            .nested_state(&mut nested)
+            .context("cannot read whether the processor runs a machine of its own")?;
+        anyhow::ensure!(
+            held.is_none() || u32::from(nested.flags) & KVM_STATE_NESTED_GUEST_MODE == 0,
+            "the processor runs a machine of its own, whose state is not kept"
+        );
+        let entry = |msr: &saved::Msr| kvm_msr_entry {
+            index: msr.index,
+            data: msr.data,
+            ..Default::default()
+        };
+        let find = |index: u32| processor.msrs.iter().find(|msr| msr.index == index);
+        Ok(Self {
+            registers: Registers::read(processor)?,
+            msrs: processor
+                .msrs
+                .iter()
+                .filter(|msr| {
+                    !matches!(msr.index, TSC | TSC_DEADLINE) && !COUNTERS.contains(&msr.index)
+                })
+                .map(entry)
+                .collect(),
+            deadline: find(TSC_DEADLINE).map(entry),
+            adjust: find(TSC_ADJUST).map(|msr| msr.data),
+            chips: irqchips(chips)?,
+        })
     }
-    let mut events: kvm_vcpu_events = read(&saved.events, "pending events")?;
-    nmi_cut_short(&mut events);
-    vcpu.set_vcpu_events(&events)
-        .context("this host does not take the machine's pending events")?;
-    Ok(())
+
+    /// Sets the processor and the controllers back, the machine held still and
+    /// its devices quiet.
+    ///
+    /// The machine's time is not set back: the TSC and the clock KVM gives it
+    /// run on, so that no clock it reads ever reads less than it did, and to
+    /// the machine the time since the state was taken has passed. A timer that
+    /// was to fire in that time fires at once.
+    pub fn set(&self, vm: &VmFd, vcpu: &VcpuFd, helper: Option<&VcpuFd>) -> anyhow::Result<()> {
+        // A write of its TSC by the machine moves IA32_TSC_ADJUST by as much,
+        // a write of ours sets the register alone: read before it is set, it
+        // says how far the machine moved its TSC since the state was taken.
+        let moved = match (read_msrs(vcpu, &[TSC_ADJUST])?.first(), self.adjust) {
+            (Some(now), Some(then)) => now.data.wrapping_sub(then),
+            _ => 0,
+        };
+        // The local APIC before the MSRs: KVM drops the timer armed since as
+        // it is set, and what the timer raised that no processor took yet.
+        self.registers.set(vcpu)?;
+        // Each is written, also one that holds what it held: KVM acts on some
+        // writes. The one that sets where it tells of pages it fetched for the
+        // machine wakes every task waiting for one, and a task that waited as
+        // the state was taken may have been told since.
+        set_msrs(vcpu, &self.msrs)?;
+        if moved != 0 {
+            let mut offset = 0;
+            tsc_offset(vcpu, GET_DEVICE_ATTR, &mut offset)
+                .context("cannot read a processor's TSC offset")?;
+            offset = offset.wrapping_sub(moved);
+            tsc_offset(vcpu, SET_DEVICE_ATTR, &mut offset)
+                .context("cannot undo the machine's own move of its TSC")?;
+            // KVM keeps the machine's clock only while every processor it has
+            // counts alike, the helper among them.
+            if let Some(helper) = helper {
+                follow_clock(helper, vcpu)?;
+            }
+            clock_set_again(vm)?;
+        }
+        // The deadline once the TSC is as it will be read: KVM arms its timer
+        // from the two as it is written, and only when it is written.
+        set_msrs(vcpu, self.deadline.as_slice())?;
+        self.registers.set_events(vcpu)?;
+        // The controllers after the processor: an interrupt still waiting in
+        // the IOAPIC is delivered to the local APIC as it is set, which would
+        // lose it were the local APIC set after.
+        for chip in &self.chips {
+            vm.set_irqchip(chip)
+                .context("this host does not take the machine's interrupt controllers")?;
+        }
+        Ok(())
+    }
 }
 
 /// What a machine counts its time by, read when its processors are held
@@ -606,23 +760,35 @@ pub fn save_chips(
     })
 }
 
-pub fn restore_chips(
-    vm: &VmFd,
-    _irqchip: &super::Irqchip,
-    saved: &saved::Chips,
-) -> anyhow::Result<()> {
+/// The interrupt controllers of a state, in the order [`CHIPS`] names them.
+fn irqchips(saved: &saved::Chips) -> anyhow::Result<Vec<kvm_irqchip>> {
     anyhow::ensure!(
         saved.irqchips.len() == CHIPS.len(),
         "the state has {} interrupt controllers where a machine has {}",
         saved.irqchips.len(),
         CHIPS.len()
     );
-    for (chip, &chip_id) in saved.irqchips.iter().zip(&CHIPS) {
-        let chip: kvm_irqchip = read(chip, "interrupt controller")?;
-        anyhow::ensure!(
-            chip.chip_id == chip_id,
-            "the state's interrupt controllers are out of order"
-        );
+    saved
+        .irqchips
+        .iter()
+        .zip(&CHIPS)
+        .map(|(chip, &chip_id)| {
+            let chip: kvm_irqchip = read(chip, "interrupt controller")?;
+            anyhow::ensure!(
+                chip.chip_id == chip_id,
+                "the state's interrupt controllers are out of order"
+            );
+            Ok(chip)
+        })
+        .collect()
+}
+
+pub fn restore_chips(
+    vm: &VmFd,
+    _irqchip: &super::Irqchip,
+    saved: &saved::Chips,
+) -> anyhow::Result<()> {
+    for chip in irqchips(saved)? {
         vm.set_irqchip(&chip)?;
     }
     let mut clock: kvm_clock_data = read(&saved.clock, "clock")?;
@@ -991,6 +1157,227 @@ mod tests {
             kvm_bindings::KVM_MP_STATE_HALTED,
             "it is restored halted, as it was saved"
         );
+    }
+
+    /// A machine of one processor that runs `code` in real mode, at 0x500 of
+    /// 64 KiB of memory.
+    struct RealMode {
+        vcpu: VcpuFd,
+        vm: VmFd,
+        host: Host,
+        memory: *mut libc::c_void,
+    }
+
+    impl RealMode {
+        const SIZE: usize = 0x10000;
+        const CODE: u16 = 0x500;
+
+        fn new(code: &[u8]) -> Self {
+            let kvm = Kvm::new().expect("KVM");
+            // SAFETY: a fresh anonymous mapping, unmapped as this is dropped.
+            let memory = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    Self::SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(memory, libc::MAP_FAILED);
+            assert!(code.len() < 0x1000);
+            // SAFETY: the code ends inside the mapping, which nothing else uses.
+            unsafe {
+                memory
+                    .cast::<u8>()
+                    .add(usize::from(Self::CODE))
+                    .copy_from_nonoverlapping(code.as_ptr(), code.len());
+            }
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
+            let region = kvm_bindings::kvm_userspace_memory_region {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: 0,
+                memory_size: Self::SIZE as u64,
+                userspace_addr: memory as u64,
+            };
+            // SAFETY: the mapping outlives the VM (`Drop`).
+            unsafe { vm.set_user_memory_region(region) }.expect("its memory");
+            let vcpu = vm.create_vcpu(0).expect("its processor");
+            vcpu.set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+                .expect("KVM takes it");
+            cpu::msrs(&vcpu).expect("its MSRs");
+            let mut sregs = vcpu.get_sregs().expect("its special registers");
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            vcpu.set_sregs(&sregs).expect("set");
+            let regs = kvm_regs {
+                rip: u64::from(Self::CODE),
+                rflags: 2,
+                ..Default::default()
+            };
+            vcpu.set_regs(&regs).expect("set");
+            Self {
+                vcpu,
+                vm,
+                host: Host::new(&kvm).expect("the host"),
+                memory,
+            }
+        }
+
+        /// Runs to the next `out 0x80, ax`; what it wrote.
+        fn next(&mut self) -> u16 {
+            let wrote = match self.vcpu.run().expect("the processor runs") {
+                kvm_ioctls::VcpuExit::IoOut(0x80, &[low, high]) => u16::from_le_bytes([low, high]),
+                other => panic!("the processor wrote nothing: {other:?}"),
+            };
+            // KVM ends an instruction that left it at the next KVM_RUN: done
+            // here, as the vmm's processors do before they park.
+            self.vcpu.set_kvm_immediate_exit(1);
+            let parked = self.vcpu.run().map(|_| ()).expect_err("it is parked");
+            assert_eq!(parked.errno(), libc::EINTR);
+            self.vcpu.set_kvm_immediate_exit(0);
+            wrote
+        }
+
+        fn save(&self) -> (saved::Processor, saved::Chips) {
+            let irqchips = CHIPS
+                .iter()
+                .map(|&chip_id| {
+                    let mut chip = kvm_irqchip {
+                        chip_id,
+                        ..Default::default()
+                    };
+                    self.vm.get_irqchip(&mut chip).expect("a chip reads");
+                    bytes(&chip)
+                })
+                .collect();
+            (
+                save_processor(&self.vcpu, &self.host).expect("the processor is saved"),
+                saved::Chips {
+                    irqchips,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn set_back(&self, (processor, chips): &(saved::Processor, saved::Chips)) {
+            InPlace::read(&self.vcpu, processor, chips)
+                .expect("the state reads")
+                .set(&self.vm, &self.vcpu, None)
+                .expect("the processor is set back");
+        }
+
+        fn msr(&self, index: u32) -> u64 {
+            let read = read_msrs(&self.vcpu, &[index]).expect("the MSR reads");
+            read.first().expect("KVM has it").data
+        }
+    }
+
+    impl Drop for RealMode {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made. The processor's and the VM's
+            // descriptors close after this, and neither runs again.
+            unsafe { libc::munmap(self.memory, Self::SIZE) };
+        }
+    }
+
+    /// On KVM: a processor whose work is all in its registers, set back to a
+    /// state it ran on from, does again what it did from there, and its TSC
+    /// reads on from now.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_processor_set_back_goes_on_from_its_state_and_its_tsc_from_now() {
+        // inc ax; out 0x80, ax; jmp to the inc.
+        let mut machine = RealMode::new(&[0x40, 0xe7, 0x80, 0xeb, 0xfb]);
+        let count = |machine: &mut RealMode, times: usize| -> Vec<u16> {
+            (0..times).map(|_| machine.next()).collect()
+        };
+        assert_eq!(count(&mut machine, 3), [1, 2, 3]);
+        let then = machine.save();
+        for _ in 0..100 {
+            assert_eq!(count(&mut machine, 4), [4, 5, 6, 7]);
+            let tsc = machine.msr(TSC);
+            machine.set_back(&then);
+            assert!(machine.msr(TSC) > tsc, "its TSC does not go back");
+            let mut now = machine.save().0;
+            let mut was = then.0.clone();
+            for state in [&mut now, &mut was] {
+                state
+                    .msrs
+                    .retain(|msr| msr.index != TSC && !COUNTERS.contains(&msr.index));
+            }
+            assert_eq!(now, was, "all else is as it was");
+        }
+        assert_eq!(count(&mut machine, 2), [4, 5]);
+    }
+
+    /// On KVM: a machine that moved its own TSC since the state was taken has
+    /// the move undone and no more: its TSC reads what it would had it never
+    /// moved it, not what it read then.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_processor_that_moved_its_tsc_since_has_the_move_undone() {
+        // out 0x80, ax; then IA32_TSC_ADJUST = 1 << 40: mov ecx, 0x3b;
+        // xor eax, eax; mov edx, 0x100; wrmsr; out 0x80, ax; jmp $.
+        let mut machine = RealMode::new(&[
+            0xe7, 0x80, 0x66, 0xb9, 0x3b, 0, 0, 0, 0x66, 0x31, 0xc0, 0x66, 0xba, 0, 1, 0, 0, 0x0f,
+            0x30, 0xe7, 0x80, 0xeb, 0xfe,
+        ]);
+        machine.next();
+        let then = machine.save();
+        let before = machine.msr(TSC);
+        let started = std::time::Instant::now();
+        machine.next();
+        assert_eq!(machine.msr(TSC_ADJUST), 1 << 40, "it moved its TSC");
+        assert!(machine.msr(TSC) - before >= 1 << 40);
+        machine.set_back(&then);
+        let (after, took) = (machine.msr(TSC), started.elapsed());
+        assert_eq!(machine.msr(TSC_ADJUST), 0);
+        let khz = u64::from(machine.vcpu.get_tsc_khz().expect("its rate"));
+        let ran = khz * u64::try_from(took.as_micros()).expect("a while") / 1000;
+        assert!(
+            after > before && after - before <= ran + khz,
+            "its TSC read {before}, then {after}, {ran} ticks later at most"
+        );
+    }
+
+    /// On KVM: the timer a machine had set is set again, and one it set since
+    /// is not left in its place.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_timer_set_since_gives_way_to_the_one_the_state_has() {
+        let machine = RealMode::new(&[0xeb, 0xfe]);
+        let mut lapic = machine.vcpu.get_lapic().expect("its local APIC");
+        // The spurious vector register, which enables the APIC, and the
+        // timer's, in its TSC-deadline mode.
+        for (at, value) in [(0xf0, 0x1ffu32), (0x320, 0x4_0030)] {
+            for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
+                lapic.regs[at + index] = byte as _;
+            }
+        }
+        machine.vcpu.set_lapic(&lapic).expect("set");
+        let arm = |deadline: u64| {
+            let entry = kvm_msr_entry {
+                index: TSC_DEADLINE,
+                data: deadline,
+                ..Default::default()
+            };
+            set_msrs(&machine.vcpu, &[entry]).expect("the timer is set");
+        };
+        let far = machine.msr(TSC) + (1 << 50);
+        arm(far);
+        let set = machine.save();
+        arm(0);
+        let unset = machine.save();
+        machine.set_back(&set);
+        assert_eq!(machine.msr(TSC_DEADLINE), far, "the timer is set again");
+        arm(far + 1);
+        machine.set_back(&unset);
+        assert_eq!(machine.msr(TSC_DEADLINE), 0, "none was set");
     }
 
     #[test]

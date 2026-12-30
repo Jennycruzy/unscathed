@@ -241,9 +241,9 @@ impl Port {
         Self(Serial::new(Raise(interrupt), Out(out)))
     }
 
-    pub fn restore(saved: &saved::Serial, interrupt: EventFd, out: Output) -> anyhow::Result<Self> {
+    fn state(saved: &saved::Serial) -> anyhow::Result<SerialState> {
         let byte = |value: u32| u8::try_from(value);
-        let state = SerialState {
+        Ok(SerialState {
             baud_divisor_low: byte(saved.baud_divisor_low)?,
             baud_divisor_high: byte(saved.baud_divisor_high)?,
             interrupt_enable: byte(saved.interrupt_enable)?,
@@ -254,10 +254,30 @@ impl Port {
             modem_status: byte(saved.modem_status)?,
             scratch: byte(saved.scratch)?,
             in_buffer: saved.in_buffer.clone(),
-        };
+        })
+    }
+
+    pub fn restore(saved: &saved::Serial, interrupt: EventFd, out: Output) -> anyhow::Result<Self> {
+        let state = Self::state(saved)?;
         let serial = Serial::from_state(&state, Raise(interrupt), NoEvents, Out(out))
             .map_err(|error| anyhow::anyhow!("the serial port cannot be restored: {error:?}"))?;
         Ok(Self(serial))
+    }
+
+    /// Whether `saved` can be read as a serial port's state.
+    pub fn fits(saved: &saved::Serial) -> anyhow::Result<()> {
+        Self::state(saved).map(drop)
+    }
+
+    /// Sets the port back to `saved` where it is: its interrupt and where its
+    /// output goes stay. An interrupt `saved` has waiting is raised, so the
+    /// interrupt controllers are set back before the port. What was typed in
+    /// since is gone, and what the machine wrote since stays written.
+    pub fn set_in_place(&mut self, saved: &saved::Serial) -> anyhow::Result<()> {
+        let interrupt = self.0.interrupt_evt().0.try_clone()?;
+        let out = self.0.writer().0.clone();
+        *self = Self::restore(saved, interrupt, out)?;
+        Ok(())
     }
 
     pub fn save(&self) -> saved::Serial {
@@ -357,6 +377,36 @@ mod tests {
         byte_by_byte(&mut out, 10);
         assert_eq!(written.recv().await.map(|bytes| bytes.len()), Some(10));
         assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// A port set back has what was typed in then and not what was since, and
+    /// raises again, on the interrupt it has, what waited then; what the
+    /// machine wrote since stays written.
+    #[tokio::test]
+    async fn a_port_set_back_holds_what_was_typed_in_then_and_raises_it_again() {
+        const DATA: u64 = 0;
+        const INTERRUPT_ENABLE: u64 = 1;
+        let raised = EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap();
+        let (output, mut written) = output();
+        let mut port = Port::new(raised.try_clone().unwrap(), output);
+        let read = |port: &mut Port| {
+            let mut byte = [0];
+            port.read(DATA, &mut byte);
+            byte[0]
+        };
+        port.write(INTERRUPT_ENABLE, &[1]);
+        assert_eq!(port.type_in(b"ab"), 2);
+        let then = port.save();
+        assert_eq!((read(&mut port), read(&mut port)), (b'a', b'b'));
+        port.write(DATA, b"x");
+        assert_eq!(port.type_in(b"c"), 1);
+        assert!(raised.read().is_ok(), "raised as it was typed in");
+        port.set_in_place(&then).expect("set back");
+        assert!(raised.read().is_ok(), "and again as the port is set back");
+        assert_eq!(port.save(), then);
+        assert_eq!((read(&mut port), read(&mut port)), (b'a', b'b'));
+        port.write(DATA, b"y");
+        assert_eq!(written.recv().await.as_deref(), Some(&b"xy"[..]));
     }
 
     #[test]

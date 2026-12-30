@@ -138,7 +138,7 @@ impl Backend for Vsock {
             shared: self.shared.clone(),
             stop: stop.clone(),
             announce: match activation.activated {
-                Activated::FromState => Announce::TransportReset,
+                Activated::FromState | Activated::SteppedBack => Announce::TransportReset,
                 Activated::ByDriver | Activated::AfterPause => Announce::Nothing,
             },
             taking: Taking::Open,
@@ -167,6 +167,13 @@ impl Backend for Vsock {
 
     fn restore_more(&mut self, device: &crate::proto::saved::Device) -> anyhow::Result<()> {
         lock(&self.shared.connections).continue_from(device.next_port);
+        Ok(())
+    }
+
+    /// The ports the host connects from go on from where they are: the machine
+    /// may be told of its reset transport after a new connection comes, which
+    /// must not look like one it had.
+    fn set_more_in_place(&mut self, _device: &crate::proto::saved::Device) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -1301,7 +1308,11 @@ mod tests {
         #[test]
         #[ignore = "needs /dev/kvm"]
         fn a_guest_is_told_of_every_buffer_given_before_a_stop_after_a_pause_and_a_restore() {
-            for again in [Activated::AfterPause, Activated::FromState] {
+            for again in [
+                Activated::AfterPause,
+                Activated::FromState,
+                Activated::SteppedBack,
+            ] {
                 let untold = (0..30)
                     .filter(|_| !told_once_all_received(Some(again)))
                     .count();
@@ -1310,6 +1321,71 @@ mod tests {
                     "{untold} of 30 stops left buffers the guest was not told of"
                 );
             }
+        }
+
+        /// A vsock set back in place tells its machine that its transport was
+        /// reset, as one restored does; one that goes on after a pause does
+        /// not.
+        #[test]
+        #[ignore = "needs /dev/kvm"]
+        fn a_vsock_set_back_tells_its_machine_of_the_reset_and_connects_from_ports_not_used_yet() {
+            let vm = crate::vm::arch::machine_for_tests();
+            let routes = Arc::new(
+                crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default())
+                    .expect("routes"),
+            );
+            let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
+            let memory =
+                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            memory.write_obj(BUFFERS, GuestAddress(TABLE)).unwrap();
+            memory.write_obj(4u32, GuestAddress(TABLE + 8)).unwrap();
+            memory.write_obj(2u16, GuestAddress(TABLE + 12)).unwrap();
+            memory.write_obj(u32::MAX, GuestAddress(BUFFERS)).unwrap();
+            memory.write_obj(1u16, GuestAddress(AVAILABLE + 2)).unwrap();
+            let mut vsock = Vsock::new().unwrap();
+            let mut go_on = |activated| {
+                let mut queue = Queue::new(SIZE).unwrap();
+                queue.set_desc_table_address(Some(TABLE as u32), Some(0));
+                queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
+                queue.set_used_ring_address(Some(USED as u32), Some(0));
+                queue.set_ready(true);
+                let event = Active {
+                    queue,
+                    kick: EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap(),
+                    interrupt: Interrupt {
+                        msix: msix.clone(),
+                        vector: 0,
+                    },
+                };
+                vsock
+                    .activate(Activation {
+                        activated,
+                        memory: memory.clone(),
+                        features: VERSION_1,
+                        queues: vec![None, None, Some(event)],
+                    })
+                    .expect("it goes on");
+                // The device's thread announces before it first waits: once it
+                // is quiet it has, or never does.
+                vsock.quiesce().expect("quiet");
+                memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap()
+            };
+            assert_eq!(go_on(Activated::AfterPause), 0, "nothing to tell");
+            assert!(!raised(&msix));
+            assert_eq!(go_on(Activated::SteppedBack), 1, "it is told");
+            assert!(raised(&msix));
+            assert_eq!(
+                memory.read_obj::<u32>(GuestAddress(BUFFERS)).unwrap(),
+                0,
+                "that its transport was reset"
+            );
+
+            let mut then = crate::proto::saved::Device::default();
+            vsock.save_more(&mut then);
+            let now = then.next_port + 5;
+            lock(&vsock.shared.connections).continue_from(now);
+            vsock.set_more_in_place(&then).expect("set back");
+            assert_eq!(lock(&vsock.shared.connections).next_port(), now);
         }
 
         /// A device that stops right after a pass that spent its budget,

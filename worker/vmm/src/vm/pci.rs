@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
+
 use super::bus::{Device, Shared, lock, read_le, write_le};
 use super::virtio::{Ending, Label};
 use crate::proto::saved;
@@ -35,6 +37,16 @@ pub trait Function: Send {
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
+    /// Whether [`Self::set_in_place`] can take `device`: all that can be told
+    /// without changing anything.
+    fn fits_in_place(&self, _device: &saved::Device) -> anyhow::Result<()> {
+        anyhow::bail!("{} cannot be set back in place", self.label().name)
+    }
+    /// Sets the function, quiet and its machine held, back to `device`, a
+    /// state taken of this very function. It starts at the next thaw.
+    fn set_in_place(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.fits_in_place(device)
+    }
     /// The function is put in `slot`, which may not be the one it was made
     /// in: what it is known by there (its messages' device) follows it.
     fn relocate(&mut self, _slot: usize) {}
@@ -552,6 +564,26 @@ impl Root {
         &mut self,
         steps: &mut Vec<(String, u128)>,
     ) -> anyhow::Result<Vec<saved::Device>> {
+        self.quiesce_timed(steps)?;
+        let started = std::time::Instant::now();
+        let saved = self
+            .functions
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(slot, function)| Some((slot, function.as_mut()?)))
+            .map(|(slot, function)| {
+                let mut saved = function.save()?;
+                saved.slot = u32::try_from(slot)?;
+                Ok(saved)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        steps.push((String::from("save"), started.elapsed().as_micros()));
+        Ok(saved)
+    }
+
+    /// Quiets every device, all of them at once, and adds what each took to
+    /// `steps`, under the device's name.
+    pub fn quiesce_timed(&mut self, steps: &mut Vec<(String, u128)>) -> anyhow::Result<()> {
         let started = std::time::Instant::now();
         let quiesced: Vec<(String, anyhow::Result<()>, u128)> = std::thread::scope(|scope| {
             let quiescing: Vec<_> = self
@@ -586,20 +618,55 @@ impl Root {
             steps.push((name, us));
         }
         steps.push((String::from("quiesce"), started.elapsed().as_micros()));
-        let started = std::time::Instant::now();
-        let saved = self
-            .functions
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(slot, function)| Some((slot, function.as_mut()?)))
-            .map(|(slot, function)| {
-                let mut saved = function.save()?;
-                saved.slot = u32::try_from(slot)?;
-                Ok(saved)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        steps.push((String::from("save"), started.elapsed().as_micros()));
-        Ok(saved)
+        Ok(())
+    }
+
+    /// Whether [`Self::set_in_place`] can take `devices`: the machine has them
+    /// now, each in its slot, and no other, and owes the ejects it owed then.
+    /// A device plugged in or taken away since cannot be had back, or not
+    /// had, by setting a state.
+    pub fn fits_in_place(&self, devices: &[saved::Device], owed: &[u32]) -> anyhow::Result<()> {
+        let count = self.functions.iter().flatten().count();
+        anyhow::ensure!(
+            devices.len() == count,
+            "the state has {} devices where the machine has {count}",
+            devices.len()
+        );
+        anyhow::ensure!(
+            self.owed() == owed,
+            "the machine owes the ejects of slots {:?} where it owed those of {owed:?}",
+            self.owed()
+        );
+        let mut seen = 0;
+        for device in devices {
+            let slot = usize::try_from(device.slot)?;
+            anyhow::ensure!(
+                seen & slot_bit(slot) == 0,
+                "the state has two devices in slot {slot}"
+            );
+            seen |= slot_bit(slot);
+            self.functions
+                .get(slot)
+                .and_then(Option::as_ref)
+                .with_context(|| {
+                    format!("the state has {} in slot {slot}, now empty", device.name)
+                })?
+                .fits_in_place(device)?;
+        }
+        Ok(())
+    }
+
+    /// Sets every device back to `devices`, which [`Self::fits_in_place`]
+    /// took, the devices quiet and the machine held.
+    pub fn set_in_place(&mut self, devices: &[saved::Device]) -> anyhow::Result<()> {
+        for device in devices {
+            self.functions
+                .get_mut(usize::try_from(device.slot)?)
+                .and_then(Option::as_mut)
+                .with_context(|| format!("the slot of {} is empty", device.name))?
+                .set_in_place(device)?;
+        }
+        Ok(())
     }
 
     /// Restores the devices of a saved state, and the slots whose eject the
@@ -888,6 +955,7 @@ mod tests {
         label: Label,
         restored: Option<u32>,
         refuses: bool,
+        settable: bool,
     }
 
     impl Fake {
@@ -899,6 +967,20 @@ mod tests {
                 },
                 restored: None,
                 refuses: false,
+                settable: false,
+            })
+        }
+
+        /// One that can be set back in place.
+        fn settable(kind: saved::Kind, name: &str) -> Box<dyn Function> {
+            Box::new(Self {
+                label: Label {
+                    kind,
+                    name: name.to_owned(),
+                },
+                restored: None,
+                refuses: false,
+                settable: true,
             })
         }
 
@@ -911,6 +993,7 @@ mod tests {
                 },
                 restored: None,
                 refuses: true,
+                settable: false,
             })
         }
     }
@@ -945,6 +1028,14 @@ mod tests {
         fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
             anyhow::ensure!(!self.refuses, "the device refuses its state");
             self.restored = Some(device.slot);
+            Ok(())
+        }
+        fn fits_in_place(&self, _device: &saved::Device) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                self.settable,
+                "{} cannot be set back in place",
+                self.label.name
+            );
             Ok(())
         }
     }
@@ -1064,6 +1155,38 @@ mod tests {
         }];
         let refused = root.restore_owing(&devices, &[2]).unwrap_err();
         assert!(refused.to_string().contains("owes"), "{refused:#}");
+    }
+
+    /// A machine is set back only with the devices it has: one plugged in, one
+    /// taken away or an eject owed since is not undone by setting a state.
+    #[test]
+    fn a_machine_whose_devices_came_or_went_since_is_not_set_back() {
+        let mut root = Root::new();
+        root.place(1, Fake::boxed(saved::Kind::Block, "root"));
+        root.place(2, Fake::boxed(saved::Kind::Net, "eth0"));
+        let refused = |root: &Root, devices: &[saved::Device], owed: &[u32]| {
+            root.fits_in_place(devices, owed)
+                .expect_err("not set back")
+                .to_string()
+        };
+        let then = root.save().unwrap();
+        let said = refused(&root, &then, &[]);
+        assert!(said.contains("root cannot be set back in place"), "{said}");
+        let said = refused(&root, &then, &[5]);
+        assert!(said.contains("owes the ejects"), "{said}");
+        let twice = [then[0].clone(), then[0].clone()];
+        root.functions[1] = Some(Fake::settable(saved::Kind::Block, "root"));
+        let said = refused(&root, &twice, &[]);
+        assert!(said.contains("two devices in slot 1"), "{said}");
+        root.functions[2] = Some(Fake::settable(saved::Kind::Net, "eth0"));
+        root.fits_in_place(&then, &[]).unwrap();
+        root.set_in_place(&then).unwrap();
+        root.take_away(2);
+        let said = refused(&root, &then, &[]);
+        assert!(said.contains("2 devices where the machine has 1"), "{said}");
+        root.functions[3] = Some(Fake::settable(saved::Kind::Net, "eth0"));
+        let said = refused(&root, &then, &[2]);
+        assert!(said.contains("eth0 in slot 2, now empty"), "{said}");
     }
 
     #[test]

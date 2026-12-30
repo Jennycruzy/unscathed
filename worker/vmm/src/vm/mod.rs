@@ -189,6 +189,15 @@ pub struct Vm {
     refill: Option<refill::Refill>,
 }
 
+/// What [`Vm::set_in_place`] sets back but the devices, read before any of it
+/// is set.
+struct Back<'a> {
+    processor: arch::InPlace,
+    serial: &'a saved::Serial,
+    clock_index: u8,
+    pci_address: u32,
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         self.running.end();
@@ -1697,6 +1706,18 @@ pub struct Prepared(Built);
 #[error("this host does not take the machine's {0}")]
 pub struct NotTaken(pub String);
 
+/// Why a machine's state was not set back in place.
+#[derive(Debug, thiserror::Error)]
+pub enum NotSetBack {
+    /// Nothing of the state was set: the machine, held still, is as it was.
+    #[error("the machine is not set back, and is as it was: {0:#}")]
+    Refused(anyhow::Error),
+    /// Some of the state was set and some was not: the machine is of no one
+    /// moment, and must not run on.
+    #[error("the machine is set back only in part, and must not run on: {0:#}")]
+    Torn(anyhow::Error),
+}
+
 /// Why a prepared machine was not restored.
 pub enum NotRestored {
     /// The state is of a machine built otherwise than the one prepared.
@@ -2221,6 +2242,143 @@ impl Vm {
         };
         drop(serial);
         Ok((state, steps))
+    }
+
+    /// Sets the machine, held still, back to `state`, taken of it in this vmm,
+    /// all but its memory, which is to be what it was then before the machine
+    /// is resumed; says what each step took.
+    ///
+    /// Its time is not set back: its TSC, the clock KVM gives it and its ACPI
+    /// timer run on, so that to the machine the time since the state was taken
+    /// has passed. Its memory device keeps what it is asked for now, and a
+    /// change of a device's configuration told since is told again.
+    ///
+    /// Refused where setting a state cannot make the machine what it was: one
+    /// of more than one processor, one whose devices or memory were plugged or
+    /// unplugged since, one whose processor runs a machine of its own.
+    pub fn set_in_place(&self, state: &saved::State) -> Result<Taken, NotSetBack> {
+        let mut steps = Taken::new();
+        let mut started = std::time::Instant::now();
+        let mut step = |steps: &mut Taken, name: &str| {
+            steps.push((String::from(name), started.elapsed().as_micros()));
+            started = std::time::Instant::now();
+        };
+        // Held throughout, as while a state is taken: what is typed in
+        // meanwhile waits, and comes after the port is set back.
+        let mut serial = lock(&self.serial);
+        let back = self.fits_in_place(state).map_err(NotSetBack::Refused)?;
+        step(&mut steps, "check");
+        lock(&self.root)
+            .quiesce_timed(&mut Taken::new())
+            .map_err(NotSetBack::Refused)?;
+        step(&mut steps, "quiesce");
+        // The clocks as they were at the hold, as before a state is taken: the
+        // machine counts the time it ran since the state, not the time it was
+        // held for this.
+        let mut still = lock(&self.still);
+        if let Some(held) = still.as_ref() {
+            self.with_clocks(|vm, vcpus, helper| set_back(vm, vcpus, helper, held))
+                .context("cannot set the machine's clocks back to its hold")
+                .map_err(NotSetBack::Refused)?;
+        }
+        step(&mut steps, "clocks");
+        self.with_clocks(|vm, vcpus, helper| {
+            let first = vcpus.first().context("the machine has no processor")?;
+            back.processor.set(vm, first, helper)
+        })
+        .map_err(NotSetBack::Torn)?;
+        step(&mut steps, "processor");
+        // The devices, the port and what they raise after the processor and
+        // the interrupt controllers, which are what they raise it in.
+        let ending = {
+            let mut root = lock(&self.root);
+            root.set_in_place(&state.devices)
+                .map_err(NotSetBack::Torn)?;
+            root.set_address(back.pci_address);
+            root.ending()
+        };
+        ending.end();
+        // What a device told the machine since, the machine has not heard: it
+        // is told once to look at its rings, as after a restore.
+        lock(&self.root).announce();
+        step(&mut steps, "devices");
+        serial
+            .set_in_place(back.serial)
+            .context("the serial port is not set back")
+            .map_err(NotSetBack::Torn)?;
+        lock(&self.clock).set_index(back.clock_index);
+        // Read again, as after a save's: the resume puts back what was read,
+        // and what was read at the hold has the deadline of a timer the
+        // machine set since.
+        if still.is_some() {
+            let again = self
+                .with_clocks(|vm, vcpus, _| arch::still(vm, vcpus))
+                .context("cannot read the clocks of the machine set back")
+                .map_err(NotSetBack::Torn)?;
+            *still = Some(again);
+        }
+        step(&mut steps, "rest");
+        Ok(steps)
+    }
+
+    /// `state` read whole, and refused where [`Self::set_in_place`] cannot set
+    /// it: nothing is changed.
+    fn fits_in_place<'a>(&self, state: &'a saved::State) -> anyhow::Result<Back<'a>> {
+        anyhow::ensure!(
+            self.processors.held(),
+            "a machine is set back only while it is held still"
+        );
+        anyhow::ensure!(
+            state.architecture() == arch::ARCHITECTURE,
+            "the state is of a machine of another architecture"
+        );
+        let present: Vec<usize> = self
+            .processors
+            .present()
+            .iter()
+            .enumerate()
+            .filter(|(_, present)| **present)
+            .map(|(id, _)| id)
+            .collect();
+        let ([0], [0], [processor]) = (
+            present.as_slice(),
+            self::present(state).as_slice(),
+            state.processors.as_slice(),
+        ) else {
+            anyhow::bail!(
+                "only a machine of one processor is set back in place: it has {} and had {}",
+                present.len(),
+                state.processors.len()
+            );
+        };
+        anyhow::ensure!(
+            state.memory == self.size && reached(state)? == self.room,
+            "the state is of a machine of another size"
+        );
+        lock(&self.root).fits_in_place(&state.devices, &state.owed)?;
+        let legacy = state
+            .legacy
+            .as_ref()
+            .context("the state has no legacy devices")?;
+        let serial = legacy
+            .serial
+            .as_ref()
+            .context("the state has no serial port")?;
+        serial::Port::fits(serial)?;
+        let chips = state
+            .chips
+            .as_ref()
+            .context("the state has no interrupt controllers")?;
+        let processor = self.with_clocks(|_, vcpus, _| {
+            let first = vcpus.first().context("the machine has no processor")?;
+            arch::InPlace::read(first, processor, chips)
+        })?;
+        Ok(Back {
+            processor,
+            serial,
+            clock_index: u8::try_from(legacy.clock_index)?,
+            pci_address: legacy.pci_address,
+        })
     }
 
     pub fn connector(&self) -> virtio::vsock::Connector {

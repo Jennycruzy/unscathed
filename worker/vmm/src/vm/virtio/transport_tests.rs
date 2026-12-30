@@ -1726,3 +1726,182 @@ fn a_status_written_again_as_it_is_while_a_block_offers_nothing_takes_nothing_ba
     );
     assert!(device.running(), "it is served on");
 }
+
+/// A device set back to a state it ran on from goes on from where its ring
+/// stood then, as the machine's memory, put back too, has it: told once that
+/// it was set back, and at the next pause paused as any other.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_set_back_in_place_goes_on_from_where_its_ring_stood_then() {
+    let memory = memory();
+    let (mut device, starts) = remembering(&memory, false);
+    started(&mut device, 0x1000);
+    memory.write_obj(4u16, GuestAddress(0x3002)).unwrap();
+    let then = device.save().expect("saved");
+    device.thaw();
+    memory.write_obj(9u16, GuestAddress(0x3002)).unwrap();
+    let refused = device
+        .set_in_place(&then)
+        .expect_err("a device that runs is not set back");
+    assert!(refused.to_string().contains("while it runs"), "{refused:#}");
+    device.quiesce().expect("quiet");
+    device.set_in_place(&then).expect("set back");
+    memory.write_obj(4u16, GuestAddress(0x3002)).unwrap();
+    assert_eq!(
+        starts.lock().unwrap().len(),
+        2,
+        "nothing starts before the machine's memory is put back"
+    );
+    assert_eq!(
+        device.save().expect("saved again"),
+        then,
+        "it is as it was then"
+    );
+    device.thaw();
+    device.quiesce().expect("quiet");
+    device.thaw();
+    assert_eq!(
+        starts.lock().unwrap()[1..],
+        [
+            (Activated::AfterPause, 4, 4),
+            (Activated::SteppedBack, 4, 4),
+            (Activated::AfterPause, 4, 4)
+        ]
+    );
+}
+
+/// What a driver did with the device since the state was taken is undone: one
+/// that reset it finds it running as it was, and one that started it finds it
+/// as it was before, to be started.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_set_back_over_its_driver_s_reset_runs_and_over_its_start_does_not() {
+    let memory = memory();
+    let (mut device, starts) = remembering(&memory, false);
+    let unstarted = device.save().expect("saved");
+    started(&mut device, 0x1000);
+    let running = device.save().expect("saved");
+    device.thaw();
+    device.write_common(0x14, 0);
+    device.quiesce().expect("quiet");
+    device.set_in_place(&running).expect("set back");
+    device.thaw();
+    assert!(device.running(), "the reset never was");
+    assert_eq!(
+        device.read_common(0x20),
+        0x1000,
+        "its queue is where it was"
+    );
+    device.quiesce().expect("quiet");
+    device.set_in_place(&unstarted).expect("set back");
+    device.thaw();
+    assert!(!device.running(), "nor the start");
+    let before = starts.lock().unwrap().len();
+    started(&mut device, 0x5000);
+    assert_eq!(
+        starts.lock().unwrap()[before..],
+        [(Activated::ByDriver, 0, 0)],
+        "its driver starts it as one never started"
+    );
+}
+
+/// A change of the device's configuration told since the state is told again:
+/// the machine set back has not heard of it, and what changed stays changed.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_change_of_its_configuration_since_is_told_again_to_a_machine_set_back() {
+    let memory = memory();
+    let (mut device, _) = remembering(&memory, false);
+    started(&mut device, 0x1000);
+    let then = device.save().expect("saved");
+    let read = device.read_common(0x15);
+    device.set_in_place(&then).expect("set back");
+    assert_eq!(device.read_common(0x15), read, "nothing changed since");
+    device.config_changed();
+    device.config_changed();
+    device.set_in_place(&then).expect("set back");
+    assert_eq!(
+        device.read_common(0x15),
+        read + 1,
+        "a generation after the one the machine read"
+    );
+}
+
+/// A state the device cannot be set back to is refused with the device as it
+/// was.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_state_a_device_cannot_be_set_back_to_changes_nothing_of_it() {
+    let memory = memory();
+    let (mut device, _) = remembering(&memory, false);
+    started(&mut device, 0x1000);
+    let now = device.save().expect("saved");
+    let refuses = |change: &dyn Fn(&mut saved::Device), why: &str| {
+        let mut other = now.clone();
+        change(&mut other);
+        let refused = device
+            .fits_in_place(&other)
+            .expect_err("it cannot be set back to it");
+        assert!(refused.to_string().contains(why), "{refused:#}");
+    };
+    refuses(&|other| other.name = String::from("data"), "device data");
+    refuses(&|other| other.config.truncate(64), "64 bytes");
+    refuses(&|other| other.msix = None, "0 interrupt vectors");
+    refuses(&|other| other.transport = None, "no transport");
+    refuses(
+        &|other| other.transport.as_mut().unwrap().queues.clear(),
+        "0 queues",
+    );
+    refuses(
+        &|other| other.transport.as_mut().unwrap().status = 0x100,
+        "out of range",
+    );
+    let mut other = now.clone();
+    other.name = String::from("data");
+    device
+        .set_in_place(&other)
+        .expect_err("it is not set back to it");
+    assert_eq!(device.save().expect("saved again"), now);
+}
+
+/// A block whose link went down since the state is set back all the same: it
+/// offers nothing until it is joined again, which its next start does.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_whose_link_is_down_is_set_back_and_joined_as_it_starts() {
+    let (activated, failing) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let offers = Arc::new(AtomicU64::new(VERSION_1));
+    let mut device = transport_offering(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        &activated,
+        &failing,
+        &Arc::default(),
+        &offers,
+        memory(),
+    );
+    device.write_common(0x08, 1);
+    device.write_common(0x0c, VERSION_1 >> 32);
+    started(&mut device, 0x1000);
+    let then = device.save().expect("saved");
+    device.thaw();
+    offers.store(0, Ordering::SeqCst);
+    failing.store(true, Ordering::SeqCst);
+    device.quiesce().expect("quiet");
+    device.set_in_place(&then).expect("set back");
+    device.thaw();
+    assert!(device.lost(), "it is lost until it can be joined");
+    offers.store(VERSION_1, Ordering::SeqCst);
+    failing.store(false, Ordering::SeqCst);
+    device.repair();
+    assert!(device.running() && !device.lost(), "it goes on");
+    assert_eq!(
+        device.driver_features, VERSION_1,
+        "with what its driver took"
+    );
+}

@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -408,6 +409,26 @@ impl Backend for Mem {
             None => anyhow::bail!("the state of the memory device has no blocks"),
         }
     }
+
+    /// Memory plugged since holds nothing the state speaks of, and memory
+    /// unplugged since is given back to the host: neither is undone here.
+    fn fits_in_place(&self, device: &saved::Device) -> anyhow::Result<()> {
+        let then = device
+            .plugged
+            .as_ref()
+            .context("the state of the memory device has no blocks")?;
+        anyhow::ensure!(
+            self.plugged.save().blocks == then.blocks,
+            "the machine's memory was plugged or unplugged since"
+        );
+        Ok(())
+    }
+
+    /// The blocks are as they were, and what the machine is asked to have
+    /// stays what it is asked now: the host's to say, not the machine's.
+    fn set_more_in_place(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.fits_in_place(device)
+    }
 }
 
 impl Drop for Mem {
@@ -568,6 +589,43 @@ mod tests {
             blocks.answer(Request::State { at, blocks: 3 }),
             Response::State(State::Mixed)
         );
+    }
+
+    /// A machine is not set back over memory plugged or unplugged since, and
+    /// one set back is asked for what it is asked now, not for what it was.
+    #[test]
+    fn memory_set_back_keeps_what_it_is_asked_and_refuses_other_blocks() {
+        let size = 4 * BLOCK;
+        let file = Arc::new(crate::vm::memory::plain(size).unwrap());
+        let plugged = Arc::new(Plugged::new(
+            Region {
+                at: 4 << 30,
+                size,
+                file: file.clone(),
+                offset: 0,
+                giver: Arc::new(crate::vm::memory::Giver::Punch(file)),
+            },
+            tokio::sync::watch::Sender::new(0),
+        ));
+        let mut device = Mem::new(plugged.clone());
+        plugged.request(BLOCK);
+        let one = Request::Plug {
+            at: 4 << 30,
+            blocks: 1,
+        };
+        assert_eq!(plugged.answer(one), Response::Ack);
+        let mut then = saved::Device::default();
+        device.save_more(&mut then);
+        plugged.request(2 * BLOCK);
+        device.set_more_in_place(&then).unwrap();
+        assert_eq!(plugged.save().requested, 2 * BLOCK);
+        let another = Request::Plug {
+            at: (4 << 30) + BLOCK,
+            blocks: 1,
+        };
+        assert_eq!(plugged.answer(another), Response::Ack);
+        let refused = device.fits_in_place(&then).unwrap_err().to_string();
+        assert!(refused.contains("plugged or unplugged since"), "{refused}");
     }
 
     #[test]

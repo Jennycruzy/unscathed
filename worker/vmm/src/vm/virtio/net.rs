@@ -358,7 +358,9 @@ impl Backend for Net {
             _ if !multi => 1,
             Activated::ByDriver => pairs,
             Activated::AfterPause => lock(&self.used).pairs(),
-            Activated::FromState => self.from_state.take().unwrap_or(pairs),
+            // Kept, not taken: a start that fails after a step back is tried
+            // again.
+            Activated::FromState | Activated::SteppedBack => self.from_state.unwrap_or(pairs),
         };
         lock(&self.used).only(used.clamp(1, pairs))?;
         let mut queues = activation.queues;

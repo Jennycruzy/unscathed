@@ -432,6 +432,14 @@ impl Processors {
         self.gate.set(Wanted::Run);
     }
 
+    /// Whether the machine is held still now: a pause was asked for, and every
+    /// processor of it has parked, none of them ended.
+    pub fn held(&self) -> bool {
+        self.gate.wanted() == Wanted::Pause
+            && self.still_running() == self.running.len()
+            && self.gate.all_parked(self.running.len(), Duration::ZERO)
+    }
+
     /// How many of the processors' threads have not ended.
     fn still_running(&self) -> usize {
         self.running
