@@ -79,6 +79,10 @@ pub trait Function: Send {
     fn repair(&mut self) {}
     /// Tells the driver once of what the function's queues hold.
     fn announce(&self) {}
+    /// The function as the virtio device it is, if it is one.
+    fn transport(&mut self) -> Option<&mut super::virtio::Transport> {
+        None
+    }
 }
 
 pub struct Config {
@@ -378,6 +382,16 @@ impl Root {
                 function.label().kind == kind && function.label().name == name
             })
         })
+    }
+
+    /// The net `name`.
+    pub fn net(&mut self, name: &str) -> anyhow::Result<&mut super::virtio::Transport> {
+        self.functions()
+            .find(|function| {
+                function.label().kind == saved::Kind::Net && function.label().name == name
+            })
+            .and_then(|function| function.transport())
+            .with_context(|| format!("the machine has no net {name}"))
     }
 
     /// Every slot whose device is `kind` named `name`, for a test that a

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use kvm_ioctls::{Kvm, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
-use virtax_machine::{Block, HostFile, Machine, Net};
+use virtax_machine::{Block, HostFile, Machine, Net, NetName};
 use vm_memory::GuestMemoryBackend;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -32,6 +32,7 @@ pub use memory::Backing;
 use processors::{Presence, Removed};
 use vcpu::{Buses, Gate, Processors, Wanted};
 use virtio::mem::{BLOCK, Mem, Plugged};
+use virtio::net_pending::Pending;
 use virtio::{Backend, Changes, Label, Transport, Windows};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2049,6 +2050,33 @@ impl Vm {
             std::sync::atomic::Ordering::Relaxed,
         );
         paused
+    }
+
+    /// Has the frames the machine sends through its net `net` kept pending from
+    /// here on, those before being of step `step`: none reaches the tap until
+    /// [`Pending::send`] of its step (`heal/docs/network.md`). The machine may
+    /// be running. A net that keeps them already is as it was.
+    pub fn pend_net(&self, net: &NetName, step: u64) -> anyhow::Result<Arc<Pending>> {
+        lock(&self.root).net(net.as_str())?.pend(step)
+    }
+
+    /// Has the frames the machine sends through `net` go straight to the tap
+    /// again, as if they had never been kept: refused while any is pending.
+    pub fn pend_net_no_more(&self, net: &NetName) -> anyhow::Result<()> {
+        lock(&self.root).net(net.as_str())?.pend_no_more()
+    }
+
+    /// Ends step `step` of the frames of `net`, and says where each of its
+    /// rings stands. The net neither reads nor writes the machine's memory from
+    /// here until [`Self::go_net`]. After [`Self::save`], which leaves every
+    /// device quiet, it is the resume that lets it go on.
+    pub fn cut_net(&self, net: &NetName, step: u64) -> anyhow::Result<virtio::Positions> {
+        lock(&self.root).net(net.as_str())?.cut(step)
+    }
+
+    /// Lets `net` go on after a cut.
+    pub fn go_net(&self, net: &NetName) -> anyhow::Result<()> {
+        lock(&self.root).net(net.as_str())?.go()
     }
 
     /// Lets the machine's processors run only `share` of the time; 1 lets

@@ -10,7 +10,9 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{
     Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
 };
+use vmm_sys_util::eventfd::EventFd;
 
+use super::net_pending::{Pending, Serving};
 use super::ring::{self, Stop};
 use super::tap::{self, Queues};
 use super::{
@@ -43,6 +45,9 @@ const MQ_VQ_PAIRS_SET: u8 = 0;
 /// The most of a command a device reads: its class, its command and the
 /// pairs of VQ_PAIRS_SET.
 const COMMAND: usize = 4;
+/// The queues of a pair, as vhost-net numbers them.
+const RECEIVE: usize = 0;
+const TRANSMIT: usize = 1;
 /// The least time between two changes of the queues a net's tap gives packets
 /// to. Each change detaches or attaches a queue under the host's rtnl, and
 /// each detach waits out an expedited RCU grace period, which interrupts every
@@ -162,6 +167,9 @@ fn lock(used: &Mutex<Used>) -> std::sync::MutexGuard<'_, Used> {
 struct Pair {
     first: usize,
     vhost: Device,
+    /// How many of the pair's queues vhost-net serves: both, or the receive
+    /// queue alone while the net's frames are kept pending.
+    rings: usize,
 }
 
 type Device = Vhost<Arc<GuestMemoryMmap>>;
@@ -177,6 +185,12 @@ pub struct Net {
     pairs: Vec<Pair>,
     idle: Vec<Device>,
     control: Option<Control>,
+    /// The frames the machine sent that are not sent on yet, while they are
+    /// kept, and what takes them from its queue while the net runs.
+    pending: Option<Arc<Pending>>,
+    serving: Option<Serving>,
+    /// Where the receive queue stands while the net stands still for a cut.
+    standing: Option<u16>,
 }
 
 impl Net {
@@ -210,6 +224,9 @@ impl Net {
             pairs: Vec::new(),
             idle,
             control: None,
+            pending: None,
+            serving: None,
+            standing: None,
         })
     }
 
@@ -217,12 +234,100 @@ impl Net {
         u16::try_from(self.taps.0.len()).unwrap_or(1)
     }
 
+    /// Has the frames the machine sends kept pending from the net's next start
+    /// on, what it sent before being of step `step`. A net that keeps them
+    /// already goes on as it is. Only while the net is quiet: its rings then go
+    /// on from where they were left, whoever serves them next.
+    pub fn pend(&mut self, step: u64) -> anyhow::Result<Arc<Pending>> {
+        self.quiet()?;
+        if let Some(pending) = &self.pending {
+            return Ok(Arc::clone(pending));
+        }
+        let [tap] = self.taps.0.as_slice() else {
+            anyhow::bail!(
+                "only a net of one queue pair keeps its frames pending: it has {}",
+                self.taps.0.len()
+            );
+        };
+        let pending = Arc::new(Pending::new(tap.try_clone()?, step));
+        self.pending = Some(Arc::clone(&pending));
+        Ok(pending)
+    }
+
+    /// Has the machine's frames go straight to the tap from the net's next
+    /// start on, through vhost-net: refused while any is pending. Only while
+    /// the net is quiet.
+    pub fn pend_no_more(&mut self) -> anyhow::Result<()> {
+        self.quiet()?;
+        if let Some(pending) = &self.pending {
+            pending.empty()?;
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    fn quiet(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pairs.is_empty() && self.serving.is_none(),
+            "a net comes to keep its frames, or to keep them no more, only while it is quiet"
+        );
+        Ok(())
+    }
+
+    /// Ends step `step` of the frames kept pending, and has the net stand still
+    /// until [`Self::go`]: nothing here or in vhost-net reads or writes the
+    /// machine's memory meanwhile. Answers where each ring stands. What serves
+    /// the rings is left as it is set up; a net already quiet only has its
+    /// frames cut.
+    ///
+    /// Refused, the net goes on. If vhost-net fails, it stands still until it is
+    /// quieted and started again.
+    pub fn cut(&mut self, step: u64) -> anyhow::Result<Positions> {
+        let Some(pending) = self.pending.clone() else {
+            anyhow::bail!("the net's frames are not kept pending");
+        };
+        let mut positions = vec![None; usize::from(self.queues())];
+        if let Some(serving) = &self.serving {
+            let [transmit, control] = serving.stand();
+            positions[TRANSMIT] = transmit;
+            positions[usize::from(self.pairs()) * 2] = control;
+        }
+        if let Some(pair) = self.pairs.first() {
+            pair.vhost.set_backend(RECEIVE, None)?;
+            let next = u16::try_from(pair.vhost.get_vring_base(RECEIVE)?)?;
+            self.standing = Some(next);
+            positions[RECEIVE] = Some(Position::settled(next));
+        }
+        if let Err(refused) = pending.cut(step) {
+            self.go()?;
+            return Err(refused.into());
+        }
+        Ok(positions)
+    }
+
+    /// Lets a net that stands still for a cut go on.
+    pub fn go(&mut self) -> anyhow::Result<()> {
+        if let (Some(pair), Some(next)) = (self.pairs.first(), self.standing) {
+            pair.vhost.set_vring_base(RECEIVE, next)?;
+            // vhost-net looks at the tap as it is given it: what came in
+            // meanwhile needs no kick.
+            pair.vhost.set_backend(RECEIVE, Some(&self.taps.0[0]))?;
+            self.standing = None;
+        }
+        if let Some(serving) = &self.serving {
+            serving.go();
+        }
+        Ok(())
+    }
+
+    /// Gives `rings` of the pair, its receive queue first, to a vhost-net
+    /// device.
     fn start_pair(
         &mut self,
         memory: &Arc<GuestMemoryMmap>,
         features: u64,
         pair: usize,
-        rings: [Active; 2],
+        rings: &[Active],
     ) -> anyhow::Result<Device> {
         let vhost = match self.idle.pop() {
             Some(vhost) => vhost,
@@ -266,6 +371,11 @@ impl Net {
             vhost.set_vring_kick(index, &active.kick)?;
             vhost.set_backend(index, Some(&self.taps.0[pair]))?;
             active.kick.write(1)?;
+        }
+        if rings.get(TRANSMIT).is_none() {
+            // The device may have served the transmit queue before, and would
+            // be woken by each kick of it still, to find it has no tap for it.
+            vhost.set_vring_kick(TRANSMIT, &EventFd::new(0)?)?;
         }
         Ok(vhost)
     }
@@ -367,14 +477,27 @@ impl Backend for Net {
         // The control queue is served first, and whatever becomes of the
         // pairs: a guest waits on its answer, spinning, and is never left
         // waiting for one that does not come.
-        if let Some(Some(control)) = queues.get_mut(pairs * 2).map(Option::take) {
+        let control = queues.get_mut(pairs * 2).and_then(Option::take);
+        let commands = Commands {
+            used: Arc::clone(&self.used),
+            multi,
+        };
+        // The one place where a net whose frames are kept pending is not as
+        // any other: what is not given to it here is started below as ever, so
+        // that a net that does not keep them runs on vhost-net alone, by the
+        // same calls as one that never could.
+        if let Some(pending) = &self.pending {
+            let transmit = queues.get_mut(TRANSMIT).and_then(Option::take);
+            self.serving = Some(Serving::start(
+                GuestMemoryMmap::clone(&memory),
+                pending,
+                transmit,
+                control.map(|control| (control, commands)),
+            )?);
+        } else if let Some(control) = control {
             let stop = Stop::new()?;
             let watching = stop.clone();
             let serving = Arc::clone(&memory);
-            let commands = Commands {
-                used: Arc::clone(&self.used),
-                multi,
-            };
             let thread = std::thread::Builder::new()
                 .name("virtax-net-control".into())
                 .spawn(move || serve_control(&serving, control, &watching, &commands))?;
@@ -386,16 +509,26 @@ impl Backend for Net {
         }
         let mut queues = queues.into_iter();
         for pair in 0..pairs {
-            let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
+            let (Some(Some(receive)), Some(transmit)) = (queues.next(), queues.next()) else {
                 continue;
             };
-            let vhost = self.start_pair(&memory, features, pair, [receive, transmit])?;
+            let rings = match transmit {
+                Some(transmit) => vec![receive, transmit],
+                None if self.serving.is_some() => vec![receive],
+                None => continue,
+            };
+            let vhost = self.start_pair(&memory, features, pair, &rings)?;
             self.pairs.push(Pair {
                 first: pair * 2,
                 vhost,
+                rings: rings.len(),
             });
         }
         Ok(())
+    }
+
+    fn net(&mut self) -> Option<&mut Net> {
+        Some(self)
     }
 
     fn save_more(&self, device: &mut saved::Device) {
@@ -420,7 +553,15 @@ impl Backend for Net {
             Ok(u16::try_from(pair.vhost.get_vring_base(index)?)?)
         });
         self.idle.extend(pairs.into_iter().map(|pair| pair.vhost));
+        self.standing = None;
         let mut failed = stopped.err();
+        if let Some(serving) = self.serving.take() {
+            let mut ending = Ending::default();
+            let [transmit, control] = serving.end(&mut ending);
+            ending.end();
+            positions[TRANSMIT] = transmit;
+            positions[usize::from(self.pairs()) * 2] = control;
+        }
         if let Some(control) = self.control.take() {
             control.stop.set();
             match control.thread.join() {
@@ -444,12 +585,16 @@ impl Backend for Net {
 
     fn reset(&mut self) -> Ending {
         for pair in std::mem::take(&mut self.pairs) {
-            for index in 0..2 {
+            for index in 0..pair.rings {
                 let _ = pair.vhost.set_backend(index, None);
             }
             self.idle.push(pair.vhost);
         }
+        self.standing = None;
         let mut ending = Ending::default();
+        if let Some(serving) = self.serving.take() {
+            serving.end(&mut ending);
+        }
         if let Some(control) = self.control.take() {
             control.stop.set();
             ending.join(control.thread);
@@ -458,7 +603,7 @@ impl Backend for Net {
     }
 }
 
-/// Stops both rings of each pair with `stop` (which answers where the ring
+/// Stops the rings of each pair with `stop` (which answers where the ring
 /// stands), each ring whatever another failed, and puts each in `positions`
 /// by its queue: the first failure is answered once every ring was tried.
 fn stop_rings<P: Placed>(
@@ -468,7 +613,7 @@ fn stop_rings<P: Placed>(
 ) -> anyhow::Result<()> {
     let mut failed = None;
     for pair in pairs {
-        for index in 0..2 {
+        for index in 0..pair.rings() {
             match stop(pair, index) {
                 Ok(next) => {
                     if let Some(position) = positions.get_mut(pair.first() + index) {
@@ -490,11 +635,19 @@ fn stop_rings<P: Placed>(
 /// A pair of a net's queues, by its first queue.
 trait Placed {
     fn first(&self) -> usize;
+    /// How many of its queues there are to stop.
+    fn rings(&self) -> usize {
+        2
+    }
 }
 
 impl Placed for Pair {
     fn first(&self) -> usize {
         self.first
+    }
+
+    fn rings(&self) -> usize {
+        self.rings
     }
 }
 
@@ -512,7 +665,7 @@ impl Drop for Net {
 }
 
 /// What a net's control queue carries out for its driver.
-struct Commands {
+pub(super) struct Commands {
     used: Arc<Mutex<Used>>,
     /// The driver took multiqueue (VIRTIO_NET_F_MQ).
     multi: bool,
@@ -629,7 +782,7 @@ fn serve_control(
 
 /// Carries out what waits in the control queue and answers it; whether the
 /// queue can be served on.
-fn carry_out(
+pub(super) fn carry_out(
     memory: &GuestMemoryMmap,
     queue: &mut Queue,
     interrupt: &Interrupt,
@@ -674,7 +827,7 @@ fn carry_out(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     struct Fake(usize);
@@ -762,10 +915,10 @@ mod tests {
     }
 
     /// A multiqueue tap made as the worker makes one, gone when dropped.
-    struct Tap(String);
+    pub(in crate::vm::virtio) struct Tap(pub String);
 
     impl Tap {
-        fn new(tag: &str) -> Self {
+        pub fn new(tag: &str) -> Self {
             let name = format!("vx{tag}{}", std::process::id() % 100_000);
             ip(&[
                 "tuntap",

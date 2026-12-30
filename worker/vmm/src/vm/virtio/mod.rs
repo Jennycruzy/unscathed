@@ -4,6 +4,7 @@ pub mod block;
 mod loop_bench;
 pub mod mem;
 pub mod net;
+pub mod net_pending;
 pub mod pmem;
 mod ring;
 pub mod stand_in;
@@ -229,6 +230,10 @@ pub trait Backend: Send {
     }
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
+    }
+    /// The device as the net it is, if it is one.
+    fn net(&mut self) -> Option<&mut net::Net> {
+        None
     }
     fn save_more(&self, _device: &mut saved::Device) {}
     fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
@@ -961,6 +966,55 @@ impl Transport {
         self.lost
     }
 
+    fn net(&mut self) -> anyhow::Result<&mut net::Net> {
+        self.backend
+            .net()
+            .with_context(|| format!("{} is not a net", self.label.name))
+    }
+
+    /// Has the frames the machine sends through this net kept pending from here
+    /// on ([`net::Net::pend`]): its rings are stopped, and go on from there
+    /// with another serving the transmit queue. The machine may run meanwhile.
+    pub fn pend(&mut self, step: u64) -> anyhow::Result<Arc<net_pending::Pending>> {
+        self.changed_over(|net| net.pend(step))
+    }
+
+    /// Has the machine's frames go straight to the tap again: refused, with the
+    /// net going on as it did, while any is pending.
+    pub fn pend_no_more(&mut self) -> anyhow::Result<()> {
+        self.changed_over(net::Net::pend_no_more)
+    }
+
+    /// Runs `change` on the net while it is quiet. A machine held still finds
+    /// it so at its resume.
+    fn changed_over<T>(
+        &mut self,
+        change: impl FnOnce(&mut net::Net) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.net()?;
+        let quiet = self.held.is_some();
+        self.quiesce()?;
+        let changed = change(self.net()?);
+        if !quiet {
+            self.thaw();
+            anyhow::ensure!(!self.lost, "{} cannot go on", self.label.name);
+        }
+        changed
+    }
+
+    /// Ends step `step` of the net's pending frames, and says where each of its
+    /// rings stands. The net stands still until [`Self::go`], or, if it is
+    /// quiet, until the machine's resume.
+    pub fn cut(&mut self, step: u64) -> anyhow::Result<Positions> {
+        let cut = self.net()?.cut(step)?;
+        Ok(self.held.clone().unwrap_or(cut))
+    }
+
+    /// Lets a net that stands still for a cut go on.
+    pub fn go(&mut self) -> anyhow::Result<()> {
+        self.net()?.go()
+    }
+
     /// Starts a block whose driver's start found its storage server out of
     /// reach, as its driver asked, now that the server may be back; one
     /// still out of reach waits on.
@@ -1351,6 +1405,10 @@ fn vendor(kind: u8, offset: u64, size: u64, multiplier: Option<u32>) -> Vec<u8> 
 }
 
 impl Function for Transport {
+    fn transport(&mut self) -> Option<&mut Transport> {
+        Some(self)
+    }
+
     fn relocate(&mut self, slot: usize) {
         self.msix
             .set_device(u32::try_from(slot).unwrap_or(u32::MAX) << 3);
