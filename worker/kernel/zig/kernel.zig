@@ -377,6 +377,10 @@ pub const hooks = struct {
     /// A module built without the hooks has an empty inline function here
     /// (c/hooks.h).
     pub const holdHealOff = virtax_hold_heal_off;
+    extern fn virtax_hold_heal_fold() void;
+    /// For the module's tests only (hold_heal_fold): holds a merge of safe steps
+    /// once their pages are gathered, before they are put in their place.
+    pub const holdHealFold = virtax_hold_heal_fold;
     extern fn virtax_hold_heal_safe_read() void;
     /// For the module's tests only (hold_heal_safe_read): holds the making safe
     /// of a step once it has read the pages of one group.

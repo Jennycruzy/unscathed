@@ -84,11 +84,30 @@ memory's state is `on` from the first such switch.
 A step that is safe already is answered as such. A call that fails for want of
 memory leaves the step frozen, and can be made again.
 
+### Merging the layers of safe steps
+
+Each safe step leaves a layer. Once a region has eight, `HEAL_SAFE` merges them
+into one before it returns, the step being safe already: of each page the last
+step's that wrote it, the very page, not a copy. No byte the machine sees changes,
+and so no parity and no sum. The pages are gathered with no lock held, and the
+merged layer is put in place under the module's lock and healing's, if nothing it
+was gathered from has changed since; if a page was made again meanwhile, or there
+is no memory for it, the merge is given up, counted, and made after the next step.
+
+A region cannot have more than 64 layers. If merges were given up for so long that
+it has them all, `HEAL_STEP` merges what is safe before it freezes, and is refused
+as `too_deep` only when that fails too.
+
+One merge goes through every page the machine has written since healing was turned
+on, as the last merged layer is one of the eight. It costs the caller of
+`HEAL_SAFE` that time, once in seven steps, and the machine nothing;
+`fold_us_max` is the longest.
+
 | Failure | When |
 |---|---|
 | `not_healing` | the memory does not heal, its parity is not built, or the step is not the frozen one |
 | `step_not_safe` | `HEAL_STEP`, `HEAL_OFF`: a step is frozen and not yet safe. `HEAL_SAFE`: another call is making it safe |
-| `too_deep` | `HEAL_STEP`: a region has as many layers as it can |
+| `too_deep` | `HEAL_STEP`: a region has 64 layers, and they could not be merged |
 
 ## Lost pages
 
@@ -175,8 +194,8 @@ is taken inside any of them.
   refused as `region_in_use`, as for every taken memory.
 - `VIRTAX_MEMORY_RELEASE` gives back no page.
 
-`HEAL_COUNTS` is never refused. These counts are moved so far, summed over the
-memory's regions; the others stay 0:
+`HEAL_COUNTS` is never refused. Its counts are summed over the memory's regions;
+`stepped_back` stays 0, there being no step back yet.
 
 | Count | |
 |---|---|
@@ -192,6 +211,8 @@ memory's regions; the others stay 0:
 | `patrolled` | pages the patrol has gone through |
 | `not_ours` | frames the kernel said are lost that are not the memory's |
 | `walk_us_last` | how long the last look at every page took, in microseconds |
+| `fold_us_max` | how long the longest merge of safe steps took, in microseconds |
+| `folds_given_up` | merges given up, to be made after a later step |
 | `retired_frames` | frames kept out of use, for every memory of the module |
 | `parity_pages` | parity pages held |
 | `heal_layers` | layers healing has on top |
@@ -232,3 +253,4 @@ hooks has these parameters for them, beside those that destroy pages:
   processor's in that frame, told to the module's listener as the kernel tells it.
   `0` for *uncorrected* is one the hardware corrected, and for *address* one that
   does not say where.
+- `hold_heal_fold`: holds a merge of safe steps once their pages are gathered.

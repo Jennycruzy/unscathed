@@ -96,6 +96,9 @@ second: *kernel.Page,
 spare: ?*kernel.Page,
 steps_made: u64,
 steps_safe: u64,
+/// How often a page of a safe layer was put in place of another, or taken out:
+/// a merge of those layers that began before it has the old one.
+swaps: u64,
 parity_pages: u64,
 hits_found: u64,
 before_on: u64,
@@ -118,6 +121,8 @@ pub const Together = struct {
     not_ours: u64 = 0,
     patrolled: u64 = 0,
     walk_us_last: u64 = 0,
+    fold_us_max: u64 = 0,
+    folds_given_up: u32 = 0,
 };
 
 /// A group as it is once the frozen step is safe.
@@ -166,6 +171,7 @@ fn make(region: *Region) ?*Heal {
         .spare = null,
         .steps_made = 0,
         .steps_safe = 0,
+        .swaps = 0,
         .parity_pages = 0,
         .hits_found = 0,
         .before_on = 0,
@@ -793,6 +799,8 @@ fn tell(memory: *Memory, counts: *abi.HealCounts) void {
     counts.not_ours = memory.together.not_ours;
     counts.patrolled = memory.together.patrolled;
     counts.walk_us_last = memory.together.walk_us_last;
+    counts.fold_us_max = memory.together.fold_us_max;
+    counts.folds_given_up = memory.together.folds_given_up;
     counts.retired_frames = losses.retiredFrames();
 }
 

@@ -12,6 +12,7 @@ const abi = @import("abi.zig");
 const freeze = @import("freeze.zig");
 const kernel = @import("kernel.zig");
 const losses = @import("losses.zig");
+const merge = @import("merge.zig");
 const names = @import("names.zig");
 const Heal = @import("Heal.zig");
 const Layer = @import("Layer.zig");
@@ -24,6 +25,9 @@ const E = kernel.E;
 pub fn freezeOpen(memory: *Memory, call: *abi.Heal) c_int {
     kernel.hooks.healAllocates(true);
     defer kernel.hooks.healAllocates(false);
+    // Only once merges after the steps before were given up: it holds the
+    // machine up, which is better than not to go on.
+    if (hasNoRoom(memory)) foldSafe(memory, 2);
     kernel.lock.hold();
     memory.holdHeal();
     const answer = freezeAll(memory, call);
@@ -66,6 +70,19 @@ fn freezeAll(memory: *Memory, call: *abi.Heal) c_int {
         heal.steps_made += 1;
     }
     return 0;
+}
+
+/// Whether a region has as many layers as it can, its last step safe.
+fn hasNoRoom(memory: *Memory) bool {
+    memory.holdHeal();
+    defer memory.releaseHeal();
+    if (Heal.standing(memory) != .on) return false;
+    var region = @atomicLoad(?*Region, &memory.regions, .acquire);
+    while (region) |mapped| : (region = mapped.sibling) {
+        if (Heal.of(mapped).?.frozen() != null) return false;
+        if (mapped.chain.depth == abi.most_layers) return true;
+    }
+    return false;
 }
 
 fn discardReady(memory: *Memory) void {
@@ -156,7 +173,10 @@ fn goThrough(memory: *Memory, call: *abi.Heal) Error!End {
         }
         kernel.hooks.holdHealSwitch();
         switch (switchIn(memory, call)) {
-            .done => return .done,
+            .done => {
+                foldSafe(memory, most_folded);
+                return .done;
+            },
             .ended => return .ended,
             .again => {},
         }
@@ -293,7 +313,8 @@ fn switchIn(memory: *Memory, call: *abi.Heal) enum { done, ended, again } {
 fn takeNext(heal: *Heal, group: u64) void {
     const next = heal.next[group] orelse return;
     if (heal.parity[group]) |page| {
-        kernel.page.put(page);
+        // Lost and not found yet, it is no longer needed, and not given back.
+        if (kernel.heal.bad(page)) losses.retire(page) else kernel.page.put(page);
         heal.parity_pages -= 1;
     }
     if (next.parity != null) heal.parity_pages += 1;
@@ -305,3 +326,124 @@ fn takeNext(heal: *Heal, group: u64) void {
     }
     heal.dropNextOf(group);
 }
+
+/// How many safe layers of healing's a region gathers before they are merged
+/// into one, the last merged being one of them.
+const most_folded = 8;
+
+/// Merges the layers of safe steps of each region that has `least` of them into
+/// one, the machine running. It changes no byte, nor which page is seen, and so
+/// neither parity nor sums. One that cannot be made now is given up, and
+/// counted: the steps are safe without it, and it is tried again after the next.
+fn foldSafe(memory: *Memory, least: u32) void {
+    var region = @atomicLoad(?*Region, &memory.regions, .acquire);
+    while (region) |mapped| : (region = mapped.sibling) {
+        var folding: Folding = undefined;
+        const from = kernel.watch.now();
+        if (!folding.begin(mapped, least)) continue;
+        const folded = folding.finish();
+        folding.end();
+        memory.holdHeal();
+        defer memory.releaseHeal();
+        const together = &memory.together;
+        if (folded) {
+            together.fold_us_max = @max(together.fold_us_max, kernel.watch.now() - from);
+        } else {
+            together.folds_given_up += 1;
+        }
+    }
+}
+
+/// A merge of the lowest safe layers of healing's in a region, as a merge of
+/// any layers is made (control.mergeApart): their pages are gathered with no
+/// lock held, as there are as many as the machine wrote, and the merged layer
+/// is put in their place under the module's lock and healing's.
+const Folding = struct {
+    region: *Region,
+    heal: *Heal,
+    /// As they were when it began, for what is gathered to be right still.
+    layers: [most_folded]*Layer,
+    count: u32,
+    swaps: u64,
+
+    /// False where there are not `least` to be merged.
+    fn begin(folding: *Folding, region: *Region, least: u32) bool {
+        const memory = region.memory.?;
+        memory.holdHeal();
+        defer memory.releaseHeal();
+        const heal = Heal.of(region) orelse return false;
+        const lowest = heal.before.depth;
+        if (heal.at() != .on or heal.safe_depth < lowest + least) return false;
+        folding.* = .{
+            .region = region,
+            .heal = heal,
+            .layers = undefined,
+            .count = @min(most_folded, heal.safe_depth - lowest),
+            .swaps = heal.swaps,
+        };
+        heal.hold();
+        for (folding.merged(), region.chain.layers[lowest..][0..folding.count]) |*held, layer| {
+            layer.hold();
+            held.* = layer;
+        }
+        return true;
+    }
+
+    /// With no lock held: a layer let go of here may be freed.
+    fn end(folding: *Folding) void {
+        for (folding.merged()) |layer| layer.put();
+        folding.heal.put();
+    }
+
+    fn merged(folding: *Folding) []*Layer {
+        return folding.layers[0..folding.count];
+    }
+
+    /// Whether the layers are merged; if not, all is as it was.
+    fn finish(folding: *Folding) bool {
+        const heal = folding.heal;
+        kernel.lock.hold();
+        const name = names.freshHeal(heal.seed, &heal.layers_made);
+        kernel.lock.release();
+        const into = Layer.make(name, .shared, .kept, folding.region.pages) orelse return false;
+        into.healing = true;
+        // Nothing is put away while a memory heals: never stopped by that.
+        const gathered = merge.gatherApart(into, folding.merged()) catch false;
+        kernel.hooks.holdHealFold();
+        kernel.lock.hold();
+        heal.owner().holdHeal();
+        const placed = gathered and folding.stands() and folding.place(into);
+        heal.owner().releaseHeal();
+        const gone = Layer.takeGone();
+        kernel.lock.release();
+        Layer.freeGone(gone);
+        // On no chain and not listed: its pages are let go of, with no lock held.
+        if (!placed) into.put();
+        return placed;
+    }
+
+    /// Whether what was gathered is what the layers have now: they are where
+    /// they were, still safe, and no page of them was replaced meanwhile. The
+    /// old page of one that was is in what was gathered. Under healing's lock.
+    fn stands(folding: *Folding) bool {
+        const heal = folding.heal;
+        if (heal.at() != .on or heal.swaps != folding.swaps) return false;
+        const lowest = heal.before.depth;
+        if (heal.safe_depth < lowest + folding.count) return false;
+        for (folding.merged(), heal.region.chain.layers[lowest..][0..folding.count]) |layer, there| {
+            if (layer != there) return false;
+        }
+        return true;
+    }
+
+    /// Under the module's lock and healing's.
+    fn place(folding: *Folding, into: *Layer) bool {
+        const heal = folding.heal;
+        merge.place(folding.region, heal.before.depth, folding.count, into, true) catch return false;
+        // The merged layer is one, where each of them was one.
+        heal.safe_depth -= folding.count - 1;
+        // Nobody knows healing's layers but the region that had them.
+        for (folding.merged()) |layer| layer.unlistLater();
+        return true;
+    }
+};

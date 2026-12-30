@@ -138,7 +138,8 @@ struct virtax_heal_counts {
 	u64 stop_reason;
 	/* 0 off, 1 building its parity, 2 built, 3 on, 4 stopped. */
 	u32 state;
-	u32 reserved;
+	/* Merges of safe steps given up, to be made after a later step. */
+	u32 folds_given_up;
 };
 
 static_assert(sizeof(struct virtax_heal) == 56, "struct virtax_heal is 56 bytes, as abi.zig and src/abi.rs have it");

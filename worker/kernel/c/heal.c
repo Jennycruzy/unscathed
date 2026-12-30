@@ -286,6 +286,15 @@ void virtax_hold_heal_safe_read(void)
 	virtax_hold(&hold_heal_safe_read);
 }
 
+static uint hold_heal_fold;
+module_param(hold_heal_fold, uint, 0600);
+MODULE_PARM_DESC(hold_heal_fold, "for tests: 1 holds the next merge of safe steps once their pages are gathered, before they are put in their place, reading 2 while held, until set to 0");
+
+void virtax_hold_heal_fold(void)
+{
+	virtax_hold(&hold_heal_fold);
+}
+
 /*
  * Writes random bytes over the page and, `marked`, has the kernel mark its
  * frame. MF_SW_SIMULATED: no hardware reported this frame, so the kernel

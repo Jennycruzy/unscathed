@@ -85,6 +85,10 @@ static inline void virtax_hold_heal_off(void)
 {
 }
 
+static inline void virtax_hold_heal_fold(void)
+{
+}
+
 static inline void virtax_hold_heal_safe_read(void)
 {
 }

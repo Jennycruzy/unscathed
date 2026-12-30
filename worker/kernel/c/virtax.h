@@ -66,6 +66,7 @@ u64 virtax_now_us(void);
 int virtax_heal_destroy(struct page *page, bool marked);
 void virtax_heal_allocates(bool now);
 void virtax_hold_heal_off(void);
+void virtax_hold_heal_fold(void);
 void virtax_hold_heal_safe_read(void);
 void virtax_hold_heal_switch(void);
 void virtax_hold_heal_rebuilt(void);

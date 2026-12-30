@@ -350,7 +350,7 @@ pub const HealCounts = extern struct {
     fold_us_max: u64,
     stop_reason: u64,
     state: HealState,
-    reserved: u32,
+    folds_given_up: u32,
 };
 
 const kind = 'x';

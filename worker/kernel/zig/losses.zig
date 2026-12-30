@@ -164,6 +164,7 @@ fn replace(memory: *Memory, region: *Region, index: u64, remade: Remade) bool {
         if (chain.resident(index, heal.safe_depth) != remade.lost) break :replaced false;
         const layer = chain.layers[levelOf(chain, index, remade.lost).?];
         if (!kernel.store.swap(layer.store, index, remade.lost, remade.page)) break :replaced false;
+        heal.swaps += 1;
         unmap(layer, index);
         heal.foundLost(index, remade.lost);
         if (!kernel.heal.bad(remade.lost)) heal.silent += 1;
@@ -212,6 +213,7 @@ fn drop(heal: *Heal, index: u64, layer: *Layer) void {
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(heal.region.table, bucket);
     const taken = kernel.store.take(layer.store, index);
+    heal.swaps += 1;
     heal.region.zap(index, 1);
     kernel.lock.releaseBucket(heal.region.table, bucket);
     if (taken) |page| {
@@ -555,7 +557,7 @@ pub fn retiredFrames() u64 {
 /// is never dropped, so the kernel never has the frame back to give out. That
 /// holds for one the kernel has not marked too, which it would else give out
 /// again.
-fn retire(page: *kernel.Page) void {
+pub fn retire(page: *kernel.Page) void {
     kernel.heal.tag(page, retired_tag);
     _ = @atomicRmw(u64, &retired, .Add, 1, .monotonic);
 }

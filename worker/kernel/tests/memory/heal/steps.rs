@@ -542,38 +542,31 @@ fn closing_the_memory_with_a_step_frozen_keeps_what_both_steps_wrote() {
     removed(&control, vec![(region, staying)]);
 }
 
-/// Threads write on, each its own pages, while step after step is frozen and
-/// made safe: every group is right after each, and no write is lost.
-#[test]
-#[ignore = "needs root and the host module loaded"]
-fn a_machine_that_writes_on_while_its_steps_are_made_safe_loses_no_write() {
-    test_hooks();
-    const REGION: u64 = 512;
-    const WRITERS: u64 = 3;
-    const ROUNDS: u32 = 40;
-    let control = crate::common::open().unwrap();
-    let name = format!("heal-steps-on-{}", std::process::id());
-    let (region, mapping) = mapped(&control, REGION, &[], &name);
-    built(&mapping.memory);
+/// How many threads write the pages of a region, each its own.
+const WRITERS: u64 = 3;
+
+/// Has threads write every page of the memory again and again while `work`
+/// goes on, each byte they read being the one they wrote last. What each wrote
+/// last to its pages.
+pub(super) fn while_written(mapping: &Mapping, size: u64, work: impl FnOnce()) -> Vec<Vec<u8>> {
     let address = mapping.address();
     let ended = AtomicBool::new(false);
-    let written: Vec<Vec<u8>> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let (address, ended) = (&address, &ended);
         let writers: Vec<_> = (0..WRITERS)
             .map(|writer| {
                 scope.spawn(move || {
-                    let mut last = vec![0_u8; REGION.div_ceil(WRITERS) as usize];
+                    // SAFETY: a byte of the live, writable mapping, which only this thread touches.
+                    let read = |index: u64| unsafe {
+                        address.0.add((index * PAGE) as usize + 100).read_volatile()
+                    };
+                    let mut last: Vec<u8> =
+                        (writer..size).step_by(WRITERS as usize).map(read).collect();
                     let mut lost = Vec::new();
                     while !ended.load(Ordering::Relaxed) {
-                        for (at, last) in last.iter_mut().enumerate() {
-                            let index = writer + at as u64 * WRITERS;
-                            if index >= REGION {
-                                break;
-                            }
-                            // SAFETY: a byte of the live, writable mapping, which only this thread touches.
-                            let byte = unsafe { address.0.add((index * PAGE) as usize + 100) };
-                            // SAFETY: as above.
-                            let found = unsafe { byte.read_volatile() };
+                        for (index, last) in (writer..size).step_by(WRITERS as usize).zip(&mut last)
+                        {
+                            let found = read(index);
                             if found != *last {
                                 lost.push((index, *last, found));
                             }
@@ -586,21 +579,256 @@ fn a_machine_that_writes_on_while_its_steps_are_made_safe_loses_no_write() {
                 })
             })
             .collect();
+        // Ended however the work goes, so that a failure of it ends the test.
         let ending = Ending(ended);
-        for _ in 0..ROUNDS {
-            step(&mapping.memory);
-            assert_eq!(wrong_group(&name), None);
-        }
+        work();
         drop(ending);
         writers
             .into_iter()
             .map(|writer| writer.join().expect("no write is lost"))
             .collect()
-    });
-    healed(mapping.memory.heal_off());
-    for index in 0..REGION {
+    })
+}
+
+/// Asserts that every page has what was written to it last.
+pub(super) fn has_what_was_written(mapping: &Mapping, size: u64, written: &[Vec<u8>]) {
+    for index in 0..size {
         let expected = written[(index % WRITERS) as usize][(index / WRITERS) as usize];
         assert_eq!(mapping.page(index)[100], expected, "page {index}");
     }
+}
+
+/// Threads write on while step after step is frozen and made safe, and the
+/// layers of safe ones are merged: every group is right after each, and no
+/// write is lost.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_machine_that_writes_on_while_its_steps_are_made_safe_loses_no_write() {
+    test_hooks();
+    const REGION: u64 = 512;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-steps-on-{}", std::process::id());
+    let (region, mapping) = mapped(&control, REGION, &[], &name);
+    built(&mapping.memory);
+    let written = while_written(&mapping, REGION, || {
+        for _ in 0..40 {
+            step(&mapping.memory);
+            assert_eq!(wrong_group(&name), None);
+        }
+    });
+    healed(mapping.memory.heal_off());
+    has_what_was_written(&mapping, REGION, &written);
     removed(&control, vec![(region, mapping)]);
+}
+
+/// How many layers healing has on the memory's regions: the safe steps', merged
+/// or not, the frozen one's while there is one, and the open one's.
+fn heal_layers(memory: &Memory) -> u64 {
+    let counts = memory.heal_counts().expect("the test machine can do this");
+    counts.heal_layers
+}
+
+/// The layers of eight safe steps become one: the parity is right with it, and
+/// after every step that follows; each page is the one of the last step that
+/// wrote it, whichever side of the merge that is on; and a page lost from the
+/// merged layer is made again.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn folding_safe_steps_leaves_parity_right_and_the_chain_short() {
+    test_hooks();
+    const REGION: u64 = 64;
+    let control = crate::common::open().unwrap();
+    let base = Base::imported(&control, "heal-fold", REGION);
+    let name = format!("heal-fold-{}", std::process::id());
+    let over = std::slice::from_ref(&base.layer);
+    let (region, mapping) = mapped(&control, REGION, over, &name);
+    let (before, many) = (told(&control, &region), layers(&control));
+    built(&mapping.memory);
+    let mut expected = bytes_of(&control, &region, REGION);
+    let mut wrote = Vec::new();
+    for number in 1..=24_u64 {
+        // One page by each step, one by every other, one only once.
+        for index in [1, 2 + number % 2, 8 + number] {
+            mapping.write(index, number as u8);
+            expected[(index * PAGE) as usize + 100] = number as u8;
+        }
+        step(&mapping.memory);
+        wrote.push(heal_layers(&mapping.memory));
+        assert_eq!(wrong_group(&name), None, "step {number}");
+        assert_eq!(layers(&control), many + wrote[wrote.len() - 1]);
+    }
+    // The open step's and those of up to seven safe ones, the eighth merging.
+    assert_eq!(wrote[..10], [2, 3, 4, 5, 6, 7, 8, 2, 3, 4]);
+    assert_eq!(wrote.iter().max(), Some(&8));
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert!(counts.fold_us_max > 0);
+    assert_eq!((counts.folds_given_up, counts.steps_safe), (0, 24));
+    sees(&control, &region, &mapping, &expected, "merged three times");
+    for index in [1, 9] {
+        hit(&name, "safe", index);
+        assert_eq!(healed(mapping.memory.heal_now()).rebuilt, 1);
+    }
+    assert_eq!(wrong_group(&name), None);
+    sees(&control, &region, &mapping, &expected, "rebuilt");
+    healed(mapping.memory.heal_off());
+    sees(&control, &region, &mapping, &expected, "healing off");
+    assert_eq!(layers(&control), many);
+    assert_eq!(told(&control, &region).own, before.own);
+    removed(&control, vec![(region, mapping)]);
+    base.forgotten(&control);
+}
+
+/// A page of the layers being merged is made again once all their pages are
+/// gathered: what was gathered has the lost one. The merge is given up, and all
+/// it gathered let go of; the one after the next step goes through.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_rebuild_during_a_fold_has_it_given_up_and_parity_stays_right() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-fold-lost-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    let healing = &mapping.memory;
+    for number in 2..=7 {
+        mapping.write(number, 0xc0);
+        step(healing);
+    }
+    mapping.write(8, 0xc1);
+    let frozen = healed(healing.heal_step()).step;
+    let (held, many) = (Hold::next("hold_heal_fold"), layers(&control));
+    std::thread::scope(|scope| {
+        let making = scope.spawn(|| healing.heal_safe(frozen));
+        held.reached();
+        assert_eq!(healing.heal_counts().unwrap().safe_step, frozen);
+        hit(&name, "safe", 3);
+        assert_eq!(touch(&mapping, 3, None), Ok(0xc0));
+        drop(held);
+        healed(making.join().expect("the call ends"));
+    });
+    let counts = healing.heal_counts().unwrap();
+    assert_eq!((counts.folds_given_up, counts.rebuilt), (1, 1));
+    assert_eq!(counts.heal_layers, 9, "as many as before");
+    assert_eq!(layers(&control), many);
+    assert_eq!(wrong_group(&name), None);
+    assert_eq!(mapping.page(3)[100], 0xc0);
+    mapping.write(9, 0xc2);
+    step(healing);
+    let counts = healing.heal_counts().unwrap();
+    // Eight of the nine are merged.
+    assert_eq!((counts.folds_given_up, counts.heal_layers), (1, 3));
+    assert_eq!(wrong_group(&name), None);
+    for index in 2..=7 {
+        assert_eq!(mapping.page(index)[100], 0xc0, "page {index}");
+    }
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// While the layers of safe steps are merged the machine writes, and its next
+/// step is frozen: neither is held up, and the merge goes through.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_step_is_frozen_while_the_ones_before_it_are_folded() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-fold-on-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    let healing = &mapping.memory;
+    for number in 2..=7 {
+        mapping.write(number, 0xc3);
+        step(healing);
+    }
+    mapping.write(8, 0xc4);
+    let frozen = healed(healing.heal_step()).step;
+    let held = Hold::next("hold_heal_fold");
+    let next = std::thread::scope(|scope| {
+        let making = scope.spawn(|| healing.heal_safe(frozen));
+        held.reached();
+        mapping.write(3, 0xc5);
+        let next = healing.heal_step();
+        mapping.write(3, 0xc6);
+        drop(held);
+        healed(making.join().expect("the call ends"));
+        healed(next).step
+    });
+    let counts = healing.heal_counts().unwrap();
+    assert_eq!((counts.folds_given_up, counts.heal_layers), (0, 3));
+    assert_eq!(wrong_group(&name), None);
+    assert_eq!(healed(healing.heal_safe(next)).pages, 1);
+    assert_eq!(wrong_group(&name), None);
+    assert_eq!(mapping.page(3)[100], 0xc6);
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// A machine goes on for many more steps than a region can have layers.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn sixty_four_steps_and_more_never_run_out_of_layers() {
+    test_hooks();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-many-steps-{}", std::process::id());
+    let (region, mapping) = on(&control, 64, &name);
+    for number in 0..200_u64 {
+        mapping.write(number % 64, number as u8);
+        step(&mapping.memory);
+        assert!(heal_layers(&mapping.memory) <= 8);
+    }
+    assert_eq!(wrong_group(&name), None);
+    for index in 0..64 {
+        let last = (0..200_u64).rev().find(|number| number % 64 == index);
+        let last = last.expect("each was written") as u8;
+        assert_eq!(mapping.page(index)[100], last);
+    }
+    let counts = mapping.memory.heal_counts().unwrap();
+    assert_eq!((counts.steps_safe, counts.folds_given_up), (201, 0));
+    removed(&control, vec![(region, mapping)]);
+}
+
+/// A region with as many layers below as healing lets it have, and none to
+/// spare: with no memory to merge the safe steps, the freeze is refused, every
+/// layer and byte as it was; with memory, it merges them and goes on.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_freeze_by_healing_at_sixty_four_layers_answers_too_deep_and_changes_nothing() {
+    test_hooks();
+    const MOST: usize = 61;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-full-{}", std::process::id());
+    let (mut region, mapping) = mapped(&control, 64, &[], &name);
+    mapping.write(1, 0xd0);
+    let mut frozen = Vec::new();
+    while region.chain.under.len() + 1 < MOST {
+        region = freeze(&control, &region);
+        frozen.push(frozen_layer(&region));
+    }
+    let healing = &mapping.memory;
+    built(healing);
+    for byte in [0xd1, 0xd2] {
+        mapping.write(2, byte);
+        step(healing);
+    }
+    mapping.write(3, 0xd3);
+    let expected = bytes_of(&control, &region, 64);
+    let (before, many) = (healing.heal_counts().unwrap(), layers(&control));
+    assert_eq!(before.heal_layers, 3, "64 layers in all");
+    for given_up in 1..=2 {
+        std::fs::write(hook("fail_heal_alloc"), "1\n").unwrap();
+        assert_eq!(healing.heal_step().unwrap(), Err(HealFailure::TooDeep));
+        let counts = healing.heal_counts().unwrap();
+        assert_eq!(counts.folds_given_up, given_up);
+        assert_eq!((counts.step, counts.heal_layers), (before.step, 3));
+        assert_eq!(layers(&control), many);
+        assert_eq!(wrong_group(&name), None);
+    }
+    sees(&control, &region, &mapping, &expected, "refused");
+    for byte in 0..10 {
+        mapping.write(4, byte);
+        step(healing);
+        assert_eq!(heal_layers(healing), 3);
+        assert_eq!(wrong_group(&name), None);
+    }
+    assert_eq!(mapping.page(2)[100], 0xd2);
+    assert_eq!(mapping.page(3)[100], 0xd3);
+    healed(healing.heal_off());
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, &frozen);
 }

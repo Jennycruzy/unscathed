@@ -2,7 +2,7 @@
 //! its group, wherever it lies and whoever comes upon it, and one above the
 //! safe step is taken out.
 
-use super::steps::{goes_back, on, step, stops, two};
+use super::steps::{goes_back, has_what_was_written, on, step, stops, two, while_written};
 use super::*;
 
 /// A region over a base and a layer frozen before healing, healing, with one
@@ -905,4 +905,73 @@ fn the_patrol_goes_round_every_region_of_the_memory() {
     for region in &regions {
         control.remove(&region.name).unwrap().unwrap();
     }
+}
+
+/// Threads write on, one makes step after step safe, and pages of the safe step
+/// and of the parity are lost one after another, each healed before the next:
+/// every byte the threads read is the one they wrote last, and the parity is
+/// right at the end.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_machine_whose_safe_pages_are_lost_one_after_another_loses_no_write() {
+    test_hooks();
+    const REGION: u64 = 512;
+    const GROUPS: u64 = REGION / 8;
+    const HITS: u64 = 600;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-under-fire-{}", std::process::id());
+    let (region, mapping) = on(&control, REGION, &name);
+    let healing = &mapping.memory;
+    let written = while_written(&mapping, REGION, || {
+        let ended = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let stepping = scope.spawn(|| {
+                while !ended.load(Ordering::Relaxed) {
+                    step(healing);
+                }
+            });
+            let ending = Ending(&ended);
+            for at in 0..HITS {
+                let (by, place, index) = match at % 4 {
+                    0 => ("heal_hit", "parity", at * 7 % GROUPS),
+                    1 => ("heal_change", "parity", at * 7 % GROUPS),
+                    _ => ("heal_hit", "safe", at * 37 % REGION),
+                };
+                // Where the group's pages are all zeros together just now it
+                // has no parity page.
+                let said = std::fs::write(
+                    hook(by),
+                    format!(
+                        "{name} 0 {place} {index}
+"
+                    ),
+                );
+                if let Err(error) = said {
+                    assert_eq!(
+                        (error.raw_os_error(), place),
+                        (Some(libc::ENOENT), "parity")
+                    );
+                    continue;
+                }
+                healed(healing.heal_now());
+                // What nothing told of.
+                if at % 4 == 1 {
+                    healed(healing.heal_patrol(0, GROUPS));
+                }
+            }
+            drop(ending);
+            stepping.join().expect("every step is made safe");
+        });
+    });
+    let counts = healing.heal_counts().unwrap();
+    println!(
+        "virtax-try: {} pages and {} parity pages made again in {} steps, {} folds given up",
+        counts.rebuilt, counts.parity_made, counts.steps_safe, counts.folds_given_up
+    );
+    assert!(counts.rebuilt > 0 && counts.parity_made > 0);
+    assert_eq!(counts.stopped, 0);
+    assert_eq!(wrong_group(&name), None);
+    healed(healing.heal_off());
+    has_what_was_written(&mapping, REGION, &written);
+    removed(&control, vec![(region, mapping)]);
 }
