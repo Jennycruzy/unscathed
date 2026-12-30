@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use crate::up::{Next, ReadyWait, WRITING_STILL, Writing, writing_look, writing_said};
+use crate::up::{Next, ReadyWait, WRITING_STILL, Writing, unlooked, writing_look, writing_said};
 
 const GIB: u64 = 1 << 30;
 const QUIET: Duration = Duration::from_secs(120);
@@ -102,14 +102,48 @@ fn a_lock_held_with_no_more_written_is_given_up_on_naming_the_file_and_where_it_
     };
     assert!(matches!(silent.next(start, held), Next::Wait(_)));
     assert!(
-        matches!(silent.next(start + WRITING_STILL, held), Next::GiveUp(_)),
+        matches!(
+            silent.next(start + Duration::from_secs(119), held),
+            Next::Wait(_)
+        ),
+        "with no figure read, not given up on sooner than before the wait looked at the file"
+    );
+    assert_eq!(
+        silent.next(start + QUIET, held),
+        Next::GiveUp("worker 'worker-0' holds the lock on its put-away file /var/lib/virtax/away/memory, and no figure of its writing could be read on its host for 120 s: it is not waited for any longer (journalctl -u virtax-worker on its host says why)".to_owned()),
         "a lock held by what says nothing does not hold up forever"
+    );
+    let mut once = self::wait(start);
+    assert!(matches!(once.next(start, writing(3)), Next::Wait(_)));
+    assert!(
+        matches!(
+            once.next(start + Duration::from_secs(30), held),
+            Next::Wait(_)
+        ),
+        "a look that reads no figure is no move"
+    );
+    assert_eq!(
+        once.next(start + WRITING_STILL, held),
+        Next::GiveUp("worker 'worker-0' holds the lock on its put-away file /var/lib/virtax/away/memory and has written no more of it for 60 s, at 3 of 25 GiB: it is not waited for any longer (journalctl -u virtax-worker on its host says why)".to_owned()),
+        "once a figure was read, 60 s still as before, at the last figure read"
     );
 }
 
 /// What the host's look says, run by sh with stand-ins for sudo, flock, systemctl and journalctl: the file there or
 /// not, its lock `held` or free, and the worker's journal `journal`.
 fn looked(there: bool, held: bool, journal: &str) -> Writing {
+    writing_said(&look(there, held, journal, Stand::All))
+}
+
+/// Which of the host's commands the look finds.
+#[derive(Clone, Copy, PartialEq)]
+enum Stand {
+    All,
+    NoFlock,
+    SudoRefused,
+}
+
+fn look(there: bool, held: bool, journal: &str, stand: Stand) -> String {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).expect("bin");
@@ -119,12 +153,28 @@ fn looked(there: bool, held: bool, journal: &str) -> Writing {
     }
     crate::stubs::executable(
         &bin.join("sudo"),
-        "#!/bin/sh\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n",
+        match stand {
+            Stand::SudoRefused => "#!/bin/sh\nexit 1\n",
+            _ => "#!/bin/sh\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n",
+        },
     );
-    crate::stubs::executable(
-        &bin.join("flock"),
-        &format!("#!/bin/sh\nexit {}\n", u8::from(held)),
-    );
+    for tool in ["sed", "grep", "tail", "cat", "test", "true"] {
+        let found = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|dir| std::path::Path::new(dir).join(tool))
+            .find(|path| path.exists())
+            .expect("the tool");
+        crate::stubs::executable(
+            &bin.join(tool),
+            &format!("#!/bin/sh\nexec {} \"$@\"\n", found.display()),
+        );
+    }
+    if stand != Stand::NoFlock {
+        crate::stubs::executable(
+            &bin.join("flock"),
+            &format!("#!/bin/sh\nexit {}\n", u8::from(held)),
+        );
+    }
     crate::stubs::executable(&bin.join("systemctl"), "#!/bin/sh\necho 4242\n");
     let journal_file = dir.path().join("journal");
     std::fs::write(&journal_file, journal).expect("the journal");
@@ -135,10 +185,10 @@ fn looked(there: bool, held: bool, journal: &str) -> Writing {
             journal_file.display()
         ),
     );
-    let output = Command::new("sh")
+    let output = Command::new("/bin/sh")
         .arg("-c")
         .arg(writing_look(&file.display().to_string()))
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", bin.display().to_string())
         .output()
         .expect("sh runs");
     assert!(
@@ -146,7 +196,7 @@ fn looked(there: bool, held: bool, journal: &str) -> Writing {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    writing_said(&String::from_utf8_lossy(&output.stdout))
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 #[cfg_attr(
@@ -182,6 +232,13 @@ fn the_host_says_a_held_lock_and_the_figures_of_the_worker_s_last_line() {
         Writing::No,
         "no file: nothing writes it, and flock makes none"
     );
+    let no_flock = look(true, true, journal, Stand::NoFlock);
+    assert_eq!(unlooked(&no_flock), Some("the host has no flock(1)"));
+    assert_eq!(writing_said(&no_flock), Writing::No);
+    let refused = look(true, true, journal, Stand::SudoRefused);
+    assert_eq!(unlooked(&refused), Some("sudo -n is refused there"));
+    assert_eq!(writing_said(&refused), Writing::No);
+    assert_eq!(unlooked(&look(true, true, journal, Stand::All)), None);
 }
 
 /// Each wait of `up` for a worker it installed, a single node's among them, is this wait: none gives up on its own

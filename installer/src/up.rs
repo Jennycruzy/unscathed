@@ -3676,7 +3676,11 @@ pub(crate) enum Writing {
 pub(crate) fn writing_look(file: &str) -> String {
     format!(
         r#"file={file}
-if command -v flock >/dev/null 2>&1 && sudo -n test -f "$file" && ! sudo -n flock --nonblock --shared "$file" true 2>/dev/null; then
+if ! command -v flock >/dev/null 2>&1; then
+    echo "unlooked: the host has no flock(1)"
+elif ! sudo -n true 2>/dev/null; then
+    echo "unlooked: sudo -n is refused there"
+elif sudo -n test -f "$file" && ! sudo -n flock --nonblock --shared "$file" true 2>/dev/null; then
     pid=$(systemctl show -p MainPID --value virtax-worker.service 2>/dev/null)
     line=$(sudo -n journalctl _SYSTEMD_UNIT=virtax-worker.service "_PID=${{pid:-0}}" -o cat --no-pager 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'is being written once' | tail -n 1)
     written=$(printf '%s\n' "$line" | sed -n 's/.*[[:space:]]written=\([0-9][0-9]*\).*/\1/p')
@@ -3688,6 +3692,14 @@ fi
 "#,
         file = shell_quote(file)
     )
+}
+
+/// Why [`writing_look`] could not look at the file, where it says so: the wait is then the one of a worker that says
+/// nothing.
+pub(crate) fn unlooked(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("unlooked: "))
 }
 
 /// What [`writing_look`] printed.
@@ -3710,14 +3722,18 @@ pub(crate) fn writing_said(stdout: &str) -> Writing {
 
 /// The wait for a worker to be ready, as the looks at its put-away file go (worker:keep's `into`): a worker that says
 /// nothing is given up on `quiet` after the wait began, or after it was last seen writing; one that writes is waited
-/// for while its written figure moves, and given up on once it has stood still for `still`.
+/// for while its written figure moves, and given up on once it has stood still for `still`. While no figure has been
+/// read at all (journald keeps none, or sudo is refused journalctl), a held lock is given up on no sooner than `quiet`
+/// after the wait began, as before the wait looked at the file.
 pub(crate) struct ReadyWait {
     name: String,
     file: Option<String>,
     quiet: Duration,
     still: Duration,
+    began: Instant,
     since: Instant,
     written: Option<u64>,
+    size: Option<u64>,
     moved: Option<Instant>,
     said: Option<Instant>,
 }
@@ -3744,8 +3760,10 @@ impl ReadyWait {
             file: file.map(str::to_owned),
             quiet,
             still,
+            began: now,
             since: now,
             written: None,
+            size: None,
             moved: None,
             said: None,
         }
@@ -3766,15 +3784,24 @@ impl ReadyWait {
             Writing::Yes { written, size } => {
                 self.since = now;
                 let moved = *self.moved.get_or_insert(now);
-                if self.written != written {
+                self.size = size.or(self.size);
+                let file = self.file.as_deref().unwrap_or("its put-away file");
+                if written.is_some() && self.written != written {
                     self.written = written;
                     self.moved = Some(now);
+                } else if self.written.is_none() {
+                    if now.saturating_duration_since(self.began) >= self.quiet {
+                        return Next::GiveUp(format!(
+                            "worker '{name}' holds the lock on its put-away file {file}, and no figure of its writing could be read on its host for {} s: it is not waited for any longer (journalctl -u virtax-worker on its host says why)",
+                            self.quiet.as_secs()
+                        ));
+                    }
                 } else if now.saturating_duration_since(moved) >= self.still {
-                    let file = self.file.as_deref().unwrap_or("its put-away file");
                     return Next::GiveUp(format!(
                         "worker '{name}' holds the lock on its put-away file {file} and has written no more of it for {} s{}: it is not waited for any longer (journalctl -u virtax-worker on its host says why)",
                         self.still.as_secs(),
-                        figures(written, size).map_or_else(String::new, |at| format!(", at {at}"))
+                        figures(self.written, self.size)
+                            .map_or_else(String::new, |at| format!(", at {at}"))
                     ));
                 }
                 let due = self
@@ -3826,6 +3853,7 @@ async fn wait_for_worker_ready(
     );
     let mut looked: Option<Instant> = None;
     let mut writing = Writing::No;
+    let mut unlooked_said = false;
     loop {
         if session.worker_ready_now(&node.name).await? {
             return Ok(());
@@ -3836,7 +3864,17 @@ async fn wait_for_worker_ready(
         {
             looked = Some(now);
             writing = match ssh::run(&node.ssh, &writing_look(file)).await {
-                Ok(output) => writing_said(&output.stdout),
+                Ok(output) => {
+                    if let Some(why) = unlooked(&output.stdout)
+                        && !std::mem::replace(&mut unlooked_said, true)
+                    {
+                        println!(
+                            "  worker '{}': whether it writes its put-away file cannot be looked at ({why}): it is waited for as one that says nothing",
+                            node.name
+                        );
+                    }
+                    writing_said(&output.stdout)
+                }
                 Err(_) => Writing::No,
             };
         }
