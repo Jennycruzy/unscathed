@@ -3,12 +3,14 @@ mod channel;
 pub mod ending;
 mod inflight;
 mod mapped;
+pub mod pending;
 mod queue;
 mod request;
 mod room;
 pub use room::reserve;
 #[cfg(feature = "testing")]
 pub use room::reserve_for_tests;
+mod taking;
 #[cfg(test)]
 mod tests;
 mod workers;
@@ -40,8 +42,10 @@ use workers::Workers;
 
 pub use channel::Channel;
 pub use mapped::{Landing, Mapped};
+pub use pending::Pending;
 use room::Gate;
 pub use room::{BUDGET, FileSystem, Free, Room, ShortHere, Watcher};
+pub use taking::{MOST, Stood, Taking};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -62,6 +66,11 @@ pub trait Block: Send + Sync + 'static {
     /// How much the disk has written that is not in the pool yet.
     fn unpushed(&self) -> u64 {
         0
+    }
+    /// What says whether the disk's rings may be taken from: none for a disk
+    /// whose rings always may.
+    fn taking(&self) -> Option<&Arc<Taking>> {
+        None
     }
 }
 

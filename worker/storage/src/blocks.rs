@@ -94,6 +94,8 @@ struct Attachment {
     /// names: a new one at every Attach, also by a vmm that has the volume.
     number: u64,
     ending: Arc<Ending>,
+    /// What the volume is served through.
+    kept: Arc<vhost::Pending<Disk>>,
     thread: Option<JoinHandle<()>>,
     watcher: Option<tokio::task::AbortHandle>,
 }
@@ -171,9 +173,70 @@ struct Inner {
     /// its attachment only if none came since it began, so that no vmm is
     /// served a volume let go of while its attach was under way.
     let_gos: Mutex<HashMap<VolumeName, u64>>,
+    /// What keeps a volume's writes pending, for the vmm that asked for it:
+    /// there for as long as that process runs, whatever becomes of its link,
+    /// so that a link that breaks loses none of them. Changed only with
+    /// `attached` held.
+    pending: Mutex<HashMap<VolumeName, Pended>>,
+}
+
+/// A volume whose writes are kept pending.
+struct Pended {
+    pid: Pid,
+    /// What the vmm's orders name it by.
+    number: u64,
+    kept: Arc<vhost::Pending<Disk>>,
+    /// Set as it is forgotten: a commit that waits in the disk waits no more.
+    ended: Arc<AtomicBool>,
+    /// The vmm's own process, as an attachment has it.
+    process: OwnedFd,
+    watcher: tokio::task::AbortHandle,
+}
+
+impl Drop for Pended {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::Release);
+        self.watcher.abort();
+    }
 }
 
 impl Inner {
+    /// Forgets what is pending of `volume`, for `why`.
+    fn forget(&self, volume: &VolumeName, why: &str) {
+        let Some(pended) = locked(&self.pending).remove(volume) else {
+            return;
+        };
+        let stands = pended.kept.stands();
+        tracing::info!(%volume, pid = %pended.pid, committed = stands.committed, writes = stands.entries, bytes = stands.bytes, "{why}: its pending writes are forgotten");
+    }
+
+    /// What `volume` is served to `pid` through: what keeps its writes
+    /// pending, if this vmm had them kept, and what could otherwise.
+    fn kept_for(
+        &self,
+        volume: &VolumeName,
+        pid: Pid,
+        disk: &Arc<Disk>,
+    ) -> Arc<vhost::Pending<Disk>> {
+        let _attached = locked(&self.attached);
+        let same = locked(&self.pending)
+            .get(volume)
+            .filter(|pended| {
+                pended.pid == pid
+                    && alive(&pended.process)
+                    && Arc::ptr_eq(pended.kept.block(), disk)
+            })
+            .map(|pended| pended.kept.clone());
+        same.unwrap_or_else(|| {
+            self.forget(volume, "the volume is attached anew");
+            Arc::new(vhost::Pending::new(
+                disk.clone(),
+                self.landing_of(volume),
+                vhost::MOST,
+            ))
+        })
+    }
+
     /// How many times `volume` was let go of here so far.
     fn let_gos(&self, volume: &VolumeName) -> u64 {
         locked(&self.let_gos).get(volume).copied().unwrap_or(0)
@@ -230,6 +293,16 @@ enum Refused {
         volume: VolumeName,
         machine: MachineId,
     },
+    #[error("nothing keeps its writes pending under the number {0}")]
+    NotPending(u64),
+    #[error(transparent)]
+    Kept(vhost::pending::Refused),
+}
+
+impl From<vhost::pending::Refused> for Refused {
+    fn from(refused: vhost::pending::Refused) -> Self {
+        Self::Kept(refused)
+    }
 }
 
 impl From<Cause> for Refused {
@@ -275,6 +348,45 @@ impl Refused {
                 self,
                 "virtax.storage.UnknownCaller",
                 &crate::UnknownCaller {},
+            ),
+            Self::NotPending(_) | Self::Kept(vhost::pending::Refused::NotKept) => {
+                virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
+                    self,
+                    "virtax.storage.NotPending",
+                    &crate::NotPending { volume },
+                )
+            }
+            Self::Kept(vhost::pending::Refused::Damaged { step, entry }) => {
+                virtax_program::failure(
+                    tonic::Code::DataLoss,
+                    self,
+                    "virtax.storage.WriteDamaged",
+                    &crate::WriteDamaged {
+                        volume,
+                        step: *step,
+                        write: *entry,
+                    },
+                )
+            }
+            Self::Kept(
+                refused @ (vhost::pending::Refused::Moving { .. }
+                | vhost::pending::Refused::UnderWay
+                | vhost::pending::Refused::NotWritten { .. }),
+            ) => {
+                tracing::warn!(%volume, %refused, "an order about a volume's pending writes is not done yet");
+                virtax_program::failure(
+                    tonic::Code::Unavailable,
+                    self,
+                    "virtax.storage.CannotServe",
+                    &crate::CannotServe { volume },
+                )
+            }
+            Self::Kept(_) => virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                self,
+                "virtax.storage.OutOfStep",
+                &crate::OutOfStep { volume },
             ),
         }
     }
@@ -351,15 +463,17 @@ impl Blocks {
                 changing: tokio::sync::Mutex::new(()),
                 sockets: Mutex::new(HashMap::new()),
                 let_gos: Mutex::new(HashMap::new()),
+                pending: Mutex::new(HashMap::new()),
             }),
         }
     }
 
     pub fn stop(&self) {
-        let all: Vec<Attachment> = locked(&self.inner.attached)
-            .drain()
-            .map(|(_, a)| a)
-            .collect();
+        let all: Vec<Attachment> = {
+            let mut attached = locked(&self.inner.attached);
+            locked(&self.inner.pending).clear();
+            attached.drain().map(|(_, a)| a).collect()
+        };
         // Every attachment is told to end first, then all are waited for
         // within one bound, so however many are stuck the stop waits once.
         for attachment in &all {
@@ -385,6 +499,7 @@ impl Blocks {
             *locked(&self.inner.let_gos)
                 .entry(volume.clone())
                 .or_default() += 1;
+            self.inner.forget(volume, "the volume is let go of");
             attached.remove(volume)
         };
         if let Some(attachment) = attachment {
@@ -505,13 +620,14 @@ impl Blocks {
             mapped: Arc::new(vhost::Mapped::of_volume(self.inner.landing_of(&volume))),
         });
         let held = disk.held();
+        let through = self.inner.kept_for(&volume, pid, &disk);
         let serving = Serving {
             inner: self.inner.clone(),
             volume: volume.clone(),
             block,
             pid,
             generation,
-            disk,
+            disk: through.clone(),
             listener,
             path,
             ending: ending.clone(),
@@ -528,6 +644,7 @@ impl Blocks {
             generation,
             number: generation + 1,
             ending,
+            kept: through,
             thread: Some(thread),
             watcher: Some(watcher),
         };
@@ -582,6 +699,105 @@ impl Blocks {
         }
         Ok(false)
     }
+
+    /// Has the writes of `volume`, which the vmm `pid` has attached, kept
+    /// pending, its disk being at `step` now: the number what keeps them goes
+    /// by, and the last step committed. Where they are kept for it already,
+    /// that is answered, whatever `step` says.
+    async fn pend(&self, pid: Pid, volume: &VolumeName, step: u64) -> Result<(u64, u64), Refused> {
+        let _changing = self.inner.changing.lock().await;
+        let kept = locked(&self.inner.attached)
+            .get(volume)
+            .filter(|attachment| attachment.pid == pid)
+            .map(|attachment| attachment.kept.clone())
+            .ok_or(Refused::NoSuchVolume)?;
+        let keeping = kept.clone();
+        blocking(move || keeping.keep(step)).await?;
+        let process = pidfd(pid).map_err(io)?;
+        let watched = process.try_clone().map_err(io)?;
+        let attached = locked(&self.inner.attached);
+        let mut pending = locked(&self.inner.pending);
+        let committed = kept.stands().committed;
+        if let Some(pended) = pending.get(volume)
+            && Arc::ptr_eq(&pended.kept, &kept)
+        {
+            return Ok((pended.number, committed));
+        }
+        // Let go of while its rings came to stand still.
+        if !attached
+            .get(volume)
+            .is_some_and(|attachment| Arc::ptr_eq(&attachment.kept, &kept))
+        {
+            return Err(Refused::NoSuchVolume);
+        }
+        let number = self.inner.generations.fetch_add(1, Ordering::Relaxed) + 1;
+        let watcher = watch_pended(self.inner.clone(), volume.clone(), number, watched);
+        pending.insert(
+            volume.clone(),
+            Pended {
+                pid,
+                number,
+                kept,
+                ended: Arc::default(),
+                process,
+                watcher,
+            },
+        );
+        tracing::info!(%volume, %pid, pending = number, step, "the volume's writes are kept pending");
+        Ok((number, committed))
+    }
+
+    /// Has the writes of `volume` go straight to its disk again.
+    async fn pend_no_more(&self, pid: Pid, volume: &VolumeName) -> Result<u64, Refused> {
+        let _changing = self.inner.changing.lock().await;
+        let Some((number, kept)) = locked(&self.inner.pending)
+            .get(volume)
+            .filter(|pended| pended.pid == pid)
+            .map(|pended| (pended.number, pended.kept.clone()))
+        else {
+            return Ok(0);
+        };
+        let stopping = kept.clone();
+        blocking(move || stopping.stop_keeping()).await?;
+        let _attached = locked(&self.inner.attached);
+        let mut pending = locked(&self.inner.pending);
+        if pending
+            .get(volume)
+            .is_some_and(|pended| pended.number == number)
+        {
+            pending.remove(volume);
+        }
+        Ok(kept.stands().committed)
+    }
+
+    /// Carries out `order` on what keeps the writes of `volume` pending for
+    /// the vmm `pid` under the number `number`, off the runtime's threads.
+    async fn pended<T: Send + 'static>(
+        &self,
+        pid: Pid,
+        volume: &VolumeName,
+        number: u64,
+        order: impl FnOnce(&vhost::Pending<Disk>) -> Result<T, vhost::pending::Refused> + Send + 'static,
+    ) -> Result<T, Refused> {
+        let (kept, ended) = locked(&self.inner.pending)
+            .get(volume)
+            .filter(|pended| pended.pid == pid && pended.number == number)
+            .map(|pended| (pended.kept.clone(), pended.ended.clone()))
+            .ok_or(Refused::NotPending(number))?;
+        blocking(move || {
+            let _serving = crate::engine::serving::Serving::begin(ended);
+            order(&kept)
+        })
+        .await
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    order: impl FnOnce() -> Result<T, vhost::pending::Refused> + Send + 'static,
+) -> Result<T, Refused> {
+    Ok(tokio::task::spawn_blocking(order)
+        .await
+        .map_err(|_| Cause::Stopping)??)
 }
 
 /// Where this storage server's attachment numbers begin: the time in
@@ -594,6 +810,49 @@ fn started_numbering() -> u64 {
         })
 }
 
+/// Forgets what is pending under `number` once the process that had it kept
+/// has ended.
+fn watch_pended(
+    inner: Arc<Inner>,
+    volume: VolumeName,
+    number: u64,
+    process: OwnedFd,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        if !ended(process).await {
+            return;
+        }
+        let _attached = locked(&inner.attached);
+        let is_it = locked(&inner.pending)
+            .get(&volume)
+            .is_some_and(|pended| pended.number == number);
+        if is_it {
+            inner.forget(&volume, "the vmm is gone");
+        }
+    })
+    .abort_handle()
+}
+
+/// Waits until the process of the pidfd `process` has ended: false when that
+/// cannot be told.
+async fn ended(process: OwnedFd) -> bool {
+    // SAFETY: the pidfd is owned by the AsyncFd alone and is neither replaced nor closed while
+    // it is registered.
+    match unsafe { AsyncFd::register(process) } {
+        Ok(process) => {
+            if let Err(error) = process.readable().await {
+                tracing::warn!(%error, "cannot watch a vmm");
+                return false;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot watch a vmm");
+            return false;
+        }
+    }
+    true
+}
+
 fn watch(
     inner: Arc<Inner>,
     volume: VolumeName,
@@ -601,19 +860,8 @@ fn watch(
     process: OwnedFd,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
-        // SAFETY: the pidfd is owned by the AsyncFd alone and is neither replaced nor closed while
-        // it is registered.
-        match unsafe { AsyncFd::register(process) } {
-            Ok(process) => {
-                if let Err(error) = process.readable().await {
-                    tracing::warn!(%error, "cannot watch a vmm");
-                    return;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "cannot watch a vmm");
-                return;
-            }
+        if !ended(process).await {
+            return;
         }
         if let Some(attachment) = inner.release(&volume, generation) {
             tracing::info!(%volume, pid = %attachment.pid, "the vmm is gone; the volume is let go");
@@ -632,7 +880,7 @@ struct Serving {
     block: BlockName,
     pid: Pid,
     generation: u64,
-    disk: Arc<Disk>,
+    disk: Arc<vhost::Pending<Disk>>,
     listener: UnixListener,
     path: PathBuf,
     ending: Arc<Ending>,
@@ -836,6 +1084,100 @@ impl crate::storage_server::Storage for Blocks {
             detached: volume.into(),
             superseded,
         }))
+    }
+
+    async fn pend(
+        &self,
+        request: Request<crate::PendRequest>,
+    ) -> Result<Response<crate::PendAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let (on, step) = (request.get_ref().on, request.get_ref().step);
+        let pended = async {
+            let pid = peer(&request)?;
+            match on {
+                true => Blocks::pend(self, pid, &volume, step).await,
+                false => Ok((0, self.pend_no_more(pid, &volume).await?)),
+            }
+        }
+        .await;
+        let (pending, committed) = pended.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::PendAnswer { pending, committed }))
+    }
+
+    async fn cut(
+        &self,
+        request: Request<crate::CutRequest>,
+    ) -> Result<Response<crate::CutAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let (number, step) = (request.get_ref().pending, request.get_ref().step);
+        let cut = async {
+            let pid = peer(&request)?;
+            self.pended(pid, &volume, number, move |kept| {
+                Ok((kept.cut(step)?, kept.stands()))
+            })
+            .await
+        }
+        .await;
+        let (rings, stands) = cut.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::CutAnswer {
+            rings: rings
+                .into_iter()
+                .map(|stood| crate::RingStands {
+                    ring: u32::try_from(stood.ring).unwrap_or(u32::MAX),
+                    next: u32::from(stood.next),
+                })
+                .collect(),
+            writes: stands.entries as u64,
+            bytes: stands.bytes,
+            waits: stands.waits,
+        }))
+    }
+
+    async fn go(
+        &self,
+        request: Request<crate::GoRequest>,
+    ) -> Result<Response<crate::GoAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let number = request.get_ref().pending;
+        let gone = async {
+            let pid = peer(&request)?;
+            self.pended(pid, &volume, number, |kept| kept.go()).await
+        }
+        .await;
+        gone.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::GoAnswer {}))
+    }
+
+    async fn commit(
+        &self,
+        request: Request<crate::CommitRequest>,
+    ) -> Result<Response<crate::CommitAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let (number, step) = (request.get_ref().pending, request.get_ref().step);
+        let committed = async {
+            let pid = peer(&request)?;
+            self.pended(pid, &volume, number, move |kept| kept.commit(step))
+                .await
+        }
+        .await;
+        committed.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::CommitAnswer {}))
+    }
+
+    async fn abandon(
+        &self,
+        request: Request<crate::AbandonRequest>,
+    ) -> Result<Response<crate::AbandonAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let (number, after) = (request.get_ref().pending, request.get_ref().after);
+        let abandoned = async {
+            let pid = peer(&request)?;
+            self.pended(pid, &volume, number, move |kept| kept.abandon(after))
+                .await
+        }
+        .await;
+        abandoned.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::AbandonAnswer {}))
     }
 }
 

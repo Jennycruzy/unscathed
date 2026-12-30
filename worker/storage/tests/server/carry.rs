@@ -453,6 +453,7 @@ async fn helper_server_to_kill() {
         let point = match point {
             "written" => virtax_storage::vhost_ending::Point::Written,
             "answered" => virtax_storage::vhost_ending::Point::Answered,
+            "committing" => virtax_storage::vhost_ending::Point::Committing,
             other => panic!("no point {other}"),
         };
         virtax_storage::vhost_ending::kill_at(point, nth.parse().expect("a count"));
@@ -472,16 +473,14 @@ async fn helper_server_to_kill() {
     tokio::time::sleep(Duration::from_secs(3600)).await;
 }
 
-/// A storage server killed (not stopped) while a machine's writes are in
-/// flight, a new one started over the same local store: the machine's vmm
-/// carries on from the ring's used index, so that what was taken and not
-/// answered is taken again. Every write is answered once, and the disk
-/// holds every one exactly as written.
-async fn killed_once(kill: Option<(&'static str, u32)>) -> usize {
-    // This test is of the kill, not of the room: writes go on.
-    virtax_storage::reserve_for_tests(ROOM_KEPT);
-    let directory = tempfile::tempdir().expect("a directory");
-    let local = directory.path().join("local");
+/// Runs [`helper_server_to_kill`] over `directory`, where its local store is
+/// made, to kill itself at `kill` if it is given: its process, where vmms ask
+/// it for volumes, and where its worker talks to it.
+fn server_to_kill(
+    directory: &Path,
+    kill: Option<(&'static str, u32)>,
+) -> (std::process::Child, PathBuf, PathBuf) {
+    let local = directory.join("local");
     std::fs::create_dir_all(&local).expect("the fixture works");
     std::fs::write(
         local.join("store"),
@@ -489,7 +488,7 @@ async fn killed_once(kill: Option<(&'static str, u32)>) -> usize {
     )
     .expect("the fixture works");
     let mut helper = helper("carry::helper_server_to_kill");
-    helper.arg("--nocapture").env(KILLED, directory.path());
+    helper.arg("--nocapture").env(KILLED, directory);
     if let Some((point, nth)) = kill {
         helper.env(KILL_AT, format!("{point}:{nth}"));
     }
@@ -515,7 +514,20 @@ async fn killed_once(kill: Option<(&'static str, u32)>) -> usize {
             }
         }
     }
-    let (blocks, link) = (blocks.expect("blocks"), link.expect("link"));
+    (child, blocks.expect("blocks"), link.expect("link"))
+}
+
+/// A storage server killed (not stopped) while a machine's writes are in
+/// flight, a new one started over the same local store: the machine's vmm
+/// carries on from the ring's used index, so that what was taken and not
+/// answered is taken again. Every write is answered once, and the disk
+/// holds every one exactly as written.
+async fn killed_once(kill: Option<(&'static str, u32)>) -> usize {
+    // This test is of the kill, not of the room: writes go on.
+    virtax_storage::reserve_for_tests(ROOM_KEPT);
+    let directory = tempfile::tempdir().expect("a directory");
+    let local = directory.path().join("local");
+    let (mut child, blocks, link) = server_to_kill(directory.path(), kill);
     let worker = FakeWorker::open(&link).await;
     let cluster = worker.cluster.clone();
     let answering = tokio::spawn(answer_everything(worker, 256 << 20));
@@ -660,3 +672,6 @@ async fn a_server_killed_under_writes_loses_none_of_them() {
         "the servers were killed with writes in flight"
     );
 }
+
+#[path = "pending.rs"]
+mod pending;

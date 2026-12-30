@@ -12,7 +12,89 @@ service Storage {
   // What this storage server serves and follows now: read only, for a
   // worker that is being emptied before a rollout.
   rpc Serving(ServingRequest) returns (ServingAnswer);
+  // The five orders about a volume's pending writes, each from the vmm that
+  // has it. The writes are kept in this storage server's memory, in the
+  // order they came, until their step is committed to the disk or given up.
+  // Each may be sent again when its answer was lost.
+  //
+  // Has the volume's writes kept pending from here on, or no longer. After
+  // it nothing is taken from the volume's rings until a Go.
+  rpc Pend(PendRequest) returns (PendAnswer);
+  // Ends a step: what was taken is answered, and nothing is taken until a Go.
+  rpc Cut(CutRequest) returns (CutAnswer);
+  // Has the volume's rings taken from again.
+  rpc Go(GoRequest) returns (GoAnswer);
+  // Writes the steps up to one to the disk, and flushes it.
+  rpc Commit(CommitRequest) returns (CommitAnswer);
+  // Forgets the writes since a step. Nothing is taken until a Go.
+  rpc Abandon(AbandonRequest) returns (AbandonAnswer);
 }
+
+message PendRequest {
+  string volume = 1;
+  // Whether the writes are to be kept pending. No longer keeping them is
+  // refused while any is pending.
+  bool on = 2;
+  // The step the volume's disk is at now: the last one committed.
+  uint64 step = 3;
+}
+
+message PendAnswer {
+  // The number of what keeps the volume's writes, which the other orders
+  // name: the same for as long as that is there, whatever becomes of the
+  // vmm's link, and never one given before. 0 once they are not kept.
+  uint64 pending = 1;
+  // The last step committed, as what keeps the writes has it.
+  uint64 committed = 2;
+}
+
+message CutRequest {
+  string volume = 1;
+  uint64 pending = 2;
+  // Greater than any cut before, but for a cut asked for again.
+  uint64 step = 3;
+}
+
+message CutAnswer {
+  // Where each ring stands that is served now: every request before it is
+  // answered.
+  repeated RingStands rings = 1;
+  // What is pending, in all.
+  uint64 writes = 2;
+  uint64 bytes = 3;
+  // How many times a ring was left alone for want of room, so far.
+  uint64 waits = 4;
+}
+
+message RingStands {
+  uint32 ring = 1;
+  // The ring's next available index.
+  uint32 next = 2;
+}
+
+message GoRequest {
+  string volume = 1;
+  uint64 pending = 2;
+}
+
+message GoAnswer {}
+
+message CommitRequest {
+  string volume = 1;
+  uint64 pending = 2;
+  uint64 step = 3;
+}
+
+message CommitAnswer {}
+
+message AbandonRequest {
+  string volume = 1;
+  uint64 pending = 2;
+  // The step whose writes are the last to stay.
+  uint64 after = 3;
+}
+
+message AbandonAnswer {}
 
 message ServingRequest {}
 
@@ -96,6 +178,25 @@ message UnknownCaller {}
 message VolumeAttached {
   string volume = 1;
   string machine = 2;
+}
+
+// What kept the volume's writes pending is not here: this storage server was
+// started since, or the volume was let go of. Every write it kept is gone.
+message NotPending {
+  string volume = 1;
+}
+
+// A pending write is not what the machine wrote: nothing of its step was
+// written to the disk, nor will be.
+message WriteDamaged {
+  string volume = 1;
+  uint64 step = 2;
+  uint64 write = 3;
+}
+
+// The order does not fit the steps as they stand.
+message OutOfStep {
+  string volume = 1;
 }
 
 message AskVolume {

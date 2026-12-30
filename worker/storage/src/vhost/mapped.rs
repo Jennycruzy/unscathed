@@ -235,7 +235,7 @@ fn replace(memory: &GuestMemoryMmap) {
 pub(super) struct Landed<'a>(&'a Landing);
 
 impl<'a> Landed<'a> {
-    fn begin(landing: &'a Landing) -> Self {
+    pub(super) fn begin(landing: &'a Landing) -> Self {
         landing.begin();
         Self(landing)
     }

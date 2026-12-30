@@ -924,6 +924,9 @@ fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at
 #[path = "broken.rs"]
 mod broken;
 
+#[path = "taking_tests.rs"]
+mod taking;
+
 /// A write kicked as the vmm takes the ring's base for a save, while the
 /// worker's disk is short of room: taken after the gate was forced, it is
 /// sent all the same once the queue stops taking, so the base is answered,

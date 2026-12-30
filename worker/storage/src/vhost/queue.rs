@@ -11,6 +11,7 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use super::inflight::Tracked;
 use super::request::{self, Asked, ID_BYTES, Order};
 use super::room::{Gate, Waiting};
+use super::taking::{Next, Ring, Room};
 use super::workers::Workers;
 use super::{Block, CHAIN_MOST};
 
@@ -142,11 +143,29 @@ type Taken = Vec<(u16, Vec<Descriptor>)>;
 /// still off, so that what it took is carried out before the next pass,
 /// whatever the guest goes on writing.
 fn pass(queue: &mut Queue, memory: &GuestMemoryMmap) -> Result<(Taken, bool), Broken> {
+    pass_while(queue, memory, |_| true)
+}
+
+/// A [`pass`] that asks `may` before each request it would take, with the one
+/// it took before, and ends when it answers no.
+fn pass_while(
+    queue: &mut Queue,
+    memory: &GuestMemoryMmap,
+    mut may: impl FnMut(Option<&[Descriptor]>) -> bool,
+) -> Result<(Taken, bool), Broken> {
     reachable(queue, memory)?;
     let size = queue.size();
     queue.disable_notification(memory)?;
-    let mut taken = Vec::new();
-    while taken.len() < usize::from(size) {
+    let mut taken: Taken = Vec::new();
+    loop {
+        let may_go_on = may(taken.last().map(|(_, descriptors)| descriptors.as_slice()));
+        if taken.len() >= usize::from(size) {
+            return Ok((taken, true));
+        }
+        if !may_go_on {
+            let more = queue.enable_notification(memory)?;
+            return Ok((taken, more));
+        }
         let Some(chain) = queue.pop_descriptor_chain(memory) else {
             let more = queue.enable_notification(memory)?;
             return Ok((taken, more));
@@ -163,7 +182,6 @@ fn pass(queue: &mut Queue, memory: &GuestMemoryMmap) -> Result<(Taken, bool), Br
         #[cfg(test)]
         tests::popped();
     }
-    Ok((taken, true))
 }
 
 /// Whether the ring the guest wrote is one a queue can take from: no more
@@ -230,6 +248,7 @@ impl<B: Block> Shared<B> {
         head: u16,
         descriptors: Vec<Descriptor>,
         asked: Asked,
+        room: Option<Room>,
         done: Option<Box<dyn FnOnce() + Send>>,
     ) {
         let shared = self.clone();
@@ -250,6 +269,7 @@ impl<B: Block> Shared<B> {
             #[cfg(feature = "testing")]
             super::ending::reached(super::ending::Point::Written);
             drop(serving_for);
+            drop(room);
             match answer.given_up {
                 true => shared.settle_one(),
                 false => shared.answer(head, answer.written),
@@ -260,22 +280,36 @@ impl<B: Block> Shared<B> {
         });
     }
 
-    fn take(self: &Arc<Self>) -> Result<bool, Broken> {
+    /// Takes what waits in the ring, while its volume's [`super::Taking`] has
+    /// room for it, and has it carried out: whether more may wait.
+    fn take(self: &Arc<Self>, ring: Option<&Ring>) -> Result<bool, Broken> {
         let memory = self.serving.memory.as_ref();
-        let (taken, more) = pass(&mut locked(&self.queue), memory)?;
+        let mut rooms = Vec::new();
+        let (taken, more) = {
+            let mut queue = locked(&self.queue);
+            match ring.filter(|ring| ring.asks()) {
+                None => pass(&mut queue, memory)?,
+                Some(ring) => pass_while(&mut queue, memory, |last| {
+                    if let Some(last) = last {
+                        rooms.push(ring.took(request::most_written(last)));
+                    }
+                    ring.may_take()
+                })?,
+            }
+        };
         if let Some(tracked) = &self.tracked {
             for (head, _) in &taken {
                 tracked.taken(*head, self.counter.fetch_add(1, Ordering::Relaxed));
             }
         }
-        self.dispatch(taken);
+        self.dispatch(taken, rooms);
         Ok(more)
     }
 
     /// Takes again what the vmm's region marks in flight, in the order it was
     /// first taken, before anything new: marked still, it is carried out as
     /// when it was taken.
-    fn take_again(self: &Arc<Self>, heads: &[u16]) {
+    fn take_again(self: &Arc<Self>, heads: &[u16], ring: Option<&Ring>) {
         let memory = self.serving.memory.as_ref();
         let (table, size) = {
             let queue = locked(&self.queue);
@@ -295,16 +329,23 @@ impl<B: Block> Shared<B> {
                 }
             }
         }
-        self.dispatch(again);
+        let rooms = again
+            .iter()
+            .filter_map(|(_, descriptors)| Some(ring?.took(request::most_written(descriptors))))
+            .collect();
+        self.dispatch(again, rooms);
     }
 
-    fn dispatch(self: &Arc<Self>, taken: Vec<(u16, Vec<Descriptor>)>) {
+    /// Has what was taken carried out, each request with its room among what
+    /// is pending: none for those `rooms` is short of.
+    fn dispatch(self: &Arc<Self>, taken: Taken, rooms: Vec<Option<Room>>) {
         let memory = self.serving.memory.as_ref();
         *locked(&self.in_flight) += taken.len();
-        for (head, descriptors) in taken {
+        let rooms = rooms.into_iter().chain(std::iter::repeat_with(|| None));
+        for ((head, descriptors), room) in taken.into_iter().zip(rooms) {
             let asked = request::asked(memory, &descriptors);
             match asked.order() {
-                Order::Goes => self.carry_out(head, descriptors, asked, None),
+                Order::Goes => self.carry_out(head, descriptors, asked, room, None),
                 Order::Changes { flush } => {
                     let waiting = Box::new(Held {
                         shared: self.clone(),
@@ -312,6 +353,7 @@ impl<B: Block> Shared<B> {
                         descriptors,
                         asked,
                         flush,
+                        room,
                     });
                     if let Some(now) = self.serving.gate.admit(waiting) {
                         now.go(Box::new(|| {}));
@@ -338,6 +380,7 @@ struct Held<B> {
     descriptors: Vec<Descriptor>,
     asked: Asked,
     flush: bool,
+    room: Option<Room>,
 }
 
 impl<B: Block> Waiting for Held<B> {
@@ -351,9 +394,10 @@ impl<B: Block> Waiting for Held<B> {
             head,
             descriptors,
             asked,
+            room,
             ..
         } = *self;
-        shared.carry_out(head, descriptors, asked, Some(done));
+        shared.carry_out(head, descriptors, asked, room, Some(done));
     }
 
     fn drop_unanswered(self: Box<Self>) {
@@ -384,6 +428,10 @@ impl Running {
             }) => (Some(tracked), again, counter),
             None => (None, Vec::new(), 1),
         };
+        let ring = match serving.disk.taking() {
+            Some(taking) => Some(taking.ring(index)?),
+            None => None,
+        };
         let shared = Arc::new(Shared {
             index,
             serving,
@@ -397,10 +445,7 @@ impl Running {
         let stopping = stop.try_clone()?;
         let thread = std::thread::Builder::new()
             .name(format!("virtax-blk-q{index}"))
-            .spawn(move || {
-                shared.take_again(&again);
-                run(&shared, &kick, &stopping)
-            })?;
+            .spawn(move || run(&shared, &kick, &stopping, again, ring.as_ref()))?;
         Ok(Self { stop, thread })
     }
 
@@ -419,18 +464,45 @@ impl Running {
 /// until it is stopped. A queue found broken is said to be once and takes
 /// nothing more: whatever the guest writes or kicks, it waits to be stopped
 /// and set up again, as a device reset does.
-fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16 {
+///
+/// A `ring` whose volume's writes may be kept pending is asked before each
+/// pass, and while it may not be taken from the queue waits here for the
+/// kick, the stop or the ring's wake alike: nothing holds up a stop. `again`
+/// are the requests to take before any other.
+fn run<B: Block>(
+    shared: &Arc<Shared<B>>,
+    kick: &EventFd,
+    stop: &EventFd,
+    again: Vec<u16>,
+    ring: Option<&Ring>,
+) -> u16 {
+    let mut again = Some(again);
     let mut ready = true;
     let mut broken = false;
     loop {
-        while ready && !broken {
-            match shared.take() {
-                Ok(more) => ready = more,
-                Err(error) => {
-                    tracing::error!(queue = shared.index, %error, "the queue is broken; it takes no more requests until the device is set up again");
-                    broken = true;
+        match ring.map_or(Next::Take, |ring| ring.next(ready && !broken)) {
+            Next::Take if ready && !broken => {
+                if let Some(again) = again.take() {
+                    shared.take_again(&again, ring);
                 }
+                match shared.take(ring) {
+                    Ok(more) => ready = more,
+                    Err(error) => {
+                        tracing::error!(queue = shared.index, %error, "the queue is broken; it takes no more requests until the device is set up again");
+                        broken = true;
+                    }
+                }
+                continue;
             }
+            Next::Stand => {
+                shared.serving.gate.force();
+                shared.settle();
+                if let Some(ring) = ring {
+                    ring.stands_at(locked(&shared.queue).next_avail());
+                }
+                continue;
+            }
+            Next::Take | Next::Wait => {}
         }
         let mut polled = [
             libc::pollfd {
@@ -443,9 +515,15 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                // One the kernel passes over, for a ring nothing wakes.
+                fd: ring.map_or(-1, |ring| ring.wake().as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: polled is an array of two pollfd that outlives the call.
-        let polling = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
+        // SAFETY: polled is an array of three pollfd that outlives the call.
+        let polling = unsafe { libc::poll(polled.as_mut_ptr(), 3, -1) };
         if polling < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -458,6 +536,12 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
         }
         if polled[0].revents != 0 {
             let _ = kick.read();
+            ready = true;
+        }
+        if polled[2].revents != 0
+            && let Some(ring) = ring
+        {
+            let _ = ring.wake().read();
             ready = true;
         }
     }

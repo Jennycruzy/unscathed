@@ -11,6 +11,8 @@ pub enum Point {
     Written = 1,
     /// The answer is in the used ring; the region's mark is not cleared.
     Answered = 2,
+    /// A pending write is on the disk; the rest of its step is not.
+    Committing = 3,
 }
 
 static AT: AtomicU8 = AtomicU8::new(0);

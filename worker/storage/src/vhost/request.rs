@@ -172,6 +172,16 @@ pub fn asked(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Asked {
 
 /// Serves a request as `asked` says, the header read when it was taken: the
 /// header is not read again.
+/// The most bytes the request of `descriptors` can have the disk write.
+pub fn most_written(descriptors: &[Descriptor]) -> u64 {
+    descriptors
+        .iter()
+        .filter(|descriptor| !descriptor.is_write_only())
+        .map(|descriptor| u64::from(descriptor.len()))
+        .sum::<u64>()
+        .min(LARGEST)
+}
+
 pub fn handle<B: Block>(
     memory: &GuestMemoryMmap,
     mapped: &super::Mapped,
