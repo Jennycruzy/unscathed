@@ -189,6 +189,7 @@ fn placeMerge(argument: *abi.Merge, merging: *const Merging, merged: *Layer, gat
     @call(.never_inline, merge.place, .{ region, at, argument.count, merged, gathered }) catch |failure| return switch (failure) {
         error.OutOfMemory => -E.NOMEM,
         error.Unreadable => -E.IO,
+        error.Lost => -E.HWPOISON,
     };
     region.describe(&argument.region);
     return done(argument);
@@ -219,6 +220,7 @@ fn mergeApart(bytes: [*]u8) c_int {
         return switch (failure) {
             error.OutOfMemory => -E.NOMEM,
             error.Unreadable => -E.IO,
+            error.Lost => -E.HWPOISON,
         };
     };
     kernel.hooks.holdMergeGathered();

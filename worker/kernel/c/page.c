@@ -9,11 +9,6 @@ struct page *virtax_page_new(void)
 	return alloc_page(GFP_HIGHUSER | __GFP_ZERO);
 }
 
-void virtax_page_copy(struct page *to, struct page *from)
-{
-	copy_highpage(to, from);
-}
-
 void virtax_page_put(struct page *page)
 {
 	put_page(page);

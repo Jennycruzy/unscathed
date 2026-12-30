@@ -33,6 +33,11 @@ int virtax_storage_lay(void *layer, u64 first, u64 count, struct page **pages, b
 		       u64 bytes, u64 *laid);
 void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
+int virtax_heal_hit_at(const char *memory, u32 region, u32 place, u64 index);
+
+bool virtax_heal_bad(struct page *page);
+bool virtax_heal_read(struct page *into, struct page *from);
+int virtax_heal_destroy(struct page *page);
 
 u64 virtax_held_pages(void);
 #define VIRTAX_RUN_PAGES 64
@@ -132,7 +137,6 @@ bool virtax_store_next(struct xarray *store, u64 *index);
 bool virtax_store_next_page(struct xarray *store, u64 *index);
 int virtax_store_export(struct xarray *store, struct file *file);
 struct page *virtax_page_new(void);
-void virtax_page_copy(struct page *to, struct page *from);
 void virtax_page_put(struct page *page);
 void virtax_page_get(struct page *page);
 bool virtax_page_mapped(struct page *page);

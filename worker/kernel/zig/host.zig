@@ -10,6 +10,7 @@ pub const panic = std.debug.no_panic;
 comptime {
     _ = @import("control.zig");
     _ = @import("fault.zig");
+    _ = @import("Heal.zig");
     _ = @import("release.zig");
     _ = @import("storage.zig");
     _ = Memory;

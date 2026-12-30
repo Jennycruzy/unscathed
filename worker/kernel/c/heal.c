@@ -1,0 +1,84 @@
+#include <linux/highmem.h>
+#include <linux/page-flags.h>
+
+#include "virtax.h"
+
+/* Always false on a kernel without CONFIG_MEMORY_FAILURE, which marks none. */
+bool virtax_heal_bad(struct page *page)
+{
+	return PageHWPoison(page);
+}
+
+/*
+ * Copies `from` into `into`, and says whether it could: a page marked is not
+ * read at all, and one whose memory answers the read with a machine check
+ * fails the copy and is marked (copy_mc_highpage queues that), where a plain
+ * copy would take the server down.
+ */
+bool virtax_heal_read(struct page *into, struct page *from)
+{
+	return !virtax_heal_bad(from) && copy_mc_highpage(into, from) == 0;
+}
+
+#ifdef VIRTAX_TEST_HOOKS
+#include <linux/moduleparam.h>
+#include <linux/random.h>
+#include <linux/string.h>
+
+#include "abi.h"
+
+static ulong heal_frame;
+module_param(heal_frame, ulong, 0400);
+MODULE_PARM_DESC(heal_frame, "for tests: the number of the frame heal_hit last destroyed");
+
+/*
+ * For the module's tests: "<memory> <region> <place> <page>" destroys a page
+ * of the memory's region, counted from the one last mapped into it. Its bytes
+ * are written over with random ones and the kernel marks its frame, as it
+ * does after a machine check; the trap itself is what is missing, and the
+ * page is taken out of the region's mappings in its stead.
+ */
+static const char *const virtax_heal_places[] = { "own", "below" };
+
+static int virtax_heal_hit_set(const char *value, const struct kernel_param *param)
+{
+	char memory[VIRTAX_NAME_SIZE] = "";
+	char named[16];
+	u64 page;
+	u32 region;
+	int place;
+
+	if (sscanf(value, "%63s %u %15s %llu", memory, &region, named, &page) != 4)
+		return -EINVAL;
+	place = sysfs_match_string(virtax_heal_places, named);
+	if (place < 0)
+		return place;
+	return virtax_heal_hit_at(memory, region, place, page);
+}
+
+static const struct kernel_param_ops virtax_heal_hit_ops = {
+	.set = virtax_heal_hit_set,
+};
+module_param_cb(heal_hit, &virtax_heal_hit_ops, NULL, 0200);
+MODULE_PARM_DESC(heal_hit, "for tests: \"<memory> <region> own|below <page>\" destroys that page's bytes, has its frame marked, and unmaps it");
+
+/* MF_SW_SIMULATED: no hardware reported this frame, so the kernel counts no hardware error. */
+int virtax_heal_destroy(struct page *page)
+{
+#ifdef CONFIG_MEMORY_FAILURE
+	void *address = kmap_local_page(page);
+
+	get_random_bytes(address, PAGE_SIZE);
+	kunmap_local(address);
+	WRITE_ONCE(heal_frame, page_to_pfn(page));
+	/*
+	 * It answers an error: the page is on no list the kernel could take it
+	 * from. What counts is that it marked the frame before it found that.
+	 */
+	memory_failure(page_to_pfn(page), MF_SW_SIMULATED);
+	return virtax_heal_bad(page) ? 0 : -EIO;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+#endif

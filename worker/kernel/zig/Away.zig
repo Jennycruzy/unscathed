@@ -838,7 +838,11 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
         const at = index + found;
         if (found != 0 and layer.isTouched(at)) break;
         const page = (if (filling) kernel.store.getRef(layer.store, at) else kernel.store.get(layer.store, at)) orelse break;
-        if (page == kernel.page.zero()) {
+        // A page whose memory is destroyed is not put away: its frame says
+        // that it is lost, and the bytes brought back in another would not.
+        // One of a layer's file is dropped as ever, and read again from it.
+        const lost = layer.origin != .file and kernel.heal.bad(page);
+        if (page == kernel.page.zero() or lost) {
             if (filling) kernel.page.put(page);
             break;
         }

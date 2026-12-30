@@ -6,7 +6,8 @@ const Away = @import("Away.zig");
 const Layer = @This();
 
 pub const Origin = enum { file, received, kept };
-pub const Error = error{ OutOfMemory, Unreadable };
+/// `Lost`: the page's memory is destroyed, and its bytes with it.
+pub const Error = error{ OutOfMemory, Unreadable, Lost };
 
 name: abi.Name,
 is: abi.Is,

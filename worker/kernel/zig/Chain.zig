@@ -1,5 +1,6 @@
 const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
+const Away = @import("Away.zig");
 const Layer = @import("Layer.zig");
 
 const Chain = @This();
@@ -20,6 +21,21 @@ pub fn below(chain: *const Chain, index: u64, depth: u32) Layer.Error!?*kernel.P
     return null;
 }
 
+/// The page a look through the lowest `depth` layers finds in memory, with
+/// none brought back nor read from a layer's file: null where one would be.
+pub fn resident(chain: *const Chain, index: u64, depth: u32) ?*kernel.Page {
+    var level = depth;
+    while (level > 0) {
+        level -= 1;
+        const layer = chain.layers[level];
+        var entry: u64 = 0;
+        if (kernel.store.look(layer.store, index, &entry)) |page| return page;
+        if (Away.slotOf(entry) != 0) return null;
+        if (layer.origin == .file and !kernel.store.isAbsent(layer.store, index)) return null;
+    }
+    return null;
+}
+
 /// The own layer's page for a write, and the page it takes the place of in
 /// the machine's sight: the page copied up from below, or the zero page.
 /// `held` tells the two zero pages apart: the own layer held the page as
@@ -30,7 +46,8 @@ pub const Owned = struct { page: *kernel.Page, displaced: ?*kernel.Page, held: b
 
 /// The own layer's page at `index`, copied up from the layers below when it
 /// has none: `copying.before()` is called just before the page below
-/// is copied, so that what may still write it lets go of it first.
+/// is copied, so that what may still write it lets go of it first. A page
+/// below that is lost fails the copy, and the own layer is given nothing.
 pub fn owned(chain: *const Chain, index: u64, copying: anytype) Layer.Error!Owned {
     const top_layer = chain.top();
     if (try top_layer.lookup(index)) |page| {
@@ -47,7 +64,10 @@ pub fn owned(chain: *const Chain, index: u64, copying: anytype) Layer.Error!Owne
     };
     if (from) |original| {
         copying.before();
-        kernel.page.copy(page, original);
+        if (!kernel.page.copySafe(page, original)) {
+            kernel.page.put(page);
+            return error.Lost;
+        }
     }
     const found = (try top_layer.keep(index, page)) orelse return error.OutOfMemory;
     return .{ .page = found, .displaced = if (found == page) from orelse kernel.page.zero() else null };

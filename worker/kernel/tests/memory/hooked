@@ -1,5 +1,6 @@
 # The tests that need the module's test hooks (fail_writebacks, fail_reads, fail_look_at, hold_writebacks, hold_reads, steer_slot, hold_listed, vmalloc_heap, probe_stack, refuse_runs_buffer,
-# hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_freeze_faults, hold_looked, hold_merge_gathering, hold_merge_gathered, as_loaded_anew, failed_batches, zaps),
+# hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_freeze_faults, hold_looked, hold_merge_gathering, hold_merge_gathered, as_loaded_anew, failed_batches, zaps,
+# heal_hit, heal_frame),
 # one full name a line: a run on a module without them (try/gate-module) skips
 # exactly these, and a run with them checks that these are the tests that say so.
 away::a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory
@@ -31,3 +32,7 @@ away::a_batch_begun_before_a_merge_and_finished_while_it_gathers_loses_no_byte
 names::no_region_after_a_new_load_is_given_the_name_of_one_from_the_load_before
 away::a_failed_write_back_is_learned_by_its_batch_whatever_a_bring_reads_meanwhile
 fresh::first_writes_to_pages_no_layer_has_take_nothing_out_of_sight
+heal::a_fault_never_maps_a_marked_page
+heal::a_copy_up_from_a_lost_page_answers_a_bus_error_and_the_server_lives
+heal::a_region_not_healing_answers_a_marked_page_with_a_bus_error_and_no_panic
+heal::a_marked_page_is_never_put_away

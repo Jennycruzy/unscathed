@@ -12,6 +12,7 @@ pub const E = struct {
     pub const FBIG = 27;
     pub const NOSPC = 28;
     pub const INTR = 4;
+    pub const HWPOISON = 133;
 };
 
 pub const Page = opaque {};
@@ -134,7 +135,6 @@ pub const store = struct {
 
 pub const page = struct {
     extern fn virtax_page_new() ?*Page;
-    extern fn virtax_page_copy(to: *Page, from: *Page) void;
     extern fn virtax_page_put(put: *Page) void;
     extern fn virtax_page_to_user(to: u64, page: *Page) c_int;
     extern fn virtax_page_from_user(page: *Page, from: u64) c_int;
@@ -150,13 +150,26 @@ pub const page = struct {
     extern fn virtax_insert(fault: *VmFault, inserted: *Page, write: bool) u32;
     extern fn virtax_insert_near(fault: *VmFault, offset: i64, inserted: *Page) bool;
     pub const new = virtax_page_new;
-    pub const copy = virtax_page_copy;
+    /// Copies a page that may be lost: false, `to` then holding nothing to
+    /// be used, when `from` is.
+    pub const copySafe = heal.read;
     pub const put = virtax_page_put;
     pub const get = virtax_page_get;
     pub const isMapped = virtax_page_mapped;
     pub const zero = virtax_zero_page;
     pub const insert = virtax_insert;
     pub const insertNear = virtax_insert_near;
+};
+
+/// What a page whose memory is destroyed asks of the kernel (c/heal.c).
+pub const heal = struct {
+    extern fn virtax_heal_bad(which: *Page) bool;
+    extern fn virtax_heal_read(into: *Page, from: *Page) bool;
+    /// Whether the kernel has marked the page's memory as destroyed.
+    pub const bad = virtax_heal_bad;
+    /// `from`'s bytes in `into`, or false when `from` is marked or its
+    /// memory answers the read with an error.
+    pub const read = virtax_heal_read;
 };
 
 pub const file = struct {
@@ -275,6 +288,11 @@ pub const hooks = struct {
     /// page that did not find it in memory, before it goes on. A module built
     /// without the hooks has an empty inline function here (c/hooks.h).
     pub const holdLooked = virtax_hold_looked;
+    extern fn virtax_heal_destroy(which: *Page) c_int;
+    /// For the module's tests only (heal_hit): destroys the page's bytes and
+    /// has the kernel mark its frame. A module built without the hooks has an
+    /// inline function here that destroys nothing (c/hooks.h).
+    pub const destroy = virtax_heal_destroy;
 };
 
 pub const away = struct {

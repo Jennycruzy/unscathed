@@ -153,7 +153,7 @@ fn held(control: &Control) -> Held {
 
 /// A state the away thread is asked to reach.
 #[derive(Clone, Copy)]
-enum Asked {
+pub(crate) enum Asked {
     /// At least these bytes put away.
     PutAway(u64),
     /// At most these bytes left in memory.
@@ -167,7 +167,7 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(10);
 
 /// What the module holds once the away thread reached `asked`; a test fails
 /// here, saying how far it got, when it does not within [`SETTLE_WITHIN`].
-fn settled(control: &Control, asked: Asked) -> Held {
+pub(crate) fn settled(control: &Control, asked: Asked) -> Held {
     waited(control, asked).unwrap_or_else(|missed| panic!("{missed}"))
 }
 
@@ -2476,15 +2476,14 @@ fn steer(slot: u32) {
 /// nothing more on its way out. The away thread is kicked as it goes (an
 /// order of the same file and keep): with one page in memory, which it
 /// spares once as touched, it then waits for a kick that nothing else gives.
-fn put_away_now(control: &Control, file: &File, pages: u64) {
+pub(crate) fn put_away_now(control: &Control, file: &File, pages: u64) {
     let until = Instant::now() + SETTLE_WITHIN;
     loop {
         let now = held(control);
         if now.put_away.0 == pages * PAGE {
             return;
         }
-        ordered(control, Some(&file.host()), Some(Bytes(ROOMY_KEEP)))
-            .expect("the test machine can do this");
+        kick(control, file);
         assert!(
             Instant::now() < until,
             "{pages} pages put away within {SETTLE_WITHIN:?}: {now:?}"
@@ -2493,10 +2492,17 @@ fn put_away_now(control: &Control, file: &File, pages: u64) {
     }
 }
 
+/// Has the away thread look again at what it may put away: an order of the
+/// file and keep it has kicks it.
+pub(crate) fn kick(control: &Control, file: &File) {
+    ordered(control, Some(&file.host()), Some(Bytes(ROOMY_KEEP)))
+        .expect("the test machine can do this");
+}
+
 /// A keep that leaves a fault room for its page while the away thread still
 /// puts every page away at once: it puts away down to keep less a margin of
 /// at least 2048 pages.
-const ROOMY_KEEP: u64 = 16 * PAGE;
+pub(crate) const ROOMY_KEEP: u64 = 16 * PAGE;
 
 /// The storage device reads page P of a shared frozen layer from its slot S
 /// (as a save or a move does, with no lock) while, before the read, a
@@ -2854,6 +2860,8 @@ pub(crate) fn test_hooks() {
     hook("hold_looked");
     hook("hold_merge_gathering");
     hook("hold_merge_gathered");
+    hook("heal_hit");
+    hook("heal_frame");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {

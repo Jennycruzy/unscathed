@@ -63,6 +63,16 @@ impl Mapping {
         let first = self.page(index).as_ptr();
         // SAFETY: the byte lies inside the live mapping; reading it faults the page in.
         let _ = unsafe { first.read_volatile() };
+        self.entry(index) & ((1 << 55) - 1)
+    }
+
+    /// Whether the mapping has the page mapped now: asks without touching it.
+    pub(crate) fn maps(&self, index: u64) -> bool {
+        self.entry(index) >> 63 == 1
+    }
+
+    /// The kernel's /proc/self/pagemap entry of the page.
+    fn entry(&self, index: u64) -> u64 {
         let mut pagemap = File::open("/proc/self/pagemap").expect("the test machine can do this");
         let virtual_page = (self.address as u64 + index * PAGE) / PAGE;
         pagemap
@@ -72,7 +82,7 @@ impl Mapping {
         pagemap
             .read_exact(&mut entry)
             .expect("the test machine can do this");
-        u64::from_le_bytes(entry) & ((1 << 55) - 1)
+        u64::from_le_bytes(entry)
     }
 }
 

@@ -27,16 +27,21 @@ const Copying = struct {
     }
 };
 
+/// Maps the page the machine sees at `index`, copied up into the own layer
+/// for a write. A page whose memory is destroyed is never mapped, nor copied:
+/// it is `Lost`.
 fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) Layer.Error!u32 {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     if (!write) {
-        if (try chain.top().lookup(index)) |page| return kernel.page.insert(fault, page, false);
-        const page = (try chain.below(index, chain.depth - 1)) orelse kernel.page.zero();
-        region.markMappedBelow(index);
+        const held = try chain.top().lookup(index);
+        const page = held orelse (try chain.below(index, chain.depth - 1)) orelse kernel.page.zero();
+        if (kernel.heal.bad(page)) return error.Lost;
+        if (held == null) region.markMappedBelow(index);
         return kernel.page.insert(fault, page, false);
     }
     var copying = Copying{ .region = region, .index = index, .current = current };
     const own = try chain.owned(index, &copying);
+    if (kernel.heal.bad(own.page)) return error.Lost;
     if (own.displaced != null) kernel.hooks.holdCopied();
     region.markWritten(index);
     // The page displaced is mapped in this region only where the region may
@@ -82,19 +87,6 @@ fn needed(region: *Region, index: u64, write: bool) u64 {
     return if (write) 1 else 0;
 }
 
-fn resident(chain: *const Chain, index: u64) ?*kernel.Page {
-    var level = chain.depth;
-    while (level > 0) {
-        level -= 1;
-        const layer = chain.layers[level];
-        var entry: u64 = 0;
-        if (kernel.store.look(layer.store, index, &entry)) |page| return page;
-        if (Away.slotOf(entry) != 0) return null;
-        if (layer.origin == .file and !kernel.store.isAbsent(layer.store, index)) return null;
-    }
-    return null;
-}
-
 fn bringing(region: *Region, index: u64) bool {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     var level = chain.depth;
@@ -117,7 +109,9 @@ fn around(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *ker
         const near = offset - index + at;
         var located: u64 = 0;
         if (memory.locate(near, &located) != region or located != at) continue;
-        const page = resident(chain, at) orelse continue;
+        const page = chain.resident(at, chain.depth) orelse continue;
+        // Left for its own fault, which answers that it is lost.
+        if (kernel.heal.bad(page)) continue;
         if (kernel.store.get(chain.top().store, at) != page) region.markMappedBelow(at);
         _ = kernel.page.insertNear(fault, @as(i64, @intCast(at)) - @as(i64, @intCast(index)), page);
     }
@@ -162,6 +156,13 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
     const answer = served(region, index, fault, write, current) catch |failure| return switch (failure) {
         error.OutOfMemory => -E.NOMEM,
         error.Unreadable => -E.IO,
+        // Taken out of every mapping of the region, so that none goes on
+        // reading or writing destroyed memory: each access faults, and is
+        // answered as this one.
+        error.Lost => lost: {
+            region.zap(index, 1);
+            break :lost -E.HWPOISON;
+        },
     };
     if (brought) around(memory, region, offset, index, fault);
     return @intCast(answer);
