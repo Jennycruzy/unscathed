@@ -1,0 +1,33 @@
+#!/bin/bash
+# Boots a machine on this host and sets it back where it is, again and again
+# (tests/step_back.rs). Given part of a test's name, runs only the tests it is
+# in; VIRTAX_TRY_ROUNDS says how many times each sets the machine back.
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+tap=vback0
+
+"$here/guest" "$cache" >/dev/null
+gcc -O2 -Wall -Wextra -static -pthread -o "$cache/unbroken" "$here/unbroken.c"
+cd "$repository"
+tests=$(cargo test --release --package virtax-vmm --test step_back --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/step_back-[^"]*"' | tail -n 1 | cut -d'"' -f4)
+
+trap 'sudo ip link del $tap 2>/dev/null || true' EXIT
+sudo ip tuntap add dev $tap mode tap multi_queue vnet_hdr
+sudo ip addr add 10.99.0.1/24 dev $tap
+sudo ip link set $tap up
+rounds=()
+[ -z "${VIRTAX_TRY_ROUNDS:-}" ] || rounds=(VIRTAX_TRY_ROUNDS="$VIRTAX_TRY_ROUNDS")
+# Each in a process of its own, which sets up its log once.
+for test in $("$tests" --ignored --list --format terse "$@" | sed -n 's/: test$//p'); do
+    sudo env VIRTAX_LOG="${VIRTAX_LOG:-warn}" \
+        VIRTAX_TRY_KERNEL="$cache/vmlinuz" \
+        VIRTAX_TRY_ROOT="$cache/root.ext4" \
+        VIRTAX_TRY_PROGRAM="$cache/unbroken" \
+        VIRTAX_TRY_TAP=$tap "${rounds[@]}" \
+        "$tests" --ignored --nocapture --exact "$test"
+done

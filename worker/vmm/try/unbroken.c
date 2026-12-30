@@ -1,0 +1,255 @@
+// Run inside a machine that is set back to states it had: does work whose
+// result it knows, and says when any of it comes out otherwise. Six threads:
+// sums over integers and floating point, the clocks, short sleeps, writes to
+// the disk read back past the page cache, and answers to the host by UDP.
+// Usage: unbroken DIRECTORY, on the disk to write to.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <x86intrin.h>
+
+#define PORT 7
+#define PIECE 65536
+#define SECOND 1000000000ULL
+
+/* What the host is answered, each a little-endian u64: tests/step_back.rs
+ * reads them in this order. */
+struct told {
+	uint64_t asked, marked, broken, sums, clocks, sleeps, disk, now, late, gap;
+};
+
+static _Atomic uint64_t marked, broken, sums, clocks, sleeps, disk, late, gap;
+
+static void wrong(const char *format, ...)
+{
+	char line[256];
+	va_list values;
+
+	if (atomic_fetch_add(&broken, 1) >= 20)
+		return;
+	va_start(values, format);
+	vsnprintf(line, sizeof(line), format, values);
+	va_end(values);
+	printf("unbroken: BROKEN: %s\n", line);
+	fflush(stdout);
+}
+
+static uint64_t at(clockid_t clock)
+{
+	struct timespec time;
+
+	clock_gettime(clock, &time);
+	return time.tv_sec * SECOND + time.tv_nsec;
+}
+
+/* The spinning threads leave the processor to those that wait. */
+static void aside(void)
+{
+	setpriority(PRIO_PROCESS, gettid(), 10);
+}
+
+/* Each round's sums start from a seed and end at a value the first round
+ * found: any register, integer or floating point, that is not what it was
+ * changes it. noipa has the compiler do each round's sums, not the first's
+ * alone. */
+__attribute__((noipa)) static uint64_t whole(uint64_t seed)
+{
+	uint64_t a = seed, b = ~seed, c = seed * 3, d = 1;
+
+	for (int i = 0; i < 20000; i++) {
+		a ^= a << 13; a ^= a >> 7; a ^= a << 17;
+		b = b * 6364136223846793005ULL + 1442695040888963407ULL;
+		c += a ^ b;
+		d = (d << 5 | d >> 59) + c;
+	}
+	return a ^ b ^ c ^ d;
+}
+
+__attribute__((noipa)) static double parts(double seed)
+{
+	double a = seed, b = 1 / seed, c = 0.5, d = 0;
+
+	for (int i = 0; i < 20000; i++) {
+		a = a * 0.999999 + 0.000001;
+		b = b * 1.0000001 - 0.0000001;
+		c = c * 0.5 + a * b;
+		d += c - a;
+	}
+	return a + b + c + d;
+}
+
+static void *summing(void *unused)
+{
+	uint64_t first = whole(88172645463325252ULL);
+	double second = parts(1.25);
+
+	(void)unused;
+	aside();
+	for (;;) {
+		uint64_t now = whole(88172645463325252ULL);
+		double also = parts(1.25);
+
+		if (now != first)
+			wrong("a sum is %llx where it was %llx", (unsigned long long)now, (unsigned long long)first);
+		if (memcmp(&also, &second, sizeof(also)))
+			wrong("a sum is %.17g where it was %.17g", also, second);
+		atomic_fetch_add(&sums, 1);
+	}
+	return NULL;
+}
+
+/* No clock may read less than it did. */
+static void *watching(void *unused)
+{
+	static const struct { clockid_t clock; const char *name; } all[] = {
+		{ CLOCK_MONOTONIC, "CLOCK_MONOTONIC" },
+		{ CLOCK_MONOTONIC_RAW, "CLOCK_MONOTONIC_RAW" },
+		{ CLOCK_BOOTTIME, "CLOCK_BOOTTIME" },
+		{ CLOCK_REALTIME, "CLOCK_REALTIME" },
+	};
+	uint64_t last[4] = { 0 }, counter = 0;
+
+	(void)unused;
+	aside();
+	for (;;) {
+		uint64_t counted = __rdtsc();
+
+		if (counted < counter)
+			wrong("the TSC reads %llu after %llu", (unsigned long long)counted, (unsigned long long)counter);
+		counter = counted;
+		for (int i = 0; i < 4; i++) {
+			uint64_t now = at(all[i].clock);
+
+			if (now < last[i])
+				wrong("%s goes back %llu ns", all[i].name, (unsigned long long)(last[i] - now));
+			if (i == 0 && last[i] && now - last[i] > gap)
+				gap = now - last[i];
+			last[i] = now;
+		}
+		atomic_fetch_add(&clocks, 1);
+	}
+	return NULL;
+}
+
+/* A sleep ends no sooner than asked, and within a second of it: a timer that
+ * was lost ends it never. */
+static void *sleeping(void *unused)
+{
+	(void)unused;
+	for (;;) {
+		struct timespec asked = { .tv_nsec = 1000000 };
+		uint64_t from = at(CLOCK_MONOTONIC), took;
+
+		while (nanosleep(&asked, &asked) && errno == EINTR)
+			;
+		took = at(CLOCK_MONOTONIC) - from;
+		if (took < 1000000)
+			wrong("a sleep of 1 ms ended after %llu ns", (unsigned long long)took);
+		if (took > SECOND)
+			wrong("a sleep of 1 ms ended after %llu ms", (unsigned long long)took / 1000000);
+		if (took > late)
+			late = took;
+		atomic_fetch_add(&sleeps, 1);
+	}
+	return NULL;
+}
+
+static void fill(uint64_t *piece, uint64_t round)
+{
+	for (uint64_t i = 0; i < PIECE / 8; i++)
+		piece[i] = (round << 20 | i) * 0x9e3779b97f4a7c15ULL;
+}
+
+static void *writing(void *directory)
+{
+	char path[256];
+	uint64_t *piece, *read_back, *wanted;
+	int file;
+
+	if (posix_memalign((void **)&piece, 4096, PIECE) || posix_memalign((void **)&read_back, 4096, PIECE) ||
+	    posix_memalign((void **)&wanted, 4096, PIECE))
+		abort();
+	snprintf(path, sizeof(path), "%s/unbroken.written", (char *)directory);
+	file = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+	if (file < 0) {
+		wrong("%s: %s", path, strerror(errno));
+		return NULL;
+	}
+	for (uint64_t round = 1;; round++) {
+		off_t to = round % 64 * PIECE, from = (round + 1) % 64 * PIECE;
+
+		fill(piece, round);
+		if (pwrite(file, piece, PIECE, to) != PIECE || fsync(file))
+			wrong("a write to the disk: %s", strerror(errno));
+		if (pread(file, read_back, PIECE, to) != PIECE || memcmp(piece, read_back, PIECE))
+			wrong("round %llu reads back otherwise", (unsigned long long)round);
+		/* And the oldest piece still there, written 63 rounds ago. */
+		if (round >= 64) {
+			fill(wanted, round - 63);
+			if (pread(file, read_back, PIECE, from) != PIECE || memcmp(wanted, read_back, PIECE))
+				wrong("round %llu, written 63 rounds before, reads back otherwise",
+				      (unsigned long long)round - 63);
+		}
+		atomic_fetch_add(&disk, 1);
+	}
+	return NULL;
+}
+
+/* Answers each datagram of the host's: two u64, what it asks (sent back) and,
+ * if not 0, a number to remember. */
+static void answering(void)
+{
+	struct sockaddr_in here = { .sin_family = AF_INET, .sin_port = htons(PORT) };
+	int host = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (host < 0 || bind(host, (struct sockaddr *)&here, sizeof(here))) {
+		wrong("the UDP port: %s", strerror(errno));
+		return;
+	}
+	printf("unbroken: running\n");
+	fflush(stdout);
+	for (;;) {
+		struct sockaddr_in asker;
+		socklen_t length = sizeof(asker);
+		uint64_t asked[2];
+		struct told told;
+
+		if (recvfrom(host, asked, sizeof(asked), 0, (struct sockaddr *)&asker, &length) != sizeof(asked))
+			continue;
+		if (asked[1])
+			marked = asked[1];
+		told = (struct told){ asked[0], marked, broken, sums, clocks, sleeps, disk,
+				      at(CLOCK_MONOTONIC), late, gap };
+		sendto(host, &told, sizeof(told), 0, (struct sockaddr *)&asker, length);
+	}
+}
+
+int main(int count, char **arguments)
+{
+	pthread_t thread;
+
+	if (count != 2) {
+		fprintf(stderr, "usage: unbroken DIRECTORY\n");
+		return 2;
+	}
+	if (pthread_create(&thread, NULL, summing, NULL) || pthread_create(&thread, NULL, watching, NULL) ||
+	    pthread_create(&thread, NULL, sleeping, NULL) ||
+	    pthread_create(&thread, NULL, writing, arguments[1])) {
+		perror("a thread");
+		return 1;
+	}
+	answering();
+	return 1;
+}
