@@ -36,46 +36,82 @@ pub struct Open {
 
 /// Makes each of `roots` private at once: a directory 0700, a file 0600. From
 /// then on nothing under a root is reached by another user, whatever its
-/// own mode. A root not there yet is left to be made private when made, and
-/// one private already is left as it is. Answers the roots that could not be
-/// made private (a file system that refuses root's chmod): the store is
-/// served as before, and the caller says so.
+/// own mode. A configured root that is a link is resolved once, and what it
+/// names is opened without following a link again, then changed through that
+/// descriptor alone, so that nothing swapped in for it meanwhile is changed.
+/// A root not there yet is left to be made private when made, and one
+/// private already is left as it is. Answers the roots that could not be
+/// made private (a link that does not resolve, a device, whose mode is the
+/// host's, a file system that refuses root's chmod): the store is served as
+/// before, and the caller says so.
 pub fn roots(roots: &[&Path]) -> Vec<Open> {
-    roots_with(roots, |root, mode| {
-        fs::set_permissions(root, Permissions::from_mode(mode))
+    roots_with(roots, |file, mode| {
+        file.set_permissions(Permissions::from_mode(mode))
     })
 }
 
-fn roots_with(roots: &[&Path], set: impl Fn(&Path, u32) -> io::Result<()>) -> Vec<Open> {
+fn roots_with(roots: &[&Path], set: impl Fn(&std::fs::File, u32) -> io::Result<()>) -> Vec<Open> {
     let mut open = Vec::new();
     for root in roots {
-        let metadata = match fs::symlink_metadata(root) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                open.push(Open {
-                    root: root.to_path_buf(),
-                    mode: 0,
-                    error,
-                });
-                continue;
-            }
-        };
-        let wanted = match () {
-            () if metadata.is_dir() => DIRECTORY,
-            () if metadata.is_file() => FILE,
-            () => continue,
-        };
-        let mode = metadata.permissions().mode() & 0o7777;
-        if mode == wanted {
-            continue;
-        }
-        if let Err(error) = set(root, wanted) {
+        let mut answer = |mode: u32, error: io::Error| {
             open.push(Open {
                 root: root.to_path_buf(),
                 mode,
                 error,
             });
+        };
+        let target = match fs::canonicalize(root) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Not there yet, or a link to nothing: a link is said.
+                if fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_symlink()) {
+                    answer(0, error);
+                }
+                continue;
+            }
+            Err(error) => {
+                answer(0, error);
+                continue;
+            }
+        };
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                answer(0, error);
+                continue;
+            }
+        };
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                answer(0, error);
+                continue;
+            }
+        };
+        let mode = metadata.permissions().mode() & 0o7777;
+        let wanted = if metadata.is_dir() {
+            DIRECTORY
+        } else if metadata.is_file() {
+            FILE
+        } else {
+            answer(
+                mode,
+                io::Error::other(
+                    "neither a directory nor a file (a device keeps the mode the host gives it)",
+                ),
+            );
+            continue;
+        };
+        if mode == wanted {
+            continue;
+        }
+        if let Err(error) = set(&file, wanted) {
+            answer(mode, error);
         }
     }
     open
@@ -221,13 +257,53 @@ mod tests {
         fs::create_dir_all(&closed).expect("a root");
         fs::set_permissions(&loose, Permissions::from_mode(0o755)).expect("its mode");
         fs::set_permissions(&closed, Permissions::from_mode(DIRECTORY)).expect("its mode");
-        let refused =
-            |_: &Path, _: u32| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EPERM)) };
+        let refused = |_: &std::fs::File, _: u32| -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        };
         let open = roots_with(&[&loose, &closed], refused);
         assert_eq!(open.len(), 1, "only the root not private: {open:?}");
         assert_eq!(open[0].root, loose);
         assert_eq!(open[0].mode, 0o755);
         assert_eq!(open[0].error.raw_os_error(), Some(libc::EPERM));
+    }
+
+    /// A file pool's path that is a link: what it names is made 0600, and the
+    /// link itself is left a link.
+    #[test]
+    fn a_root_that_is_a_link_has_what_it_names_made_private() {
+        let host = tempfile::tempdir().expect("a directory");
+        let pool = host.path().join("pool-on-another-disk");
+        fs::write(&pool, b"every disk").expect("a pool");
+        fs::set_permissions(&pool, Permissions::from_mode(0o644)).expect("its mode");
+        let link = host.path().join("pool");
+        std::os::unix::fs::symlink(&pool, &link).expect("a link");
+        let open = roots(&[&link]);
+        assert!(open.is_empty(), "{open:?}");
+        assert_eq!(mode(&pool), FILE, "what the link names");
+        assert!(
+            fs::symlink_metadata(&link).expect("the link").is_symlink(),
+            "the link left a link"
+        );
+    }
+
+    /// A root that is a device keeps the host's mode, and is said; one that is
+    /// a link to nothing is said too.
+    #[test]
+    fn a_device_or_a_dangling_link_as_a_root_is_said() {
+        let host = tempfile::tempdir().expect("a directory");
+        let dangling = host.path().join("gone");
+        std::os::unix::fs::symlink(host.path().join("nowhere"), &dangling).expect("a link");
+        let device = Path::new("/dev/null");
+        let before = mode(device);
+        let open = roots(&[device, &dangling]);
+        assert_eq!(open.len(), 2, "{open:?}");
+        assert_eq!(open[0].root, device);
+        assert_eq!(
+            mode(device),
+            before,
+            "a device's mode left as the host has it"
+        );
+        assert_eq!(open[1].root, dangling);
     }
 
     /// A file pool's file is made 0600 as a root.
