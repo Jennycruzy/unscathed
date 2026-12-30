@@ -117,6 +117,34 @@ fn roots_with(roots: &[&Path], set: impl Fn(&std::fs::File, u32) -> io::Result<(
     open
 }
 
+/// The directories on `root`'s resolved path, above it, that someone other
+/// than root can change: owned by another user, or writable by its group or
+/// others without the sticky bit. Such a user can put another directory in
+/// the root's place, whatever the root's own mode, so a store under one of
+/// them is not private to root. Each with its owner and mode.
+pub fn writable_above(root: &Path) -> Vec<(PathBuf, u32, u32)> {
+    writable_above_for(root, 0)
+}
+
+fn writable_above_for(root: &Path, owner: u32) -> Vec<(PathBuf, u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(target) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    target
+        .ancestors()
+        .skip(1)
+        .filter_map(|dir| {
+            let metadata = fs::metadata(dir).ok()?;
+            let mode = metadata.mode() & 0o7777;
+            let sticky = mode & 0o1000 != 0;
+            let others_write = mode & 0o022 != 0 && !sticky;
+            (metadata.uid() != owner || others_write)
+                .then(|| (dir.to_path_buf(), metadata.uid(), mode))
+        })
+        .collect()
+}
+
 /// Whether the files under the local store `local` were made private once
 /// already.
 pub fn done(local: &Path) -> bool {
@@ -304,6 +332,36 @@ mod tests {
             "a device's mode left as the host has it"
         );
         assert_eq!(open[1].root, dangling);
+    }
+
+    /// A directory above a root that another can change is named, with its
+    /// owner and mode; a sticky one, such as /tmp, is not, nor one only its
+    /// owner writes.
+    #[test]
+    fn a_directory_above_a_root_that_another_can_change_is_named() {
+        use std::os::unix::fs::MetadataExt;
+        let host = tempfile::tempdir().expect("a directory");
+        let me = fs::metadata(host.path()).expect("its metadata").uid();
+        let open = host.path().join("open");
+        let kept = open.join("kept");
+        let local = kept.join("storage");
+        fs::create_dir_all(&local).expect("the store");
+        fs::set_permissions(host.path(), Permissions::from_mode(0o755)).expect("its mode");
+        fs::set_permissions(&open, Permissions::from_mode(0o777)).expect("open to others");
+        fs::set_permissions(&kept, Permissions::from_mode(0o755)).expect("its mode");
+        let named: Vec<PathBuf> = writable_above_for(&local, me)
+            .into_iter()
+            .map(|(dir, _, _)| dir)
+            .filter(|dir| dir.starts_with(host.path()))
+            .collect();
+        assert_eq!(named, vec![fs::canonicalize(&open).expect("its path")]);
+        fs::set_permissions(&open, Permissions::from_mode(0o1777)).expect("sticky");
+        assert!(
+            writable_above_for(&local, me)
+                .iter()
+                .all(|(dir, _, _)| !dir.starts_with(host.path())),
+            "a sticky one is not named"
+        );
     }
 
     /// A file pool's file is made 0600 as a root.

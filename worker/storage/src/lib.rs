@@ -355,6 +355,11 @@ pub async fn serve(
             .collect();
         let mut roots: Vec<&std::path::Path> = vec![config.local.as_path(), vhost.as_path()];
         roots.extend(files);
+        for root in &roots {
+            for (dir, owner, mode) in private::writable_above(root) {
+                tracing::warn!(root = %root.display(), dir = %dir.display(), owner, mode = format!("{mode:o}"), "a directory above a root of the local store can be changed by a user who is not root: that user can put another in the root's place, so the store is not private to root");
+            }
+        }
         for open in private::roots(&roots) {
             tracing::error!(root = %open.root.display(), mode = format!("{:o}", open.mode), error = %open.error, "a root of the local store at {} can be read by other users of this host and could not be made private: it is served as before", open.root.display());
         }
