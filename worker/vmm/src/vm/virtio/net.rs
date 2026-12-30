@@ -14,7 +14,7 @@ use vm_memory::{
 use super::ring::{self, Stop};
 use super::tap::{self, Queues};
 use super::{
-    Activated, Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX,
+    Activated, Activation, Active, Backend, Ending, Interrupt, Position, Positions, RING_EVENT_IDX,
     RING_INDIRECT_DESC, VERSION_1,
 };
 use crate::proto::saved;
@@ -621,44 +621,56 @@ fn serve_control(
             return active.queue;
         }
         let _ = active.kick.read();
-        let queue = &mut active.queue;
-        let mut answered = false;
-        if !ring::reachable(queue, memory) {
-            continue;
-        }
-        let mut pass = ring::Pass::new(stop);
-        'ring: loop {
-            while let Some(chain) = pass.next(queue, memory) {
-                let head = chain.head_index();
-                let Some(descriptors) = ring::parts(chain, queue.size()) else {
-                    ring::wrong(
-                        queue,
-                        "a request links more parts than the queue has places",
-                    );
-                    break 'ring;
-                };
-                let written = match command(memory, &descriptors) {
-                    Some((said, at)) => {
-                        u32::from(memory.write_obj(commands.answer(&said), at).is_ok())
-                    }
-                    None => 0,
-                };
-                if queue.add_used(memory, head, written).is_err() {
-                    return active.queue;
-                }
-                answered = true;
-            }
-            // With RING_EVENT_IDX the driver kicks only for what the device
-            // asks: asked for the next command once the ring is empty, and
-            // the ring looked at again for one laid before it was asked.
-            if stop.is_set() || !queue.enable_notification(memory).unwrap_or(false) {
-                break;
-            }
-        }
-        if answered && queue.needs_notification(memory).unwrap_or(true) {
-            active.interrupt.trigger();
+        if !carry_out(memory, &mut active.queue, &active.interrupt, stop, commands) {
+            return active.queue;
         }
     }
+}
+
+/// Carries out what waits in the control queue and answers it; whether the
+/// queue can be served on.
+fn carry_out(
+    memory: &GuestMemoryMmap,
+    queue: &mut Queue,
+    interrupt: &Interrupt,
+    stop: &Stop,
+    commands: &Commands,
+) -> bool {
+    let mut answered = false;
+    if !ring::reachable(queue, memory) {
+        return true;
+    }
+    let mut pass = ring::Pass::new(stop);
+    'ring: loop {
+        while let Some(chain) = pass.next(queue, memory) {
+            let head = chain.head_index();
+            let Some(descriptors) = ring::parts(chain, queue.size()) else {
+                ring::wrong(
+                    queue,
+                    "a request links more parts than the queue has places",
+                );
+                break 'ring;
+            };
+            let written = match command(memory, &descriptors) {
+                Some((said, at)) => u32::from(memory.write_obj(commands.answer(&said), at).is_ok()),
+                None => 0,
+            };
+            if queue.add_used(memory, head, written).is_err() {
+                return false;
+            }
+            answered = true;
+        }
+        // With RING_EVENT_IDX the driver kicks only for what the device
+        // asks: asked for the next command once the ring is empty, and
+        // the ring looked at again for one laid before it was asked.
+        if stop.is_set() || !queue.enable_notification(memory).unwrap_or(false) {
+            break;
+        }
+    }
+    if answered && queue.needs_notification(memory).unwrap_or(true) {
+        interrupt.trigger();
+    }
+    true
 }
 
 #[cfg(test)]
