@@ -84,7 +84,7 @@ static long virtax_memory_heal(struct file *file, unsigned int command, unsigned
 		return -EINVAL;
 	if (copy_from_user(&heal, (void __user *)argument, size))
 		return -EFAULT;
-	error = virtax_heal_ioctl(memory, command, &heal);
+	error = virtax_heal_ioctl(memory, file->private_data, command, &heal);
 	if (error)
 		return error;
 	return copy_to_user((void __user *)argument, &heal, size) ? -EFAULT : 0;
@@ -181,6 +181,7 @@ static int virtax_memory_release(struct inode *inode, struct file *file)
 	struct virtax_taken *taken = file->private_data;
 
 	if (taken) {
+		virtax_heal_let_go(taken->memory, taken);
 		virtax_memory_give(taken->memory, taken->open);
 		kfree(taken);
 	}

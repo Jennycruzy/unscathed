@@ -52,7 +52,7 @@ static uint hold_written_protected;
 module_param(hold_written_protected, uint, 0600);
 MODULE_PARM_DESC(hold_written_protected, "for tests: 1 holds the next written() streak whose pages are protected, before it clears their writable bits, reading 2 while held, until set to 0");
 
-static void virtax_hold(uint *hook)
+void virtax_hold(uint *hook)
 {
 	if (cmpxchg(hook, 1, 2) != 1)
 		return;

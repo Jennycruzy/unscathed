@@ -17,6 +17,8 @@ MODULE_PARM_DESC(vmalloc_heap, "for tests: the module's heap allocates from vmal
 
 void *virtax_alloc(size_t size)
 {
+	if (virtax_heal_alloc_fails())
+		return NULL;
 #ifdef VIRTAX_TEST_HOOKS
 	if (READ_ONCE(vmalloc_heap))
 		return vzalloc(size);

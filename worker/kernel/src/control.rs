@@ -8,9 +8,9 @@ use virtax_machine::{Bytes, HostFile};
 use crate::abi::{self, Plain};
 use crate::failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, InMemory, KeepTooSmall,
-    LayerExists, LayerInUse, LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchRegion,
-    NotShared, NotTogether, PutAwayFailure, RegionInUse, RemoveFailure, Unencodable, WriteFailure,
-    unknown,
+    LayerExists, LayerHealing, LayerInUse, LayerIncomplete, MapFailure, MemoryHealing,
+    MergeFailure, NoRoom, NoSuchLayer, NoSuchRegion, NotShared, NotTogether, PutAwayFailure,
+    RegionHealing, RegionInUse, RemoveFailure, Unencodable, WriteFailure, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
@@ -94,6 +94,9 @@ impl Control {
             abi::LAYER_INCOMPLETE => Err(CreateFailure::LayerIncomplete(LayerIncomplete {
                 layer: MemoryLayerName(decoded(&argument.missing)),
             })),
+            abi::HEALING => Err(CreateFailure::Healing(LayerHealing {
+                layer: MemoryLayerName(decoded(&argument.missing)),
+            })),
             abi::LAYER_EXISTS => Err(CreateFailure::LayerExists(LayerExists {
                 layer: own.clone(),
             })),
@@ -114,6 +117,7 @@ impl Control {
         let layer = layer.clone();
         Ok(match argument.failure {
             abi::NONE => Ok(layer),
+            abi::HEALING => Err(ExportFailure::Healing(LayerHealing { layer })),
             abi::NOT_SHARED => Err(ExportFailure::NotShared(NotShared { layer })),
             abi::NO_SUCH_LAYER => Err(ExportFailure::NoSuchLayer(NoSuchLayer { layer })),
             other => return Err(unknown(other).into()),
@@ -125,7 +129,7 @@ impl Control {
         region: &RegionName,
         into: &MemoryName,
         at: Bytes,
-    ) -> io::Result<Result<RegionName, NoSuchRegion>> {
+    ) -> io::Result<Result<RegionName, MapFailure>> {
         let mut argument = abi::Map::zeroed();
         argument.region = region.encode();
         argument.into = into.encode();
@@ -134,9 +138,12 @@ impl Control {
         unsafe { abi::map(self.0.as_raw_fd(), &mut *argument) }?;
         Ok(match argument.failure {
             abi::NONE => Ok(region.clone()),
-            abi::NO_SUCH_REGION => Err(NoSuchRegion {
+            abi::NO_SUCH_REGION => Err(MapFailure::NoSuchRegion(NoSuchRegion {
                 region: region.clone(),
-            }),
+            })),
+            abi::HEALING => Err(MapFailure::Healing(MemoryHealing {
+                memory: into.clone(),
+            })),
             other => return Err(unknown(other)),
         })
     }
@@ -154,6 +161,9 @@ impl Control {
         Ok(match argument.failure {
             abi::NONE => Ok(Region::decode(&argument.region)?),
             abi::NO_SUCH_REGION => Err(FreezeFailure::NoSuchRegion(NoSuchRegion {
+                region: region.clone(),
+            })),
+            abi::HEALING => Err(FreezeFailure::Healing(RegionHealing {
                 region: region.clone(),
             })),
             abi::LAYER_EXISTS => Err(FreezeFailure::LayerExists(LayerExists {
@@ -189,6 +199,9 @@ impl Control {
         Ok(match argument.failure {
             abi::NONE => Ok(Region::decode(&argument.region)?),
             abi::NO_SUCH_REGION => Err(MergeFailure::NoSuchRegion(NoSuchRegion {
+                region: region.clone(),
+            })),
+            abi::HEALING => Err(MergeFailure::Healing(RegionHealing {
                 region: region.clone(),
             })),
             abi::NO_SUCH_LAYER => Err(MergeFailure::NoSuchLayer(NoSuchLayer {
@@ -378,6 +391,7 @@ impl Control {
         Ok(match argument.failure {
             abi::NONE => Ok(Bytes(argument.written)),
             abi::NO_SUCH_REGION => Err(WriteFailure::NoSuchRegion(NoSuchRegion { region })),
+            abi::HEALING => Err(WriteFailure::Healing(RegionHealing { region })),
             abi::REGION_IN_USE => Err(WriteFailure::RegionInUse(RegionInUse { region })),
             abi::NO_ROOM => Err(WriteFailure::NoRoom(NoRoom {
                 region,
@@ -517,6 +531,7 @@ impl Control {
                 keeping: (argument.keeping != u64::MAX).then_some(Bytes(argument.keeping)),
                 room: Bytes(argument.room),
             }),
+            abi::HEALING => Err(PutAwayFailure::Healing),
             abi::IN_MEMORY if let Some(file) = into => Err(InMemory { file: file.clone() }.into()),
             abi::KEEP_TOO_SMALL if let Some(keep) = keep => Err(KeepTooSmall { keep }.into()),
             other => return Err(unknown(other).into()),

@@ -30,13 +30,12 @@ That needs a processor with fast string copies (ERMS) and a kernel with
 loads and runs as ever, and refuses to turn healing on
 (`cannot_survive_bad_read`).
 
-## The calls
+## While a memory heals
 
-The calls on `/dev/virtax-memory` that heal a memory are part of ABI 3
-(`worker/kernel/c/abi.h`, `VIRTAX_MEMORY_HEAL_*`; in Rust, `Memory::heal_on`
-and those beside it). This module declares them and heals no memory yet:
-`HEAL_COUNTS` answers that healing is off, and every other call is refused as
-`not_healing`.
+A page of a healing memory that is lost before healing is on is answered as above:
+nothing is there yet to rebuild it from. What healing adds then is that the
+loss is counted, the caller's eventfd is signalled and the memory says that it
+has stopped ([Healing](healing.md)).
 
 ## Trying it
 

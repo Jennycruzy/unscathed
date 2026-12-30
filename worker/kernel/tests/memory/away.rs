@@ -2862,6 +2862,9 @@ pub(crate) fn test_hooks() {
     hook("hold_merge_gathered");
     hook("heal_hit");
     hook("heal_hit_layer");
+    hook("heal_audit");
+    hook("fail_heal_alloc");
+    hook("hold_heal_off");
     hook("heal_frame");
     hook("heal_no_erms");
 }

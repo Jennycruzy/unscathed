@@ -77,6 +77,26 @@ pub struct KeepTooSmall {
     pub keep: Bytes,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the region's memory is healing")]
+pub struct RegionHealing {
+    pub region: RegionName,
+}
+
+/// The layer is one healing made, or the own layer of a region that heals,
+/// which is written again once healing is turned off.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("healing holds the layer")]
+pub struct LayerHealing {
+    pub layer: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the memory is healing")]
+pub struct MemoryHealing {
+    pub memory: MemoryName,
+}
+
 /// Why the module did not take an order to put pages away.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PutAwayFailure {
@@ -84,6 +104,17 @@ pub enum PutAwayFailure {
     InMemory(#[from] InMemory),
     #[error(transparent)]
     KeepTooSmall(#[from] KeepTooSmall),
+    /// A memory heals: its pages stay in memory.
+    #[error("the host module puts no memory away while a memory is healing")]
+    Healing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MapFailure {
+    #[error(transparent)]
+    NoSuchRegion(NoSuchRegion),
+    #[error(transparent)]
+    Healing(MemoryHealing),
 }
 
 /// Why the module refused a healing call, having done nothing.
@@ -97,7 +128,7 @@ pub enum HealFailure {
         "this host cannot heal memory: its kernel cannot mark a lost page, or its processor cannot read one and go on"
     )]
     CannotSurviveBadRead,
-    #[error("a layer of the memory is still being received")]
+    #[error("the memory is not sealed: pages may still be laid into it")]
     NotWhole,
     #[error("the step before is frozen and not yet safe")]
     StepNotSafe,
@@ -127,6 +158,8 @@ pub enum ExportFailure {
     NoSuchLayer(NoSuchLayer),
     #[error(transparent)]
     NotShared(NotShared),
+    #[error(transparent)]
+    Healing(LayerHealing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,6 +170,8 @@ pub enum CreateFailure {
     LayerIncomplete(LayerIncomplete),
     #[error(transparent)]
     LayerExists(LayerExists),
+    #[error(transparent)]
+    Healing(LayerHealing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -145,6 +180,8 @@ pub enum FreezeFailure {
     NoSuchRegion(NoSuchRegion),
     #[error(transparent)]
     LayerExists(LayerExists),
+    #[error(transparent)]
+    Healing(RegionHealing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -163,6 +200,8 @@ pub enum MergeFailure {
     LayerExists(LayerExists),
     #[error(transparent)]
     NotTogether(NotTogether),
+    #[error(transparent)]
+    Healing(RegionHealing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -181,6 +220,8 @@ pub enum WriteFailure {
     RegionInUse(RegionInUse),
     #[error(transparent)]
     NoRoom(NoRoom),
+    #[error(transparent)]
+    Healing(RegionHealing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -197,6 +238,8 @@ pub enum OutgoingFailure {
     NoSuchLayer(NoSuchLayer),
     #[error(transparent)]
     NotShared(NotShared),
+    #[error(transparent)]
+    Healing(LayerHealing),
 }
 
 #[derive(Debug, thiserror::Error)]

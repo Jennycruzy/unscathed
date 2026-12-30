@@ -1,5 +1,7 @@
+#include <linux/eventfd.h>
 #include <linux/highmem.h>
 #include <linux/page-flags.h>
+#include <linux/xxhash.h>
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #endif
@@ -12,13 +14,15 @@
  * the machine check of one (CONFIG_X86_MCE), and a kernel read of it must
  * end in an error: copy_mc_to_kernel does that with the processor's fast
  * string copy (ERMS), and without it is a plain memcpy, whose machine check
- * is the whole server's panic.
+ * is the whole server's panic. The sums healing checks pages by are the
+ * kernel's (CONFIG_XXHASH).
  */
 static bool virtax_survives __ro_after_init;
 
 void __init virtax_heal_init(void)
 {
-#if defined(CONFIG_X86) && defined(CONFIG_ARCH_HAS_COPY_MC) && defined(CONFIG_MEMORY_FAILURE) && defined(CONFIG_X86_MCE)
+#if defined(CONFIG_X86) && defined(CONFIG_ARCH_HAS_COPY_MC) && defined(CONFIG_MEMORY_FAILURE) && defined(CONFIG_X86_MCE) && \
+	IS_REACHABLE(CONFIG_XXHASH)
 	virtax_survives = boot_cpu_has(X86_FEATURE_ERMS);
 #endif
 }
@@ -57,6 +61,72 @@ bool virtax_heal_read_part(struct page *into, struct page *from, size_t offset, 
 	if (left)
 		memory_failure_queue(page_to_pfn(from), 0);
 	return !left;
+}
+
+/*
+ * The number a page of a healing region carries, in the field of its frame
+ * the kernel leaves to the page's owner. The kernel reads nothing into it
+ * without PagePrivate, and clears it when the frame is given out again.
+ */
+void virtax_heal_tag(struct page *page, u64 carried)
+{
+	if (READ_ONCE(page->private) != carried)
+		WRITE_ONCE(page->private, carried);
+}
+
+u64 virtax_heal_tag_of(struct page *page)
+{
+	return READ_ONCE(page->private);
+}
+
+/* The sum of the page's bytes: never 0, which healing keeps for a page of zeros no layer has. */
+u64 virtax_heal_sum(struct page *page, u64 seed)
+{
+#if IS_REACHABLE(CONFIG_XXHASH)
+	void *address = kmap_local_page(page);
+	u64 sum = xxh64(address, PAGE_SIZE, seed);
+
+	kunmap_local(address);
+	return sum ?: 1;
+#else
+	/* No memory heals on such a kernel (virtax_heal_init). */
+	return 1;
+#endif
+}
+
+/* Makes `into` the exclusive or of itself and `with`. */
+void virtax_heal_combine(struct page *into, struct page *with)
+{
+	const u64 *from = kmap_local_page(with);
+	u64 *to = kmap_local_page(into);
+	size_t word;
+
+	for (word = 0; word < PAGE_SIZE / sizeof(*to); word++)
+		to[word] ^= from[word];
+	kunmap_local(to);
+	kunmap_local(from);
+}
+
+struct eventfd_ctx *virtax_wake_get(int descriptor, int *failed)
+{
+	struct eventfd_ctx *wake = eventfd_ctx_fdget(descriptor);
+
+	*failed = PTR_ERR_OR_ZERO(wake);
+	return *failed ? NULL : wake;
+}
+
+void virtax_wake_signal(struct eventfd_ctx *wake)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	eventfd_signal(wake);
+#else
+	eventfd_signal(wake, 1);
+#endif
+}
+
+void virtax_wake_put(struct eventfd_ctx *wake)
+{
+	eventfd_ctx_put(wake);
 }
 
 #ifdef VIRTAX_TEST_HOOKS
@@ -122,6 +192,68 @@ static const struct kernel_param_ops virtax_heal_hit_layer_ops = {
 module_param_cb(heal_hit_layer, &virtax_heal_hit_layer_ops, NULL, 0200);
 MODULE_PARM_DESC(heal_hit_layer, "for tests: \"<layer> <page>\" destroys that page of a layer no region lies on, and has its frame marked");
 
+/*
+ * For the module's tests: a memory's name written has every group of its
+ * regions checked against its pages, their sums and its parity; read, it is
+ * the first wrong group plus one, or 0.
+ */
+static u64 virtax_heal_wrong;
+
+static int virtax_heal_audit_set(const char *value, const struct kernel_param *param)
+{
+	char memory[VIRTAX_NAME_SIZE] = "";
+
+	if (sscanf(value, "%63s", memory) != 1)
+		return -EINVAL;
+	return virtax_heal_audit_at(memory, &virtax_heal_wrong);
+}
+
+static int virtax_heal_audit_get(char *buffer, const struct kernel_param *param)
+{
+	return sysfs_emit(buffer, "%llu\n", virtax_heal_wrong);
+}
+
+static const struct kernel_param_ops virtax_heal_audit_ops = {
+	.set = virtax_heal_audit_set,
+	.get = virtax_heal_audit_get,
+};
+module_param_cb(heal_audit, &virtax_heal_audit_ops, NULL, 0600);
+MODULE_PARM_DESC(heal_audit, "for tests: a memory's name has its parity and sums checked against its pages; reads the first wrong group plus one, or 0");
+
+/*
+ * For the module's tests: set to N, the N-th allocation healing makes from
+ * then on, in turning on or building, fails, as on a host short of memory: its
+ * own, a page, or one of the freeze it makes. It counts down to 0.
+ */
+static uint fail_heal_alloc;
+module_param(fail_heal_alloc, uint, 0600);
+MODULE_PARM_DESC(fail_heal_alloc, "for tests: N has the N-th allocation healing makes from then on fail; it counts down");
+static struct task_struct *virtax_heal_allocating;
+
+void virtax_heal_allocates(bool now)
+{
+	WRITE_ONCE(virtax_heal_allocating, now ? current : NULL);
+}
+
+bool virtax_heal_alloc_fails(void)
+{
+	uint left = READ_ONCE(fail_heal_alloc);
+
+	if (!left || READ_ONCE(virtax_heal_allocating) != current)
+		return false;
+	WRITE_ONCE(fail_heal_alloc, left - 1);
+	return left == 1;
+}
+
+static uint hold_heal_off;
+module_param(hold_heal_off, uint, 0600);
+MODULE_PARM_DESC(hold_heal_off, "for tests: 1 holds the next turning off of healing once a region's pages are moved, before its chain is put back, reading 2 while held, until set to 0");
+
+void virtax_hold_heal_off(void)
+{
+	virtax_hold(&hold_heal_off);
+}
+
 /* MF_SW_SIMULATED: no hardware reported this frame, so the kernel counts no hardware error. */
 int virtax_heal_destroy(struct page *page)
 {
@@ -141,6 +273,15 @@ int virtax_heal_destroy(struct page *page)
 	return -EOPNOTSUPP;
 #endif
 }
+
+#else
+
+/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no allocation is made to fail. */
+bool virtax_heal_alloc_fails(void)
+{
+	return false;
+}
+
 #endif
 
 bool virtax_heal_survives(void)

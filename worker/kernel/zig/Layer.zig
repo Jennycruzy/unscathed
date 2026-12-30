@@ -20,6 +20,11 @@ filling: bool,
 /// How many merges are bringing back this layer's pages and will make them
 /// one layer: eviction leaves its pages for them meanwhile.
 merging: u32,
+/// The layer is healing's: one of its own, or the own layer of a region that
+/// heals, frozen meanwhile. Eviction leaves its pages, and it is neither
+/// written out nor put under another region: when healing ends it is written
+/// again, or gone. Changed under the module's lock.
+healing: bool,
 listed: bool,
 touched: [*]u64,
 under: u32,
@@ -79,6 +84,7 @@ pub fn make(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .whole = origin != .received,
         .filling = false,
         .merging = 0,
+        .healing = false,
         .listed = false,
         .touched = touched,
         .under = 0,

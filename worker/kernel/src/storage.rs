@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use virtax_machine::Bytes;
 
 use crate::abi::{self, Plain};
-use crate::failures::{NoSuchLayer, NotShared, OutgoingFailure, unknown};
+use crate::failures::{LayerHealing, NoSuchLayer, NotShared, OutgoingFailure, unknown};
 use crate::names::MemoryLayerName;
 use crate::pages::{Pages, counted, listed};
 use crate::{STORAGE, open_device};
@@ -50,6 +50,7 @@ impl Storage {
         Ok(match argument.failure {
             abi::NONE => Ok(Outgoing { file, layer }),
             abi::NO_SUCH_LAYER => Err(OutgoingFailure::NoSuchLayer(NoSuchLayer { layer })),
+            abi::HEALING => Err(OutgoingFailure::Healing(LayerHealing { layer })),
             abi::NOT_SHARED => Err(OutgoingFailure::NotShared(NotShared { layer })),
             other => return Err(unknown(other)),
         })

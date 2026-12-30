@@ -20,6 +20,8 @@ pub const Store = opaque {};
 pub const File = opaque {};
 pub const Inode = opaque {};
 pub const Buckets = opaque {};
+pub const Mutex = opaque {};
+pub const Wake = opaque {};
 pub const VmFault = opaque {};
 
 pub const parallel = struct {
@@ -67,6 +69,15 @@ pub const lock = struct {
     extern fn virtax_buckets_free(table: *Buckets) void;
     extern fn virtax_bucket_lock(table: *Buckets, bucket: u32) void;
     extern fn virtax_bucket_unlock(table: *Buckets, bucket: u32) void;
+    extern fn virtax_heal_lock_new() ?*Mutex;
+    extern fn virtax_heal_lock_free(which: *Mutex) void;
+    extern fn virtax_heal_lock(which: *Mutex) void;
+    extern fn virtax_heal_unlock(which: *Mutex) void;
+    /// The lock of one region's healing (Heal.zig).
+    pub const newHeal = virtax_heal_lock_new;
+    pub const freeHeal = virtax_heal_lock_free;
+    pub const holdHeal = virtax_heal_lock;
+    pub const releaseHeal = virtax_heal_unlock;
     pub const hold = virtax_lock;
     pub const release = virtax_unlock;
     pub const newBuckets = virtax_buckets_new;
@@ -107,6 +118,10 @@ pub const store = struct {
     extern fn virtax_store_set(of: *Store, index: u64, page: *Page) c_int;
     extern fn virtax_store_unzero(of: *Store, index: u64, page: *Page) ?*Page;
     pub const set = virtax_store_set;
+    extern fn virtax_store_move(from: *Store, to: *Store, index: u64) void;
+    /// Moves the page `from` has at `index` into `to`, in place of what that
+    /// has there. It cannot fail, and the page is at no moment in neither.
+    pub const moveTo = virtax_store_move;
     pub const unzero = virtax_store_unzero;
     pub const new = virtax_store_new;
     pub const free = virtax_store_free;
@@ -151,6 +166,9 @@ pub const page = struct {
     extern fn virtax_zero_page() *Page;
     extern fn virtax_insert(fault: *VmFault, inserted: *Page, write: bool) u32;
     extern fn virtax_insert_near(fault: *VmFault, offset: i64, inserted: *Page) bool;
+    extern fn virtax_page_frame(which: *Page) u64;
+    /// The number of the page's frame.
+    pub const frame = virtax_page_frame;
     pub const new = virtax_page_new;
     /// Copies a page that may be lost: false, `to` then holding nothing to
     /// be used, when `from` is.
@@ -176,6 +194,28 @@ pub const heal = struct {
     /// `from`'s bytes in `into`, or false when `from` is marked or its
     /// memory answers the read with an error.
     pub const read = virtax_heal_read;
+    extern fn virtax_heal_tag(which: *Page, carried: u64) void;
+    extern fn virtax_heal_tag_of(which: *Page) u64;
+    extern fn virtax_heal_sum(of: *Page, seed: u64) u64;
+    extern fn virtax_heal_combine(into: *Page, with: *Page) void;
+    /// Has the page carry a number, which its frame keeps once it is lost.
+    pub const tag = virtax_heal_tag;
+    pub const tagOf = virtax_heal_tag_of;
+    /// The sum of the page's bytes, never 0.
+    pub const sum = virtax_heal_sum;
+    /// Makes `into` the exclusive or of itself and `with`.
+    pub const combine = virtax_heal_combine;
+};
+
+/// An eventfd of the caller's, signalled when there is something to heal.
+pub const wake = struct {
+    extern fn virtax_wake_get(descriptor: c_int, failed: *c_int) ?*Wake;
+    extern fn virtax_wake_signal(which: *Wake) void;
+    extern fn virtax_wake_put(which: *Wake) void;
+    /// The eventfd `descriptor` names, held, or null with why in `failed`.
+    pub const get = virtax_wake_get;
+    pub const signal = virtax_wake_signal;
+    pub const put = virtax_wake_put;
 };
 
 pub const file = struct {
@@ -299,6 +339,17 @@ pub const hooks = struct {
     /// has the kernel mark its frame. A module built without the hooks has an
     /// inline function here that destroys nothing (c/hooks.h).
     pub const destroy = virtax_heal_destroy;
+    extern fn virtax_heal_allocates(now: bool) void;
+    /// For the module's tests only (fail_heal_alloc): the allocations of this
+    /// task from here on are healing's, or no longer. A module built without
+    /// the hooks has an empty inline function here (c/hooks.h).
+    pub const healAllocates = virtax_heal_allocates;
+    extern fn virtax_hold_heal_off() void;
+    /// For the module's tests only (hold_heal_off): holds the turning off of
+    /// healing once a region's pages are moved, before its chain is put back.
+    /// A module built without the hooks has an empty inline function here
+    /// (c/hooks.h).
+    pub const holdHealOff = virtax_hold_heal_off;
 };
 
 pub const away = struct {

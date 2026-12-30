@@ -27,7 +27,7 @@ pub const Failure = enum(u32) {
     not_healing = 14,
     /// The processor or the kernel cannot mark a lost page, or read one and go on.
     cannot_survive_bad_read = 15,
-    /// A layer of the memory is still being received.
+    /// The memory is taken open: pages may still be laid into it.
     not_whole = 16,
     /// The step before is frozen and not yet safe.
     step_not_safe = 17,

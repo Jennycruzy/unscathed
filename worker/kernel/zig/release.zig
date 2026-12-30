@@ -1,16 +1,19 @@
 const kernel = @import("kernel.zig");
 const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
+const Heal = @import("Heal.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
 /// Gives back the own layer's pages of one group of the region, from `from`
 /// to `to` (one bucket's), under that bucket: each run of pages given back
-/// is unmapped once. How many were given back.
+/// is unmapped once. How many were given back: none while the region heals, whose
+/// layers below the one on top have the bytes a page given back would show.
 fn releaseGroup(region: *Region, from: u64, to: u64) u64 {
     const bucket = Region.bucketOf(from);
     kernel.lock.holdBucket(region.table, bucket);
     defer kernel.lock.releaseBucket(region.table, bucket);
+    if (Heal.of(region) != null) return 0;
     const own = @atomicLoad(*Chain, &region.chain, .acquire).top();
     if (own.is != .own) return 0;
     var released: u64 = 0;

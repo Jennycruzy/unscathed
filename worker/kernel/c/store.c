@@ -105,7 +105,7 @@ static u64 virtax_slot_of(void *entry)
 
 void *virtax_store_new(void)
 {
-	struct virtax_store *store = kzalloc(sizeof(*store), GFP_KERNEL);
+	struct virtax_store *store = virtax_heal_alloc_fails() ? NULL : kzalloc(sizeof(*store), GFP_KERNEL);
 
 	if (!store)
 		return NULL;
@@ -467,18 +467,13 @@ bool virtax_store_drop(struct xarray *store, u64 index, struct page *page)
 	return true;
 }
 
-int virtax_store_set(struct xarray *store, u64 index, struct page *page)
+/* Puts `page` at `index`, the caller's reference now the store's, in place of what is there, which is freed. */
+static int virtax_store_replace(struct xarray *store, u64 index, struct page *page, gfp_t gfp)
 {
-	void *old;
+	void *old = xa_store(store, index, page, gfp);
 
-	if (page == virtax_zero_page())
-		get_page(page);
-	old = xa_store(store, index, page, GFP_KERNEL);
-	if (xa_is_err(old)) {
-		if (page == virtax_zero_page())
-			put_page(page);
+	if (xa_is_err(old))
 		return xa_err(old);
-	}
 	virtax_holds(store, virtax_counted(page));
 	if (old && !xa_is_value(old)) {
 		bool counted = virtax_counted(old);
@@ -490,6 +485,36 @@ int virtax_store_set(struct xarray *store, u64 index, struct page *page)
 		virtax_away_counted(store, -1);
 	}
 	return 0;
+}
+
+int virtax_store_set(struct xarray *store, u64 index, struct page *page)
+{
+	int failed;
+
+	if (page == virtax_zero_page())
+		get_page(page);
+	failed = virtax_store_replace(store, index, page, GFP_KERNEL);
+	if (failed && page == virtax_zero_page())
+		put_page(page);
+	return failed;
+}
+
+/*
+ * Moves the page `from` has at `index` into `to`, in place of what that has
+ * there. The caller keeps every other changer of either store away, and none
+ * of `from`'s pages is put away. The page is in `to` before it leaves `from`.
+ * It cannot fail: turning healing off must not, so the store's node is waited
+ * for as long as it takes.
+ */
+void virtax_store_move(struct xarray *from, struct xarray *to, u64 index)
+{
+	void *page = xa_load(from, index);
+
+	if (WARN_ON_ONCE(!page || xa_is_value(page)))
+		return;
+	get_page(page);
+	virtax_store_replace(to, index, page, GFP_KERNEL | __GFP_NOFAIL);
+	put_page(virtax_store_take(from, index));
 }
 
 struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *page)

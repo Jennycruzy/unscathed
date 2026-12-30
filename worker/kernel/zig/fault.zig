@@ -1,6 +1,7 @@
 const kernel = @import("kernel.zig");
 const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
+const Heal = @import("Heal.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
@@ -36,12 +37,14 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
         const held = try chain.top().lookup(index);
         const page = held orelse (try chain.below(index, chain.depth - 1)) orelse kernel.page.zero();
         if (kernel.heal.bad(page)) return error.Lost;
+        Heal.tag(region, index, page);
         if (held == null) region.markMappedBelow(index);
         return kernel.page.insert(fault, page, false);
     }
     var copying = Copying{ .region = region, .index = index, .current = current };
     const own = try chain.owned(index, &copying);
     if (kernel.heal.bad(own.page)) return error.Lost;
+    Heal.tag(region, index, own.page);
     if (own.displaced != null) kernel.hooks.holdCopied();
     region.markWritten(index);
     // The page displaced is mapped in this region only where the region may
@@ -151,13 +154,36 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
             kernel.lock.holdBucket(region.table, bucket);
         }
     }
+    // Healing is being turned off, and moves the pages of the layer on top
+    // into the one below: a page given to it now would be lost with it.
+    while (Heal.settles(region)) {
+        if (current != null) {
+            region.zap(index, 1);
+            kernel.lock.releaseBucket(region.table, bucket);
+            return @intCast(kernel.fault.nopage());
+        }
+        kernel.lock.releaseBucket(region.table, bucket);
+        switch (kernel.fault.waiting(fault)) {
+            .not_at_all => return @intCast(kernel.fault.retry()),
+            .after_release => {
+                kernel.fault.release(fault);
+                kernel.nap();
+                return @intCast(kernel.fault.retry());
+            },
+            .in_place => if (kernel.away.dying()) return @intCast(kernel.fault.nopage()) else kernel.nap(),
+        }
+        kernel.lock.holdBucket(region.table, bucket);
+    }
     defer kernel.lock.releaseBucket(region.table, bucket);
     const brought = bringing(region, index);
     const answer = served(region, index, fault, write, current) catch |failure| {
         // Taken out of every mapping of the region, so that none goes on
         // reading or writing destroyed memory: each access faults, and is
         // answered as this one.
-        if (failure == error.Lost) region.zap(index, 1);
+        if (failure == error.Lost) {
+            region.zap(index, 1);
+            Heal.foundLost(region, index);
+        }
         return Layer.errno(failure);
     };
     if (brought) around(memory, region, offset, index, fault);

@@ -16,6 +16,7 @@ export fn virtax_storage_open(name: *const abi.Name, incoming: bool, layer: **La
         if (found.origin != .received or found.isWhole()) return -E.PERM;
         if (@cmpxchgStrong(bool, &found.filling, false, true, .acq_rel, .monotonic) != null) return -E.BUSY;
     } else {
+        if (found.healing) return @backingInt(abi.Failure.healing);
         if (found.is == .own) return @backingInt(abi.Failure.not_shared);
         if (!found.isWhole()) return -E.BUSY;
     }

@@ -76,6 +76,14 @@ static inline int virtax_heal_destroy(void *page)
 {
 	return -EOPNOTSUPP;
 }
+
+static inline void virtax_heal_allocates(bool now)
+{
+}
+
+static inline void virtax_hold_heal_off(void)
+{
+}
 #endif
 
 #endif

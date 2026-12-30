@@ -15,7 +15,15 @@ takers: u32,
 sealed_takes: u32,
 /// write() calls laying into the memory's regions now.
 laying: u32,
+/// Whether the memory heals. Every change but the last of a turn is made by
+/// the call that finds it `off` or `on`, under the module's lock, so that one
+/// call at a time turns it.
+healing: Healing,
+/// The file whose call turned healing on: once it goes, so does healing.
+healed_by: ?*anyopaque,
 next: ?*Memory,
+
+pub const Healing = enum { off, turning_on, on, turning_off };
 
 pub var all: ?*Memory = null;
 
@@ -36,6 +44,8 @@ pub fn create(name: abi.Name) ?*Memory {
         .takers = 0,
         .sealed_takes = 0,
         .laying = 0,
+        .healing = .off,
+        .healed_by = null,
         .next = all,
     };
     all = memory;
@@ -111,6 +121,26 @@ pub fn isTaken(memory: *Memory) bool {
 /// is laid into it. Under the module's lock.
 pub fn isSealed(memory: *Memory) bool {
     return @atomicLoad(u32, &memory.sealed_takes, .acquire) != 0;
+}
+
+/// Under the module's lock.
+pub fn isHealing(memory: *const Memory) bool {
+    return memory.healing != .off;
+}
+
+/// Whether any memory heals: then nothing is put away. Under the module's lock.
+pub fn anyHealing() bool {
+    var memory = all;
+    while (memory) |found| : (memory = found.next) if (found.isHealing()) return true;
+    return false;
+}
+
+/// Ends a turn: called by the one call that began it.
+pub fn setHealing(memory: *Memory, healing: Healing) void {
+    kernel.lock.hold();
+    defer kernel.lock.release();
+    memory.healing = healing;
+    if (healing == .off) memory.healed_by = null;
 }
 
 /// A write() begins laying into the memory, under the module's lock and

@@ -3,6 +3,7 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Chain = @import("Chain.zig");
 const Layer = @import("Layer.zig");
+const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
 const E = kernel.E;
@@ -130,6 +131,11 @@ fn margin(limit: u64) u64 {
 
 pub fn usedPages() u64 {
     return @atomicLoad(u64, &used, .acquire);
+}
+
+/// Whether pages are put away, being put away, or may be from here on.
+pub fn inUse() bool {
+    return limited() or usedPages() != 0 or flushingPages() != 0;
 }
 
 fn flushingPages() u64 {
@@ -739,7 +745,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
             break :blk advance() orelse return .none;
         };
         var index = hand;
-        if (@atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
+        if (@atomicLoad(u32, &layer.merging, .acquire) != 0 or layer.healing or !kernel.store.nextPage(layer.store, &index)) {
             if (advance() == null) {
                 wrapped += 1;
                 if (wrapped > 2) return .none;
@@ -921,6 +927,11 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
 const least_keep = 2;
 
 pub fn order(argument: *abi.PutAway) c_int {
+    // A healing layer's pages stay in memory, so a keep could not be held to.
+    if ((argument.into[0] != 0 or argument.keep != no_limit) and Memory.anyHealing()) {
+        argument.failure = .healing;
+        return 0;
+    }
     // Refused before anything of the put-away under way changes.
     if (argument.keep != no_limit and argument.keep / page_size < least_keep) {
         argument.failure = .keep_too_small;

@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi.zig");
+const Layer = @import("Layer.zig");
 const Region = @import("Region.zig");
 const kernel = @import("kernel.zig");
 
@@ -32,18 +33,33 @@ pub fn freshRegion() abi.Name {
         load = 0;
     }
     while (load == 0) load = kernel.random();
-    const prefix = "region-";
-    var name = std.mem.zeroes(abi.Name);
-    @memcpy(name[0..prefix.len], prefix);
-    const loaded = prefix.len + 16;
-    hexadecimal(load, name[prefix.len..loaded]);
-    name[loaded] = '-';
     while (true) {
         made += 1;
-        const digits = decimal(made, name[loaded + 1 ..]);
-        @memset(name[loaded + 1 + digits ..], 0);
+        const name = numbered("region-", load, made);
         if (Region.find(&name) == null) return name;
     }
+}
+
+/// The name of a layer of healing's: `heal-<seed>-<count>`, the seed of the
+/// region's sums in 16 hexadecimal digits, and the next count no layer has.
+/// Called under the module's lock.
+pub fn freshHeal(seed: u64, count: *u64) abi.Name {
+    while (true) {
+        count.* += 1;
+        const name = numbered("heal-", seed, count.*);
+        if (Layer.find(&name) == null) return name;
+    }
+}
+
+/// `<prefix><drawn>-<count>`, `drawn` in 16 hexadecimal digits.
+fn numbered(comptime prefix: []const u8, drawn: u64, count: u64) abi.Name {
+    var name = std.mem.zeroes(abi.Name);
+    @memcpy(name[0..prefix.len], prefix);
+    const end = prefix.len + 16;
+    hexadecimal(drawn, name[prefix.len..end]);
+    name[end] = '-';
+    _ = decimal(count, name[end + 1 ..]);
+    return name;
 }
 
 fn hexadecimal(value: u64, into: *[16]u8) void {
