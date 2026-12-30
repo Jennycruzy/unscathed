@@ -16,6 +16,7 @@ import pytest
 from google.protobuf.message import Message
 
 import virtax
+from virtax._dial import dialing
 from virtax._proto.virtax.control import inside_pb2
 
 from .fake import serving
@@ -113,6 +114,10 @@ def test_asyncio_a_call_cancelled_while_it_waits_for_its_connection_ends_at_once
             client = virtax.AsyncClient(at)
             with contextlib.suppress(virtax.VirtaxError):
                 await client.machine.get("mch_m1")
+            gone = dialing.port
+        # serving() gives the port back to whatever was dialed before it, in the whole suite a live stand-in control:
+        # the client keeps dialing the fake's own port, where nothing answers now, for the rest of this test.
+        before, dialing.port = dialing.port, gone
         try:
             moving = asyncio.ensure_future(client.machine.move("mch_m1"))
             await asyncio.sleep(0.1)
@@ -122,6 +127,7 @@ def test_asyncio_a_call_cancelled_while_it_waits_for_its_connection_ends_at_once
                 await moving
             assert time.monotonic() - started < 0.3
         finally:
+            dialing.port = before
             await client.aclose()
 
     asyncio.run(run())
