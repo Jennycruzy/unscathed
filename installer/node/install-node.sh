@@ -2365,29 +2365,38 @@ ensure_forwarding() {
 # the ways to its host services made here, before it starts under its unit's umask. systemd sets the units' own
 # directories so again at each start.
 keep_to_root() {
-    local keep=$1 run=$2 worker=$3 entry
-    if [ "$worker" -eq 1 ]; then
-        mkdir -p "$keep/services/host"
+    local keep=$1 run=$2 worker=$3 entry why
+    if [ "$worker" -eq 1 ] && ! why=$(mkdir -p "$keep/services/host" 2>&1); then
+        say "$keep/services/host could not be made: $why; the worker makes it at its start"
     fi
-    chmod 0711 "$keep"
+    close_to_others 0711 "$keep"
     for entry in "$keep"/* "$keep"/.[!.]*; do
         [ -e "$entry" ] || continue
         case "${entry##*/}" in
-        services) chmod 0711 "$entry" ;;
-        *) chmod go-rwx "$entry" ;;
+        services) close_to_others 0711 "$entry" ;;
+        *) close_to_others go-rwx "$entry" ;;
         esac
     done
     for entry in "$keep"/services/* "$keep"/services/.[!.]*; do
         [ -e "$entry" ] || continue
         case "${entry##*/}" in
-        host) chmod 0711 "$entry" ;;
-        *) chmod go-rwx "$entry" ;;
+        host) close_to_others 0711 "$entry" ;;
+        *) close_to_others go-rwx "$entry" ;;
         esac
     done
-    [ ! -d "$run" ] || chmod 0711 "$run"
+    [ ! -d "$run" ] || close_to_others 0711 "$run"
     for entry in "$run"/storage "$run"/vmm; do
-        [ ! -d "$entry" ] || chmod 0700 "$entry"
+        [ ! -d "$entry" ] || close_to_others 0700 "$entry"
     done
+}
+
+# Gives PATH the mode MODE, as keep_to_root closes it; a path that refuses it (a keep on a file system without modes,
+# an export that squashes root) is said, and the run goes on: a node that ran the day before is never stopped for it.
+close_to_others() {
+    local mode=$1 path=$2 why
+    if ! why=$(chmod "$mode" "$path" 2>&1); then
+        say "$path could not be closed to other users of this host: ${why:-chmod refused it}; what virtax keeps there can be read by them"
+    fi
 }
 
 mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax

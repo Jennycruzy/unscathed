@@ -11,12 +11,13 @@ fn function(name: &str) -> &'static str {
     crate::up::install_node_function(name).unwrap_or_else(|| panic!("install-node.sh has {name}"))
 }
 
-/// Runs install-node.sh's `keep_to_root` over `keep` and `run`, as a worker's run does when `worker`.
-fn keep_to_root(keep: &Path, run: &Path, worker: bool) {
+/// Runs install-node.sh's `keep_to_root` over `keep` and `run`, as a worker's run does when `worker`: what it said.
+fn keep_to_root(keep: &Path, run: &Path, worker: bool) -> String {
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\n{}\nkeep_to_root {} {} {}",
+            "set -euo pipefail\nsay() {{ printf '%s\\n' \"$*\"; }}\n{}\n{}\nkeep_to_root {} {} {}",
+            function("close_to_others"),
             function("keep_to_root"),
             keep.display(),
             run.display(),
@@ -29,6 +30,7 @@ fn keep_to_root(keep: &Path, run: &Path, worker: bool) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -349,4 +351,81 @@ fn install_node_closes_the_keep_before_anything_else_and_again_at_its_end() {
     assert!(script.contains(&format!("{made}{call}")), "first");
     assert!(script.ends_with(call), "last");
     assert_eq!(script.matches(call).count(), 2);
+}
+
+/// A name in the keep that refuses its mode (here a link to a file of root's, which no other user may change; on a
+/// host, a file system without modes or an export that squashes root) is said in install-node.sh's words, and the run
+/// goes on and closes the rest. Skipped, and said, as root, who may change that file.
+#[test]
+fn a_name_in_the_keep_that_cannot_be_closed_is_said_and_the_run_goes_on() {
+    let test = "a_name_in_the_keep_that_cannot_be_closed_is_said_and_the_run_goes_on";
+    if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").expect("self")) == 0 {
+        crate::stubs::say_skipped(&format!(
+            "SKIPPED {test}: root may change the file it is refused"
+        ));
+        return;
+    }
+    let root = TempDir::new().expect("a root");
+    let (keep, run) = open_keep(root.path());
+    std::os::unix::fs::symlink("/etc/hostname", keep.join("theirs")).expect("a link");
+    let said = keep_to_root(&keep, &run, true);
+    assert!(
+        said.contains(&format!(
+            "{} could not be closed to other users of this host: chmod: ",
+            keep.join("theirs").display()
+        )) && said
+            .trim_end()
+            .ends_with("; what virtax keeps there can be read by them"),
+        "{said}"
+    );
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert_eq!(
+        [
+            mode(&keep),
+            mode(&keep.join("worker")),
+            mode(&run.join("vmm"))
+        ],
+        [0o711, 0o700, 0o700],
+        "the rest is closed"
+    );
+}
+
+/// `up`'s look at the release a host runs reads its install's record, which is root's alone, through sudo: a user
+/// that is not root, as the cluster file's ssh user usually is, reads it so. Here the record is kept from this test's
+/// own user, and a stand-in sudo alone may read it.
+#[test]
+fn the_release_a_host_runs_is_read_through_sudo_by_a_user_that_is_not_root() {
+    let root = TempDir::new().expect("a root");
+    let (keep, bin) = (root.path().join("keep"), root.path().join("bin"));
+    std::fs::create_dir_all(&keep).expect("keep");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let record = keep.join("installed-server-version-worker");
+    std::fs::write(&record, "0.1.28\nsums\n").expect("the record");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).expect("closed");
+    crate::stubs::executable(
+        &bin.join("sudo"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = -n ] && shift\nchmod 0600 {record}\n\"$@\"\nstatus=$?\nchmod 0000 {record}\nexit $status\n",
+            record = record.display()
+        ),
+    );
+    let look = crate::up::release_look(&keep.display().to_string(), "worker");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(&look)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("sh runs");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "0.1.28",
+        "{look}"
+    );
 }
