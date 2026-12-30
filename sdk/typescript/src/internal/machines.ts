@@ -389,9 +389,15 @@ export class Machines$ implements Machines {
     }
     const given = options as W;
     const from = given["from"] as W;
+    const devices = options.devices ?? [];
+    // A machine from a point has the point's devices as well: a device given no name takes none of theirs.
+    const theirs =
+      "point" in from && devices.some((device) => device.name === "")
+        ? (await new Points$(this.wire).get(from["point"])).shape.devices.map((device) => device.name)
+        : [];
     const request: W = {
       ...describing(options as Described),
-      devices: (options.devices ?? []).map((device, index) => deviceIn(named(device, index, options.devices ?? []))),
+      devices: named(devices, theirs).map(deviceIn),
     };
     if (given["on"] !== undefined) request["on"] = given["on"];
     if ("point" in from) {
@@ -905,10 +911,20 @@ export class Machines$ implements Machines {
   }
 }
 
-function named(device: Device, index: number, all: readonly Device[]): Device {
-  if (device.name !== "") return device;
-  const sameKind = all.slice(0, index).filter((other) => other.kind === device.kind).length;
-  return { ...device, name: `${device.kind}${sameKind}` };
+/**
+ * The devices of a machine being made, each given no name given the next free name of its kind: free of every name the
+ * caller gave in the list, of the names given before it, and of `taken` (a point's own), as addDevice names one.
+ */
+function named(devices: readonly Device[], taken: readonly string[]): Device[] {
+  const used = new Set([...taken, ...devices.map((device) => device.name).filter((name) => name !== "")]);
+  return devices.map((device) => {
+    if (device.name !== "") return device;
+    let index = 0;
+    while (used.has(`${device.kind}${index}`)) index += 1;
+    const name = `${device.kind}${index}`;
+    used.add(name);
+    return { ...device, name };
+  });
 }
 
 export function failing<T>(error: Error): AsyncIterable<T> {
