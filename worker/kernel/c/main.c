@@ -45,6 +45,7 @@ static int __init virtax_host_init(void)
 	}
 	if (!virtax_host_ready())
 		return -ENODEV;
+	virtax_heal_init();
 	error = virtax_pages_init();
 	if (error)
 		return error;

@@ -86,6 +86,29 @@ pub enum PutAwayFailure {
     KeepTooSmall(#[from] KeepTooSmall),
 }
 
+/// Why the module refused a healing call, having done nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HealFailure {
+    #[error("the memory is healing already")]
+    Healing,
+    #[error("the memory is not healing, or not at the point this call is for")]
+    NotHealing,
+    #[error(
+        "this host cannot heal memory: its kernel cannot mark a lost page, or its processor cannot read one and go on"
+    )]
+    CannotSurviveBadRead,
+    #[error("a layer of the memory is still being received")]
+    NotWhole,
+    #[error("the step before is frozen and not yet safe")]
+    StepNotSafe,
+    #[error("the host module is putting memory away")]
+    PutAwayInUse,
+    #[error("a region of the memory has as many layers as it can")]
+    TooDeep,
+    #[error("a write lays into a region of the memory")]
+    Laying,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("no such memory")]
 pub struct NoSuchMemory {

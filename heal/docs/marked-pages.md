@@ -16,8 +16,17 @@ A copy up may also be the first to read destroyed memory. It copies with
 `copy_mc_to_kernel`, which ends in an error where a plain copy would panic the
 server, and has the frame marked (`worker/kernel/c/heal.c`, `virtax_heal_read`).
 That needs a processor with fast string copies (ERMS) and a kernel with
-`CONFIG_MEMORY_FAILURE` and `CONFIG_X86_MCE`; on a host without them the module
-loads and runs as ever, and such a read ends as a plain one does.
+`CONFIG_MEMORY_FAILURE` and `CONFIG_X86_MCE`. On a host without them the module
+loads and runs as ever, and refuses to turn healing on
+(`cannot_survive_bad_read`).
+
+## The calls
+
+The calls on `/dev/virtax-memory` that heal a memory are part of ABI 3
+(`worker/kernel/c/abi.h`, `VIRTAX_MEMORY_HEAL_*`; in Rust, `Memory::heal_on`
+and those beside it). This module declares them and heals no memory yet:
+`HEAL_COUNTS` answers that healing is off, and every other call is refused as
+`not_healing`.
 
 ## Trying it
 
@@ -29,5 +38,6 @@ The module's tests destroy pages with the parameters of a build with test hooks:
   the one last mapped into the memory. The bytes are gone and the frame is
   marked; there is no hardware trap.
 - `heal_frame`: the number of the frame last destroyed.
+- `heal_no_erms`: set to 1, the module takes the processor for one without ERMS.
 
     VIRTAX_TRY_FILTER=heal:: worker/kernel/try/stock 6.17

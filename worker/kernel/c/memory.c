@@ -65,6 +65,31 @@ static long virtax_memory_seal(struct file *file)
 	return already ? 1 : 0;
 }
 
+/*
+ * A healing call on the memory this file has taken. Its argument is copied
+ * in before the call and out after it, so that no copy to or from the caller
+ * is made under a lock of the module's.
+ */
+static long virtax_memory_heal(struct file *file, unsigned int command, unsigned long argument)
+{
+	union {
+		struct virtax_heal call;
+		struct virtax_heal_counts counts;
+	} heal;
+	void *memory = virtax_taken_memory(file);
+	size_t size = _IOC_SIZE(command);
+	int error;
+
+	if (!memory)
+		return -EINVAL;
+	if (copy_from_user(&heal, (void __user *)argument, size))
+		return -EFAULT;
+	error = virtax_heal_ioctl(memory, command, &heal);
+	if (error)
+		return error;
+	return copy_to_user((void __user *)argument, &heal, size) ? -EFAULT : 0;
+}
+
 static long virtax_memory_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
 	struct virtax_taken *taken;
@@ -72,12 +97,26 @@ static long virtax_memory_unlocked_ioctl(struct file *file, unsigned int command
 	void *inode;
 	void *memory;
 
-	if (command == VIRTAX_MEMORY_RELEASE)
+	switch (command) {
+	case VIRTAX_MEMORY_RELEASE:
 		return virtax_memory_release_pages(file, argument);
-	if (command == VIRTAX_MEMORY_SEAL)
+	case VIRTAX_MEMORY_SEAL:
 		return virtax_memory_seal(file);
-	if (command != VIRTAX_MEMORY_TAKE)
+	case VIRTAX_MEMORY_HEAL_ON:
+	case VIRTAX_MEMORY_HEAL_BUILD:
+	case VIRTAX_MEMORY_HEAL_STEP:
+	case VIRTAX_MEMORY_HEAL_SAFE:
+	case VIRTAX_MEMORY_HEAL_BACK:
+	case VIRTAX_MEMORY_HEAL_NOW:
+	case VIRTAX_MEMORY_HEAL_PATROL:
+	case VIRTAX_MEMORY_HEAL_OFF:
+	case VIRTAX_MEMORY_HEAL_COUNTS:
+		return virtax_memory_heal(file, command, argument);
+	case VIRTAX_MEMORY_TAKE:
+		break;
+	default:
 		return -ENOTTY;
+	}
 	if (copy_from_user(&take, (void __user *)argument, sizeof(take)))
 		return -EFAULT;
 	if (take.mode & ~VIRTAX_TAKE_OPEN)

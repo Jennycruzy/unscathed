@@ -230,7 +230,7 @@ outside = "eth0"
 # Once machines hold more than `keep` bytes of RAM (defaults to host RAM minus
 # max(2 GiB, RAM/16)), untouched pages spill into `file`, which the worker creates
 # and preallocates to `size` at its start (the disk must have that room). Needs the
-# host module of this release (ABI 2); refuses move_reader = "mapping" and
+# host module, of ABI 2 or later; refuses move_reader = "mapping" and
 # move_self_check = true. Remove it and restart the worker to turn it off.
 # Said once for every worker; a worker's own `put_away` wins.
 # put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }

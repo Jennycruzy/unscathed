@@ -1,8 +1,10 @@
-//! Pages whose memory is destroyed, for the tests to destroy them.
+//! Healing: the calls on a memory that rebuild its lost pages.
 //!
 //! The order its locks are taken in: the module's lock, then one bucket of
-//! one region.
+//! one region. No page is looped over under the module's lock, and nothing
+//! is copied to or from the caller under either.
 
+const std = @import("std");
 const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Chain = @import("Chain.zig");
@@ -10,6 +12,36 @@ const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
 const E = kernel.E;
+
+/// A healing call on a taken memory (c/memory.c), its argument the module's
+/// copy. No region heals yet: the call that turns healing on says first
+/// whether this host could, and every other finds the memory not healing.
+export fn virtax_heal_ioctl(memory: *Memory, command: u32, argument: [*]u8) callconv(.c) c_int {
+    _ = memory;
+    switch (command) {
+        abi.memory.heal_on => {
+            const call: *abi.Heal = @ptrCast(@alignCast(argument));
+            call.failure = if (kernel.heal.survives()) .not_healing else .cannot_survive_bad_read;
+        },
+        abi.memory.heal_build,
+        abi.memory.heal_step,
+        abi.memory.heal_safe,
+        abi.memory.heal_back,
+        abi.memory.heal_now,
+        abi.memory.heal_patrol,
+        abi.memory.heal_off,
+        => {
+            const call: *abi.Heal = @ptrCast(@alignCast(argument));
+            call.failure = .not_healing;
+        },
+        abi.memory.heal_counts => {
+            const counts: *abi.HealCounts = @ptrCast(@alignCast(argument));
+            counts.* = std.mem.zeroes(abi.HealCounts);
+        },
+        else => return -E.NOTTY,
+    }
+    return 0;
+}
 
 /// Which page of a region at an index a test destroys, as c/heal.c names
 /// them (virtax_heal_places).

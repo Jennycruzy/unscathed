@@ -2862,6 +2862,7 @@ pub(crate) fn test_hooks() {
     hook("hold_merge_gathered");
     hook("heal_hit");
     hook("heal_frame");
+    hook("heal_no_erms");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {

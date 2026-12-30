@@ -3,6 +3,7 @@ mod control;
 pub mod externs;
 mod failures;
 pub mod frames;
+mod heal;
 mod memory;
 mod names;
 mod pages;
@@ -15,11 +16,12 @@ use std::path::Path;
 
 pub use control::{Control, Held, Keeping, Listed, Told};
 pub use failures::{
-    CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, InMemory, KeepTooSmall,
-    LayerExists, LayerInUse, LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchMemory,
-    NoSuchRegion, NotShared, NotTogether, OutgoingFailure, PutAwayFailure, RegionInUse,
-    RemoveFailure, Unencodable, WriteFailure,
+    CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, HealFailure, InMemory,
+    KeepTooSmall, LayerExists, LayerInUse, LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer,
+    NoSuchMemory, NoSuchRegion, NotShared, NotTogether, OutgoingFailure, PutAwayFailure,
+    RegionInUse, RemoveFailure, Unencodable, WriteFailure,
 };
+pub use heal::{HealAnswer, HealCounts, HealState, HealStop, Healed};
 pub use memory::{Memory, Sealed};
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};
 pub use pages::Pages;
@@ -36,10 +38,11 @@ const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_ou
 pub const ABI_PARAMETER: &str = "/sys/module/virtax_host/parameters/abi";
 const MODULE: &str = "/sys/module/virtax_host";
 
-/// The numbers of the module's ABI this build can use: 2, and 1, which has
-/// no regions listing ([`Control::regions`] says None) and lays past keep
-/// with no bound (no [`NoRoom`]).
-pub const KNOWN_ABIS: &[u32] = &[1, abi::VERSION];
+/// The numbers of the module's ABI this build can use: 3; 2, which has no
+/// healing calls (they fail with ENOTTY); and 1, which has no regions
+/// listing either ([`Control::regions`] says None) and lays past keep with
+/// no bound (no [`NoRoom`]).
+pub const KNOWN_ABIS: &[u32] = &[1, 2, abi::VERSION];
 
 /// The number of the ABI the loaded host module speaks, from its parameter
 /// `abi`; None when no host module is loaded. A module from before it said
@@ -123,6 +126,12 @@ mod tests {
         );
         std::fs::write(module.join("parameters/abi"), format!("{}\n", abi::VERSION)).unwrap();
         assert_eq!(known_abi_at(&module).unwrap(), Some(abi::VERSION));
+        std::fs::write(module.join("parameters/abi"), "2\n").unwrap();
+        assert_eq!(
+            known_abi_at(&module).unwrap(),
+            Some(2),
+            "the ABI before healing is still known"
+        );
         std::fs::write(module.join("parameters/abi"), "99\n").unwrap();
         let refused = known_abi_at(&module).unwrap_err().to_string();
         assert!(refused.contains("speaks ABI 99"), "{refused}");
@@ -252,5 +261,7 @@ mod tests {
         assert_eq!(size_of::<abi::Held>(), 40);
         assert_eq!(size_of::<abi::Open>(), 64 + 16);
         assert_eq!(size_of::<abi::Runs>(), 24);
+        assert_eq!(size_of::<abi::Heal>(), 24 + 32);
+        assert_eq!(size_of::<abi::HealCounts>(), 21 * 8 + 8);
     }
 }

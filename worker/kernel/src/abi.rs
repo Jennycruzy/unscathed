@@ -2,7 +2,7 @@ pub const NAME_SIZE: usize = 64;
 pub const PATH_SIZE: usize = 4096;
 pub const MOST_LAYERS: usize = 64;
 /// The number of this ABI, as abi.h and abi.zig say it.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub type Name = [u8; NAME_SIZE];
 pub type Path = [u8; PATH_SIZE];
@@ -20,6 +20,14 @@ pub const NOT_TOGETHER: u32 = 9;
 pub const NO_ROOM: u32 = 10;
 pub const IN_MEMORY: u32 = 11;
 pub const KEEP_TOO_SMALL: u32 = 12;
+pub const HEALING: u32 = 13;
+pub const NOT_HEALING: u32 = 14;
+pub const CANNOT_SURVIVE_BAD_READ: u32 = 15;
+pub const NOT_WHOLE: u32 = 16;
+pub const STEP_NOT_SAFE: u32 = 17;
+pub const PUT_AWAY_IN_USE: u32 = 18;
+pub const TOO_DEEP: u32 = 19;
+pub const LAYING: u32 = 20;
 
 pub const PROVIDED: u32 = 0;
 pub const SHARED: u32 = 1;
@@ -298,6 +306,76 @@ pub struct Take {
 /// Takes a memory open: write() may lay into it until the taker seals it.
 pub const TAKE_OPEN: u32 = 1;
 
+/// The argument of every healing call but [`heal_counts`].
+#[repr(C)]
+pub struct Heal {
+    /// Safe and back, in: the step meant. Step, out: the step just frozen. Safe and back, out: the safe step.
+    pub step: u64,
+    /// Patrol, in: how many pages to read. Out: how many pages were gone through.
+    pub pages: u64,
+    /// Patrol, in and out: the page to go on from.
+    pub next: u64,
+    /// On, in: an eventfd signalled when there is something to heal, or -1 for none.
+    pub wake: i32,
+    pub answer: u32,
+    pub failure: u32,
+    /// Now, out: how many lost frames of this memory were found.
+    pub found: u32,
+    /// Now, out: how many pages were rebuilt.
+    pub rebuilt: u32,
+    /// Now, out: how many parity pages were made again.
+    pub parity_made: u32,
+    /// Now, out: how many lost frames belong to no healing region.
+    pub not_ours: u32,
+    pub reserved: u32,
+}
+
+pub const HEAL_DONE: u32 = 0;
+pub const HEAL_BACK: u32 = 1;
+pub const HEAL_STOPPED: u32 = 2;
+pub const HEAL_CALLED_OFF: u32 = 3;
+
+/// What healing has done to the memory since it was turned on, and how it
+/// stands; all zeroes for a memory that is not healing. Each field is told
+/// in abi.h.
+#[repr(C)]
+pub struct HealCounts {
+    pub step: u64,
+    pub safe_step: u64,
+    pub steps_made: u64,
+    pub steps_safe: u64,
+    pub hits_found: u64,
+    pub rebuilt: u64,
+    pub parity_made: u64,
+    pub stepped_back: u64,
+    pub stopped: u64,
+    pub silent: u64,
+    pub not_ours: u64,
+    pub before_on: u64,
+    pub patrolled: u64,
+    pub retired_frames: u64,
+    pub parity_pages: u64,
+    pub heal_layers: u64,
+    pub last_bad_frame: u64,
+    pub last_bad_index: u64,
+    pub walk_us_last: u64,
+    pub fold_us_max: u64,
+    pub stop_reason: u64,
+    pub state: u32,
+    pub reserved: u32,
+}
+
+pub const HEAL_OFF: u32 = 0;
+pub const HEAL_BUILDING: u32 = 1;
+pub const HEAL_BUILT: u32 = 2;
+pub const HEAL_ON: u32 = 3;
+pub const HEAL_HAS_STOPPED: u32 = 4;
+
+const _: () = assert!(
+    size_of::<Heal>() == 56 && size_of::<HealCounts>() == 176,
+    "the healing structs are the size abi.h and abi.zig have them"
+);
+
 nix::ioctl_readwrite!(import, b'x', 1, Import);
 nix::ioctl_readwrite!(create, b'x', 2, Create);
 nix::ioctl_readwrite!(export, b'x', 3, Export);
@@ -317,6 +395,15 @@ nix::ioctl_readwrite!(regions, b'x', 16, Regions);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_none!(seal, b'x', 3);
+nix::ioctl_readwrite!(heal_on, b'x', 4, Heal);
+nix::ioctl_readwrite!(heal_build, b'x', 5, Heal);
+nix::ioctl_readwrite!(heal_step, b'x', 6, Heal);
+nix::ioctl_readwrite!(heal_safe, b'x', 7, Heal);
+nix::ioctl_readwrite!(heal_back, b'x', 8, Heal);
+nix::ioctl_readwrite!(heal_now, b'x', 9, Heal);
+nix::ioctl_readwrite!(heal_patrol, b'x', 10, Heal);
+nix::ioctl_readwrite!(heal_off, b'x', 11, Heal);
+nix::ioctl_readwrite!(heal_counts, b'x', 12, HealCounts);
 nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
 nix::ioctl_readwrite!(incoming, b'x', 2, Open);
 nix::ioctl_readwrite!(pages, b'x', 3, Runs);
@@ -340,5 +427,5 @@ macro_rules! plain {
 
 plain!(
     Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
-    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions
+    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions, Heal, HealCounts
 );

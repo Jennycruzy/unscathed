@@ -2,7 +2,7 @@ pub const name_size = 64;
 pub const path_size = 4096;
 pub const most_layers = 64;
 /// The number of this ABI, as abi.h and src/abi.rs say it.
-pub const version: u32 = 2;
+pub const version: u32 = 3;
 
 pub const Name = [name_size]u8;
 pub const Path = [path_size]u8;
@@ -21,6 +21,22 @@ pub const Failure = enum(u32) {
     no_room = 10,
     in_memory = 11,
     keep_too_small = 12,
+    /// Healing holds the region or layer the call names, or the memory heals already.
+    healing = 13,
+    /// A healing call on a memory that is not healing, or not at the point the call is for.
+    not_healing = 14,
+    /// The processor or the kernel cannot mark a lost page, or read one and go on.
+    cannot_survive_bad_read = 15,
+    /// A layer of the memory is still being received.
+    not_whole = 16,
+    /// The step before is frozen and not yet safe.
+    step_not_safe = 17,
+    /// Pages are being put away.
+    put_away_in_use = 18,
+    /// The region has as many layers as it can.
+    too_deep = 19,
+    /// A write() lays into the region.
+    laying = 20,
 };
 
 pub const Is = enum(u32) {
@@ -266,6 +282,77 @@ pub const Take = extern struct {
     mode: u32,
 };
 
+/// The argument of every healing call but `heal_counts`.
+pub const Heal = extern struct {
+    /// Safe and back, in: the step meant. Step, out: the step just frozen. Safe and back, out: the safe step.
+    step: u64,
+    /// Patrol, in: how many pages to read. Out: how many pages were gone through.
+    pages: u64,
+    /// Patrol, in and out: the page to go on from.
+    next: u64,
+    /// On, in: an eventfd signalled when there is something to heal, or -1 for none.
+    wake: i32,
+    answer: HealAnswer,
+    failure: Failure,
+    /// Now, out: how many lost frames of this memory were found.
+    found: u32,
+    /// Now, out: how many pages were rebuilt.
+    rebuilt: u32,
+    /// Now, out: how many parity pages were made again.
+    parity_made: u32,
+    /// Now, out: how many lost frames belong to no healing region.
+    not_ours: u32,
+    reserved: u32,
+};
+
+pub const HealAnswer = enum(u32) {
+    /// The call did what it was asked.
+    done = 0,
+    /// What is not safe was lost: the machine must go back to the safe step.
+    back = 1,
+    /// A page is lost for good: the machine must stop.
+    stopped = 2,
+    /// A back called the safe off.
+    called_off = 3,
+};
+
+pub const HealState = enum(u32) {
+    off = 0,
+    building = 1,
+    built = 2,
+    on = 3,
+    stopped = 4,
+};
+
+/// What healing has done to the memory since it was turned on, and how it
+/// stands; `state` off and nothing else for a memory that is not healing.
+/// Each field is told in abi.h.
+pub const HealCounts = extern struct {
+    step: u64,
+    safe_step: u64,
+    steps_made: u64,
+    steps_safe: u64,
+    hits_found: u64,
+    rebuilt: u64,
+    parity_made: u64,
+    stepped_back: u64,
+    stopped: u64,
+    silent: u64,
+    not_ours: u64,
+    before_on: u64,
+    patrolled: u64,
+    retired_frames: u64,
+    parity_pages: u64,
+    heal_layers: u64,
+    last_bad_frame: u64,
+    last_bad_index: u64,
+    walk_us_last: u64,
+    fold_us_max: u64,
+    stop_reason: u64,
+    state: HealState,
+    reserved: u32,
+};
+
 const kind = 'x';
 
 fn readWrite(comptime number: u8, comptime T: type) u32 {
@@ -297,6 +384,15 @@ pub const control = struct {
 
 pub const memory = struct {
     pub const take = readWrite(1, Take);
+    pub const heal_on = readWrite(4, Heal);
+    pub const heal_build = readWrite(5, Heal);
+    pub const heal_step = readWrite(6, Heal);
+    pub const heal_safe = readWrite(7, Heal);
+    pub const heal_back = readWrite(8, Heal);
+    pub const heal_now = readWrite(9, Heal);
+    pub const heal_patrol = readWrite(10, Heal);
+    pub const heal_off = readWrite(11, Heal);
+    pub const heal_counts = readWrite(12, HealCounts);
 };
 
 pub const storage = struct {
@@ -307,7 +403,8 @@ pub const storage = struct {
 };
 
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take, Heal, HealCounts }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
+    if (@sizeOf(Heal) != 56 or @sizeOf(HealCounts) != 176) @compileError("the healing structs are 56 and 176 bytes, as abi.h and src/abi.rs have them");
 }

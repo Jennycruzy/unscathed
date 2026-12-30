@@ -1,7 +1,27 @@
 #include <linux/highmem.h>
 #include <linux/page-flags.h>
+#ifdef CONFIG_X86
+#include <asm/cpufeature.h>
+#endif
 
 #include "virtax.h"
+
+/*
+ * Whether this host can lose a page and go on: said once, as the module
+ * loads. The kernel must mark a lost page (CONFIG_MEMORY_FAILURE) and take
+ * the machine check of one (CONFIG_X86_MCE), and a kernel read of it must
+ * end in an error: copy_mc_to_kernel does that with the processor's fast
+ * string copy (ERMS), and without it is a plain memcpy, whose machine check
+ * is the whole server's panic.
+ */
+static bool virtax_survives __ro_after_init;
+
+void __init virtax_heal_init(void)
+{
+#if defined(CONFIG_X86) && defined(CONFIG_ARCH_HAS_COPY_MC) && defined(CONFIG_MEMORY_FAILURE) && defined(CONFIG_X86_MCE)
+	virtax_survives = boot_cpu_has(X86_FEATURE_ERMS);
+#endif
+}
 
 /* Always false on a kernel without CONFIG_MEMORY_FAILURE, which marks none. */
 bool virtax_heal_bad(struct page *page)
@@ -26,6 +46,10 @@ bool virtax_heal_read(struct page *into, struct page *from)
 #include <linux/string.h>
 
 #include "abi.h"
+
+static bool heal_no_erms;
+module_param(heal_no_erms, bool, 0600);
+MODULE_PARM_DESC(heal_no_erms, "for tests: the module takes the processor for one that cannot read a lost page and go on");
 
 static ulong heal_frame;
 module_param(heal_frame, ulong, 0400);
@@ -82,3 +106,12 @@ int virtax_heal_destroy(struct page *page)
 #endif
 }
 #endif
+
+bool virtax_heal_survives(void)
+{
+#ifdef VIRTAX_TEST_HOOKS
+	if (READ_ONCE(heal_no_erms))
+		return false;
+#endif
+	return virtax_survives;
+}

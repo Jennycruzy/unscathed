@@ -163,8 +163,12 @@ pub const page = struct {
 
 /// What a page whose memory is destroyed asks of the kernel (c/heal.c).
 pub const heal = struct {
+    extern fn virtax_heal_survives() bool;
     extern fn virtax_heal_bad(which: *Page) bool;
     extern fn virtax_heal_read(into: *Page, from: *Page) bool;
+    /// Whether the kernel can mark a lost page and the processor read one
+    /// and go on.
+    pub const survives = virtax_heal_survives;
     /// Whether the kernel has marked the page's memory as destroyed.
     pub const bad = virtax_heal_bad;
     /// `from`'s bytes in `into`, or false when `from` is marked or its

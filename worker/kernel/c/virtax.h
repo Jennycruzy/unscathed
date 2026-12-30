@@ -33,8 +33,11 @@ int virtax_storage_lay(void *layer, u64 first, u64 count, struct page **pages, b
 		       u64 bytes, u64 *laid);
 void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
+int virtax_heal_ioctl(void *memory, u32 command, void *argument);
 int virtax_heal_hit_at(const char *memory, u32 region, u32 place, u64 index);
 
+void virtax_heal_init(void);
+bool virtax_heal_survives(void);
 bool virtax_heal_bad(struct page *page);
 bool virtax_heal_read(struct page *into, struct page *from);
 int virtax_heal_destroy(struct page *page);

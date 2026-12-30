@@ -6,7 +6,7 @@
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
-use virtax_host_module::{Memory, PAGE};
+use virtax_host_module::{HealFailure, HealState, Memory, PAGE};
 use virtax_machine::Bytes;
 
 use crate::away::{
@@ -340,4 +340,57 @@ fn a_marked_page_is_never_put_away() {
     assert_eq!(touch(&mapping, MARKED + 1, None), Ok(0x44));
     removed(&control, vec![(region, mapping)]);
     drop(away);
+}
+
+/// Sets a module parameter of the tests to 1 until dropped.
+struct Set(&'static str);
+
+impl Set {
+    fn on(name: &'static str) -> Self {
+        std::fs::write(hook(name), "1\n").expect("the module takes it");
+        Self(name)
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        let _ = std::fs::write(hook(self.0), "0\n");
+    }
+}
+
+/// Healing is refused, by its own name, on a host whose processor cannot
+/// read a lost page and go on; on one that can, a memory that is not healing
+/// answers so to every healing call, and counts nothing.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn healing_is_refused_on_a_kernel_or_processor_that_cannot_mark_or_survive_a_bad_page() {
+    test_hooks();
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let (region, mapping) = mapped(&control, 16, &[], &format!("heal-refused-{run}"));
+    let healing = &mapping.memory;
+    let without = Set::on("heal_no_erms");
+    assert_eq!(
+        healing.heal_on(None).unwrap(),
+        Err(HealFailure::CannotSurviveBadRead)
+    );
+    drop(without);
+    for (call, answered) in [
+        ("on", healing.heal_on(None)),
+        ("build", healing.heal_build()),
+        ("step", healing.heal_step()),
+        ("safe", healing.heal_safe(1)),
+        ("back", healing.heal_back(0)),
+        ("now", healing.heal_now()),
+        ("patrol", healing.heal_patrol(0, 16)),
+        ("off", healing.heal_off()),
+    ] {
+        assert_eq!(answered.unwrap(), Err(HealFailure::NotHealing), "{call}");
+    }
+    let counts = healing.heal_counts().unwrap();
+    assert_eq!(
+        (counts.state, counts.stopped_for, counts.hits_found),
+        (HealState::Off, None, 0)
+    );
+    removed(&control, vec![(region, mapping)]);
 }
