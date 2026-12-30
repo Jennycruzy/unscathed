@@ -1031,6 +1031,7 @@ async fn preflight(
     failed.extend(ingress_beside_worker(spec, &hosts));
     let (short, mut below) = memory_by_host(spec, &hosts, &memory);
     failed.extend(short);
+    failed.extend(keep_refused(spec, &memory));
     below.extend(keep_by_host(spec, &memory));
     match crate::issuer::judged(spec, &issuers) {
         crate::issuer::Judged::Fine => {}
@@ -2521,6 +2522,51 @@ pub(crate) fn keep_by_host(spec: &ClusterSpec, memory: &BTreeMap<String, u64>) -
                     shown_at_most(most)
                 )
             })
+        })
+        .collect()
+}
+
+/// The least keep the host module takes (worker:keep): two of its pages of 4 KiB, which it alone works in, as one
+/// touch of a machine's memory may take two.
+pub(crate) const LEAST_KEEP: u64 = 2 * 4096;
+
+/// Each worker whose machines' keep is under [`LEAST_KEEP`] (worker:keep): with less every touch of a machine waits
+/// for room for ever. Refused before any host is changed, in the worker's own words: a keep set so, and a put_away
+/// without a keep on a host whose memory leaves its machines under that, each naming the host, the keep and the
+/// host's memory. A worker without put_away is not judged, nor one without a keep whose host did not say its memory.
+pub(crate) fn keep_refused(spec: &ClusterSpec, memory: &BTreeMap<String, u64>) -> Vec<String> {
+    spec.worker
+        .iter()
+        .filter_map(|node| {
+            let put_away = node.put_away.as_ref()?;
+            let have = memory.get(&node.name).copied();
+            match put_away.keep {
+                Some(keep) => (keep.0 < LEAST_KEEP).then(|| {
+                    format!(
+                        "worker '{}' ({}): put_away.keep is {} bytes on {}, under the {LEAST_KEEP} bytes the host module takes at the least (two pages: one touch of a machine's memory may take two, and with less every touch would wait for room for ever): give it a larger keep; the installer changes nothing",
+                        node.name,
+                        node.ssh,
+                        keep.0,
+                        match have {
+                            Some(have) => format!("a host with {} of memory", shown(have)),
+                            None => "a host that did not say its memory".to_owned(),
+                        }
+                    )
+                }),
+                None => {
+                    let have = have?;
+                    let own = host_s_own(have);
+                    (have.saturating_sub(own) < LEAST_KEEP).then(|| {
+                        format!(
+                            "worker '{}' ({}): put_away is set with no keep on a host with {} of memory, which the host needs for itself ({}: 2 GiB, or a sixteenth of its memory where that is more), so this host is too small for put_away: give it more memory, or set put_away.keep; the installer changes nothing",
+                            node.name,
+                            node.ssh,
+                            shown(have),
+                            shown(own)
+                        )
+                    })
+                }
+            }
         })
         .collect()
 }
