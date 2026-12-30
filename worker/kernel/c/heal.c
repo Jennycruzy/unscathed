@@ -230,8 +230,9 @@ MODULE_PARM_DESC(heal_audit, "for tests: a memory's name has its parity and sums
 
 /*
  * For the module's tests: set to N, the N-th allocation healing makes from
- * then on, in turning on, building, freezing a step or making it safe, fails, as on a host short of memory: its
- * own, a page, or one of the freeze it makes. It counts down to 0.
+ * then on, in turning on, building, freezing a step or making it safe, fails,
+ * as on a host short of memory: its own, a page, or one of the freeze or the
+ * merge it makes. It counts down to 0.
  */
 static uint fail_heal_alloc;
 module_param(fail_heal_alloc, uint, 0600);

@@ -5,13 +5,14 @@
 use super::steps::{goes_back, has_what_was_written, on, step, stops, two, while_written};
 use super::*;
 
-/// A region over a base and a layer frozen before healing, healing, with one
-/// step safe on top: a page of each, and the byte 100 it has.
+/// A page of each layer [`over_layers`] makes, from the base up.
 const FROM_BASE: u64 = 10;
 const FROZEN_BEFORE: u64 = 21;
 const KNOWN_OWN: u64 = 35;
 const FROM_STEP: u64 = 44;
 
+/// A region over a layer of a file and one frozen before healing, healing, with
+/// a step safe on top of what was its own.
 fn over_layers(control: &Opened, base: &Base, size: u64, name: &str) -> (Region, Mapping) {
     let (region, mapping) = mapped(control, size, std::slice::from_ref(&base.layer), name);
     mapping.write(FROZEN_BEFORE, 0x21);
@@ -288,8 +289,8 @@ fn a_lost_page_that_two_come_upon_is_replaced_once() {
         let first = scope.spawn(move || address.read(3));
         held.reached();
         assert_eq!(read_out_of(&control, &region, 3).unwrap()[100], 3);
-        let frame = mapping.memory.heal_counts().unwrap();
-        assert_eq!(frame.rebuilt, 1, "by the one that was not held");
+        let counts = mapping.memory.heal_counts().unwrap();
+        assert_eq!(counts.rebuilt, 1, "by the one that was not held");
         drop(held);
         first.join().expect("the read ends");
     });
