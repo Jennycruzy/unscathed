@@ -44,7 +44,7 @@ void virtax_bucket_unlock(struct mutex *table, u32 bucket)
 }
 
 /*
- * The lock of one region's healing: a mutex of its own class, apart from the
+ * The lock of one memory's healing: a mutex of its own class, apart from the
  * buckets', as it is held while a bucket is taken.
  */
 struct mutex *virtax_heal_lock_new(void)

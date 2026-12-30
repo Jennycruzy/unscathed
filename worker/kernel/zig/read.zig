@@ -2,7 +2,9 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
+const Heal = @import("Heal.zig");
 const Layer = @import("Layer.zig");
+const losses = @import("losses.zig");
 const Region = @import("Region.zig");
 const runs = @import("runs.zig");
 
@@ -131,6 +133,9 @@ fn copied(page: *kernel.Page, bounce: ?*kernel.Page, copy: *?*kernel.Page) Layer
 /// are, but for a page of the region's own layer the machine writes through
 /// its mapping, which a read never kept out. One whose memory is destroyed
 /// fails the read (-EHWPOISON): it is neither zeros nor what is left of it.
+/// Where the region heals the page is made again first, and the read goes on
+/// from it; while its memory must go back to the safe step the read fails, as
+/// what the region has is then of two steps.
 pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, capacity: u64, told: *u64) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
     const scratch = kernel.heap.make(Scratch) orelse return -E.NOMEM;
@@ -163,24 +168,35 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
         if (failed == 0) readAways(scratch, index, looked) catch |failure| {
             failed = Layer.errno(failure);
         };
+        if (failed == 0 and Heal.mustGoBack(region)) failed = Layer.errno(error.Lost);
         kernel.lock.releaseBucket(region.table, bucket);
+        // The page the read stopped at, to be healed and read from again.
+        var lost: ?u64 = null;
         for (held[0..looked], bounces[0..looked], index..) |found, bounce, at| {
             const page = found orelse {
-                if (failed == 0) writer.add(at, 1);
+                if (failed == 0 and lost == null) writer.add(at, 1);
                 continue;
             };
-            if (failed == 0) {
+            if (failed == 0 and lost == null) {
                 if (copied(page, bounce, &scratch.copy)) |copy| {
                     if (copy == kernel.page.zero() or kernel.page.isZero(copy))
                         writer.add(at, 1)
                     else
                         failed = kernel.page.toUser(buffer + (at - first) * page_size, copy);
-                } else |failure| failed = Layer.errno(failure);
+                } else |failure| if (failure == error.Lost) {
+                    lost = at;
+                } else {
+                    failed = Layer.errno(failure);
+                }
             }
             if (page != bounce) kernel.page.put(page);
         }
+        if (lost) |at| failed = if (losses.healPage(region, at, .all)) |outcome| switch (outcome) {
+            .whole, .healed => 0,
+            .back, .stopped, .off => Layer.errno(error.Lost),
+        } else |failure| Layer.errno(failure);
         if (failed == 0) failed = writer.drain();
-        index += looked;
+        index = lost orelse index + looked;
         kernel.page.resched();
     }
     if (failed == 0) failed = writer.finish();

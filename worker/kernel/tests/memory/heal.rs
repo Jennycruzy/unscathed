@@ -27,14 +27,31 @@ use crate::common::{
 use crate::freeze::{mapped_again, unmap};
 use crate::mapping::{Address, Mapping};
 
+mod losses;
+mod steps;
+
 const MIB: u64 = 1 << 20;
 
 /// Destroys the page that the region last mapped into `memory` has at
 /// `index`: its own layer's (`own`), the one its writes copy (`below`), or the
-/// one its own layer is putting away (`kept`).
+/// one its own layer is putting away (`kept`); where it heals the one of its
+/// safe step (`safe`) or of the frozen one (`frozen`), or the parity page of
+/// group `index` (`parity`), and the one the group has once the frozen step
+/// is safe (`next_parity`).
 fn hit(memory: &str, place: &str, index: u64) {
-    std::fs::write(hook("heal_hit"), format!("{memory} 0 {place} {index}\n"))
-        .unwrap_or_else(|error| panic!("page {index} of {memory} is destroyed: {error}"));
+    destroyed("heal_hit", memory, 0, place, index);
+}
+
+/// As [`hit`], but nothing marks the frame nor unmaps the page.
+fn change(memory: &str, place: &str, index: u64) {
+    destroyed("heal_change", memory, 0, place, index);
+}
+
+/// By `heal_hit` or `heal_change`, the page of the region mapped `region`
+/// before the last one.
+fn destroyed(by: &str, memory: &str, region: u32, place: &str, index: u64) {
+    std::fs::write(hook(by), format!("{memory} {region} {place} {index}\n"))
+        .unwrap_or_else(|error| panic!("the {place} page {index} of {memory}: {error}"));
 }
 
 /// The number of the frame the last hit destroyed.
@@ -1511,13 +1528,13 @@ fn healing_is_refused_while_memory_is_put_away() {
     removed(&control, vec![(region, mapping)]);
 }
 
-/// Healing needs a layer of its own on top: a region that has as many as it
-/// can is refused, and is as it was.
+/// Healing needs layers of its own on top: a region that has fewer than three
+/// to spare is refused, and is as it was.
 #[test]
 #[ignore = "needs root and the host module loaded"]
-fn healing_is_refused_on_a_region_with_as_many_layers_as_it_can_have() {
+fn healing_is_refused_on_a_region_without_room_for_three_layers_more() {
     test_hooks();
-    const MOST: usize = 64;
+    const MOST: usize = 62;
     let control = crate::common::open().unwrap();
     let name = format!("heal-deep-{}", std::process::id());
     let (mut region, mapping) = mapped(&control, 16, &[], &name);
@@ -1613,8 +1630,8 @@ fn healing_that_runs_out_of_memory_at_any_point_undoes_itself() {
     println!(
         "virtax-try: {in_on} allocations failed in turning healing on, {in_build} in building"
     );
-    // Of each region its healing, the chain kept, the sums, a page and a lock,
-    // and the chain, layer, marks and store its freeze makes; and a parity
+    // Of each region its healing, the chain kept, the sums and two pages, and
+    // the chain, layer, marks and store its freeze makes; and a parity
     // page for each group.
     assert_eq!(in_on, 2 * 9, "each allocation of both regions: {in_on}");
     assert_eq!(in_build, 2 * 3, "each group's parity page: {in_build}");
@@ -1766,7 +1783,7 @@ fn a_page_lost_before_its_parity_is_built_turns_healing_off_again() {
 /// read a lost page and go on. On one that can, a memory that is not healing
 /// answers so to every healing call but the one that turns it on, and counts
 /// nothing; one that heals is not turned on again, nor built twice, and
-/// answers the calls for a step that there is none yet.
+/// answers a call for a step that there is none yet.
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn healing_is_refused_on_a_kernel_or_processor_that_cannot_mark_or_survive_a_bad_page() {
@@ -1811,7 +1828,10 @@ fn healing_is_refused_on_a_kernel_or_processor_that_cannot_mark_or_survive_a_bad
     assert_eq!(healing.heal_on(None).unwrap(), Err(HealFailure::Healing));
     refuses("its parity not built", &steps());
     healed(healing.heal_build());
-    refuses("its parity built", &steps());
+    refuses(
+        "its parity built",
+        &[("safe", healing.heal_safe(1)), ("now", healing.heal_now())],
+    );
     refuses("built already", &[("build", healing.heal_build())]);
     healed(healing.heal_off());
     refuses("turned off", &[("off", healing.heal_off())]);

@@ -1,5 +1,6 @@
 #include <linux/eventfd.h>
 #include <linux/highmem.h>
+#include <linux/moduleparam.h>
 #include <linux/page-flags.h>
 #include <linux/xxhash.h>
 #ifdef CONFIG_X86
@@ -27,9 +28,20 @@ void __init virtax_heal_init(void)
 #endif
 }
 
+#ifdef VIRTAX_TEST_HOOKS
+/* The one page of zeros is every machine's: a test has it taken for lost, and does not destroy it. */
+static bool heal_zero_lost;
+module_param(heal_zero_lost, bool, 0600);
+MODULE_PARM_DESC(heal_zero_lost, "for tests: the module takes its page of zeros for lost");
+#endif
+
 /* Always false on a kernel without CONFIG_MEMORY_FAILURE, which marks none. */
 bool virtax_heal_bad(struct page *page)
 {
+#ifdef VIRTAX_TEST_HOOKS
+	if (READ_ONCE(heal_zero_lost) && page == virtax_zero_page())
+		return true;
+#endif
 	return PageHWPoison(page);
 }
 
@@ -130,7 +142,6 @@ void virtax_wake_put(struct eventfd_ctx *wake)
 }
 
 #ifdef VIRTAX_TEST_HOOKS
-#include <linux/moduleparam.h>
 #include <linux/random.h>
 #include <linux/string.h>
 
@@ -151,9 +162,9 @@ MODULE_PARM_DESC(heal_frame, "for tests: the number of the frame heal_hit last d
  * does after a machine check; the trap itself is what is missing, and the
  * page is taken out of the region's mappings in its stead.
  */
-static const char *const virtax_heal_places[] = { "own", "below", "kept" };
+static const char *const virtax_heal_places[] = { "own", "below", "kept", "safe", "frozen", "parity", "next_parity" };
 
-static int virtax_heal_hit_set(const char *value, const struct kernel_param *param)
+static int virtax_heal_hit_said(const char *value, bool marked)
 {
 	char memory[VIRTAX_NAME_SIZE] = "";
 	char named[16];
@@ -166,14 +177,31 @@ static int virtax_heal_hit_set(const char *value, const struct kernel_param *par
 	place = sysfs_match_string(virtax_heal_places, named);
 	if (place < 0)
 		return place;
-	return virtax_heal_hit_at(memory, region, place, page);
+	return virtax_heal_hit_at(memory, region, place, page, marked);
+}
+
+static int virtax_heal_hit_set(const char *value, const struct kernel_param *param)
+{
+	return virtax_heal_hit_said(value, true);
 }
 
 static const struct kernel_param_ops virtax_heal_hit_ops = {
 	.set = virtax_heal_hit_set,
 };
 module_param_cb(heal_hit, &virtax_heal_hit_ops, NULL, 0200);
-MODULE_PARM_DESC(heal_hit, "for tests: \"<memory> <region> own|below|kept <page>\" destroys that page's bytes, has its frame marked, and unmaps it");
+MODULE_PARM_DESC(heal_hit, "for tests: \"<memory> <region> own|below|kept|safe|frozen|parity|next_parity <page>\" destroys that page's bytes, has its frame marked, and unmaps it; of parity the page is its group");
+
+/* As heal_hit, but nothing marks the frame, nor unmaps the page: memory that changed and told no one. */
+static int virtax_heal_change_set(const char *value, const struct kernel_param *param)
+{
+	return virtax_heal_hit_said(value, false);
+}
+
+static const struct kernel_param_ops virtax_heal_change_ops = {
+	.set = virtax_heal_change_set,
+};
+module_param_cb(heal_change, &virtax_heal_change_ops, NULL, 0200);
+MODULE_PARM_DESC(heal_change, "for tests: as heal_hit, but the frame is not marked and the page stays mapped");
 
 /* As heal_hit, "<layer> <page>": a page of a layer no region lies on, one still being received among them. */
 static int virtax_heal_hit_layer_set(const char *value, const struct kernel_param *param)
@@ -222,7 +250,7 @@ MODULE_PARM_DESC(heal_audit, "for tests: a memory's name has its parity and sums
 
 /*
  * For the module's tests: set to N, the N-th allocation healing makes from
- * then on, in turning on or building, fails, as on a host short of memory: its
+ * then on, in turning on, building, freezing a step or making it safe, fails, as on a host short of memory: its
  * own, a page, or one of the freeze it makes. It counts down to 0.
  */
 static uint fail_heal_alloc;
@@ -254,8 +282,39 @@ void virtax_hold_heal_off(void)
 	virtax_hold(&hold_heal_off);
 }
 
-/* MF_SW_SIMULATED: no hardware reported this frame, so the kernel counts no hardware error. */
-int virtax_heal_destroy(struct page *page)
+static uint hold_heal_rebuilt;
+module_param(hold_heal_rebuilt, uint, 0600);
+MODULE_PARM_DESC(hold_heal_rebuilt, "for tests: 1 holds the next page made again from its group before it takes the lost one's place, reading 2 while held, until set to 0");
+
+void virtax_hold_heal_rebuilt(void)
+{
+	virtax_hold(&hold_heal_rebuilt);
+}
+
+static uint hold_heal_switch;
+module_param(hold_heal_switch, uint, 0600);
+MODULE_PARM_DESC(hold_heal_switch, "for tests: 1 holds the next step gone through before it is switched in as safe, reading 2 while held, until set to 0");
+
+void virtax_hold_heal_switch(void)
+{
+	virtax_hold(&hold_heal_switch);
+}
+
+static uint hold_heal_safe_read;
+module_param(hold_heal_safe_read, uint, 0600);
+MODULE_PARM_DESC(hold_heal_safe_read, "for tests: 1 holds the making safe of the next step once it has read the pages of one group, reading 2 while held, until set to 0");
+
+void virtax_hold_heal_safe_read(void)
+{
+	virtax_hold(&hold_heal_safe_read);
+}
+
+/*
+ * Writes random bytes over the page and, `marked`, has the kernel mark its
+ * frame. MF_SW_SIMULATED: no hardware reported this frame, so the kernel
+ * counts no hardware error.
+ */
+int virtax_heal_destroy(struct page *page, bool marked)
 {
 #ifdef CONFIG_MEMORY_FAILURE
 	void *address = kmap_local_page(page);
@@ -263,6 +322,8 @@ int virtax_heal_destroy(struct page *page)
 	get_random_bytes(address, PAGE_SIZE);
 	kunmap_local(address);
 	WRITE_ONCE(heal_frame, page_to_pfn(page));
+	if (!marked)
+		return 0;
 	/*
 	 * It answers an error: the page is on no list the kernel could take it
 	 * from. What counts is that it marked the frame before it found that.

@@ -2865,6 +2865,11 @@ pub(crate) fn test_hooks() {
     hook("heal_audit");
     hook("fail_heal_alloc");
     hook("hold_heal_off");
+    hook("hold_heal_safe_read");
+    hook("hold_heal_switch");
+    hook("hold_heal_rebuilt");
+    hook("heal_change");
+    hook("heal_zero_lost");
     hook("heal_frame");
     hook("heal_no_erms");
 }

@@ -21,6 +21,14 @@ laying: u32,
 healing: Healing,
 /// The file whose call turned healing on: once it goes, so does healing.
 healed_by: ?*anyopaque,
+/// The lock of the healing of all its regions (Heal.zig), which go from step
+/// to step together. Held by [`holdHeal`].
+heal_lock: *kernel.Mutex,
+/// A page above the safe step was lost and taken out: the memory must go back
+/// to that step. Under the healing's lock; a read looks at it without.
+must_back: bool,
+/// A call is making a step safe. Under the healing's lock.
+making_safe: bool,
 next: ?*Memory,
 
 pub const Healing = enum { off, turning_on, on, turning_off };
@@ -33,9 +41,14 @@ pub fn find(wanted: *const abi.Name) ?*Memory {
 
 pub fn create(name: abi.Name) ?*Memory {
     const memory = kernel.heap.make(Memory) orelse return null;
+    const heal_lock = kernel.lock.newHeal() orelse {
+        kernel.heap.free(memory);
+        return null;
+    };
     memory.* = .{
         .name = name,
         .inode = kernel.inode.new() orelse {
+            kernel.lock.freeHeal(heal_lock);
             kernel.heap.free(memory);
             return null;
         },
@@ -46,6 +59,9 @@ pub fn create(name: abi.Name) ?*Memory {
         .laying = 0,
         .healing = .off,
         .healed_by = null,
+        .heal_lock = heal_lock,
+        .must_back = false,
+        .making_safe = false,
         .next = all,
     };
     all = memory;
@@ -54,6 +70,7 @@ pub fn create(name: abi.Name) ?*Memory {
 
 pub fn destroy(memory: *Memory) void {
     kernel.inode.free(memory.inode);
+    kernel.lock.freeHeal(memory.heal_lock);
     kernel.heap.free(memory);
 }
 
@@ -126,6 +143,16 @@ pub fn isSealed(memory: *Memory) bool {
 /// Under the module's lock.
 pub fn isHealing(memory: *const Memory) bool {
     return memory.healing != .off;
+}
+
+/// Takes the lock of the healing of the memory's regions: after the module's
+/// lock, where both are held, and before any bucket.
+pub fn holdHeal(memory: *Memory) void {
+    kernel.lock.holdHeal(memory.heal_lock);
+}
+
+pub fn releaseHeal(memory: *Memory) void {
+    kernel.lock.releaseHeal(memory.heal_lock);
 }
 
 /// Whether any memory heals: then nothing is put away. Under the module's lock.

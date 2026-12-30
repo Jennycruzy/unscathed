@@ -3,6 +3,7 @@ const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
 const Heal = @import("Heal.zig");
 const Layer = @import("Layer.zig");
+const losses = @import("losses.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
@@ -21,7 +22,8 @@ const Copying = struct {
     /// the fault's own mapping has it, or a read fault of the region mapped
     /// it, or a freeze left it there. Other regions that map it (machines
     /// started from the same point) have it in mappings of their own.
-    pub fn before(copying: *Copying) void {
+    pub fn before(copying: *Copying, below: *kernel.Page) void {
+        Heal.tag(copying.region, copying.index, below);
         if (copying.current == null and !copying.region.mayMapBelow(copying.index)) return;
         copying.region.zap(copying.index, 1);
         copying.zapped = true;
@@ -154,8 +156,36 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
             kernel.lock.holdBucket(region.table, bucket);
         }
     }
-    // Healing is being turned off, and moves the pages of the layer on top
-    // into the one below: a page given to it now would be lost with it.
+    while (true) {
+        if (settled(region, index, bucket, fault, current)) |instead| return instead;
+        const brought = bringing(region, index);
+        if (served(region, index, fault, write, current)) |answer| {
+            if (brought) around(memory, region, offset, index, fault);
+            kernel.lock.releaseBucket(region.table, bucket);
+            return @intCast(answer);
+        } else |failure| {
+            // A lost page is taken out of every mapping of the region, so that
+            // none goes on reading or writing destroyed memory: each access
+            // faults, and is answered as this one.
+            if (failure == error.Lost) region.zap(index, 1);
+            const heals = failure == error.Lost and Heal.of(region) != null;
+            kernel.lock.releaseBucket(region.table, bucket);
+            if (!heals) return Layer.errno(failure);
+        }
+        switch (losses.healPage(region, index, .all) catch |failure| return Layer.errno(failure)) {
+            // Looked up again: the page made again, or that of the safe step.
+            .whole, .healed, .back, .off => {},
+            .stopped => return Layer.errno(error.Lost),
+        }
+        kernel.lock.holdBucket(region.table, bucket);
+    }
+}
+
+/// Waits, under the bucket, while healing is being turned off, which moves the
+/// pages of the layer on top into the one below: a page given to it now would
+/// be lost with it. What the fault answers instead, the bucket let go, when it
+/// cannot wait here.
+fn settled(region: *Region, index: u64, bucket: u32, fault: *kernel.VmFault, current: ?*kernel.Page) ?c_int {
     while (Heal.settles(region)) {
         if (current != null) {
             region.zap(index, 1);
@@ -174,18 +204,5 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
         }
         kernel.lock.holdBucket(region.table, bucket);
     }
-    defer kernel.lock.releaseBucket(region.table, bucket);
-    const brought = bringing(region, index);
-    const answer = served(region, index, fault, write, current) catch |failure| {
-        // Taken out of every mapping of the region, so that none goes on
-        // reading or writing destroyed memory: each access faults, and is
-        // answered as this one.
-        if (failure == error.Lost) {
-            region.zap(index, 1);
-            Heal.foundLost(region, index);
-        }
-        return Layer.errno(failure);
-    };
-    if (brought) around(memory, region, offset, index, fault);
-    return @intCast(answer);
+    return null;
 }

@@ -517,6 +517,20 @@ void virtax_store_move(struct xarray *from, struct xarray *to, u64 index)
 	put_page(virtax_store_take(from, index));
 }
 
+/*
+ * Puts `page` in the place of `lost`, a page of memory for a page of memory:
+ * no count changes, and the entry is there, so no node is needed. The caller's
+ * reference to `page` is the store's then, and the store's to `lost` the
+ * caller's. False, with nothing changed, when `lost` is not there any more.
+ * The zero page and a page put away are no page's memory to replace.
+ */
+bool virtax_store_swap(struct xarray *store, u64 index, struct page *lost, struct page *page)
+{
+	if (WARN_ON_ONCE(!virtax_counted(lost)))
+		return false;
+	return xa_cmpxchg(store, index, lost, page, GFP_KERNEL) == lost;
+}
+
 struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *page)
 {
 	void *old = xa_cmpxchg(store, index, virtax_zero_page(), page, GFP_KERNEL);
@@ -608,7 +622,8 @@ struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bou
 	}
 }
 
-int virtax_store_export(struct xarray *store, struct file *file)
+/* `*reached`: the page it has come to, which on -EHWPOISON is the one lost. */
+int virtax_store_export(struct xarray *store, struct file *file, u64 *reached)
 {
 	struct page *bounce = alloc_page(GFP_KERNEL);
 	unsigned long index;
@@ -628,6 +643,7 @@ int virtax_store_export(struct xarray *store, struct file *file)
 
 		if (xa_is_value(entry) && !xa_to_value(entry))
 			continue;
+		*reached = index;
 		page = virtax_store_read(store, index, bounce, &error);
 		if (error)
 			goto out;

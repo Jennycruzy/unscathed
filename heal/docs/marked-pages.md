@@ -32,21 +32,28 @@ loads and runs as ever, and refuses to turn healing on
 
 ## While a memory heals
 
-A page of a healing memory that is lost before healing is on is answered as above:
-nothing is there yet to rebuild it from. What healing adds then is that the
-loss is counted, the caller's eventfd is signalled and the memory says that it
-has stopped ([Healing](healing.md)).
+Once healing is on, a safe page that a fault, a copy-up, a read call, an export or
+the storage device finds lost is made again first, and they go on with it; the
+rows above are then what they do when it cannot be. Before that a page lost is
+answered as above, as there is nothing yet to make it again from, and the memory
+says that it has stopped ([Healing](healing.md)).
 
 ## Trying it
 
 The module's tests destroy pages with the parameters of a build with test hooks:
 
-- `heal_hit`, written `<memory> <region> own|below|kept <page>`: writes random
-  bytes over the page the region's own layer holds, the one a write would copy,
-  or the one kept until its batch is written back, has the kernel mark its
-  frame, and unmaps the page. Regions are counted from
-  the one last mapped into the memory. The bytes are gone and the frame is
-  marked; there is no hardware trap.
+- `heal_hit`, written `<memory> <region> <place> <page>`: writes random
+  bytes over a page of the region, has the kernel mark its frame, and unmaps the
+  page. The place is `own`, the page its own layer holds; `below`, the one a write
+  would copy; `kept`, the one kept until its batch is written back; and, where
+  the region heals, `safe`, the one it has at the safe step, `frozen`, the one
+  of the frozen step, `parity`, the parity page of the group whose number `<page>`
+  is, or `next_parity`, the one it has once the frozen step is safe. Regions are
+  counted from the one last mapped into the memory. The bytes are gone and the
+  frame is marked; there is no hardware trap.
+- `heal_change`: as `heal_hit`, but the frame is not marked, nor the page
+  unmapped: memory that changed and told no one.
+- `heal_zero_lost`: set to 1, the module takes its page of zeros for lost.
 - `heal_hit_layer`, written `<layer> <page>`: the same for a page of a layer no
   region lies on.
 - `heal_frame`: the number of the frame last destroyed.

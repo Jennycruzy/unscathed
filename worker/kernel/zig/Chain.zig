@@ -45,7 +45,7 @@ pub fn resident(chain: *const Chain, index: u64, depth: u32) ?*kernel.Page {
 pub const Owned = struct { page: *kernel.Page, displaced: ?*kernel.Page, held: bool = false };
 
 /// The own layer's page at `index`, copied up from the layers below when it
-/// has none: `copying.before()` is called just before the page below
+/// has none: `copying.before(page)` is called just before the page below
 /// is copied, so that what may still write it lets go of it first. A page
 /// below that is lost fails the copy, and the own layer is given nothing.
 pub fn owned(chain: *const Chain, index: u64, copying: anytype) Layer.Error!Owned {
@@ -63,7 +63,7 @@ pub fn owned(chain: *const Chain, index: u64, copying: anytype) Layer.Error!Owne
         return failure;
     };
     if (from) |original| {
-        copying.before();
+        copying.before(original);
         if (!kernel.page.copySafe(page, original)) {
             kernel.page.put(page);
             return error.Lost;

@@ -10,6 +10,7 @@ const written = @import("written.zig");
 const read = @import("read.zig");
 const write = @import("write.zig");
 const Layer = @import("Layer.zig");
+const losses = @import("losses.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
 
@@ -76,7 +77,8 @@ fn createRegion(argument: *abi.Create) c_int {
 /// lock, written with it released, as `readPages` reads a region, so that no
 /// fault waits behind the write. A page that cannot be read back fails the
 /// export (-EIO), as does one whose memory is destroyed (-EHWPOISON), and the
-/// file is not to be taken for the layer.
+/// file is not to be taken for the layer; but where a region that heals over
+/// the layer makes the page again, the layer is written out from the start.
 fn exportLayer(argument: *abi.Export) c_int {
     if (!names.isValidPath(&argument.to)) return -E.INVAL;
     kernel.lock.hold();
@@ -95,9 +97,13 @@ fn exportLayer(argument: *abi.Export) c_int {
     var size: u64 = 0;
     const file = kernel.file.open(@ptrCast(&argument.to), true, &size) orelse return -E.NOENT;
     defer kernel.file.close(file);
-    const answer = kernel.store.writeTo(layer.store, file);
-    if (answer < 0) return answer;
-    return done(argument);
+    var reached: u64 = 0;
+    while (true) {
+        const answer = kernel.store.writeTo(layer.store, file, &reached);
+        if (answer == 0) return done(argument);
+        if (answer != -E.HWPOISON) return answer;
+        if (!(losses.healLayerPage(layer, reached) catch |failure| return Layer.errno(failure))) return answer;
+    }
 }
 
 fn mapRegion(argument: *abi.Map) c_int {

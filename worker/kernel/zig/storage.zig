@@ -4,6 +4,7 @@ const names = @import("names.zig");
 const runs = @import("runs.zig");
 const Away = @import("Away.zig");
 const Layer = @import("Layer.zig");
+const losses = @import("losses.zig");
 
 const E = kernel.E;
 
@@ -36,12 +37,16 @@ export fn virtax_storage_runs(layer: *Layer, to: u64, capacity: u64, count: *u64
 }
 
 /// Page `index` of the layer in `bounce`, or null where the layer has none or
-/// it cannot be read. A page of a layer's file whose memory is destroyed is
-/// read again from the file.
+/// it cannot be read. A page whose memory is destroyed is read again from the
+/// layer's file, or once a region that heals over the layer has made it again.
 export fn virtax_storage_page(layer: *Layer, index: u64, bounce: *kernel.Page) callconv(.c) ?*kernel.Page {
     if (index >= layer.pages) return null;
     var failed: c_int = 0;
-    if (kernel.store.read(layer.store, index, bounce, &failed)) |page| return page;
+    while (true) {
+        if (kernel.store.read(layer.store, index, bounce, &failed)) |page| return page;
+        if (failed != -E.HWPOISON or layer.file != null) break;
+        if (!(losses.healLayerPage(layer, index) catch false)) break;
+    }
     const file = layer.file orelse return null;
     if (kernel.store.isAbsent(layer.store, index)) return null;
     return if (kernel.file.readPage(file, index, bounce) > 0) bounce else null;

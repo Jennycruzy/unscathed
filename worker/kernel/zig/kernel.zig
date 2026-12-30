@@ -12,6 +12,7 @@ pub const E = struct {
     pub const FBIG = 27;
     pub const NOSPC = 28;
     pub const INTR = 4;
+    pub const OPNOTSUPP = 95;
     pub const HWPOISON = 133;
 };
 
@@ -73,7 +74,7 @@ pub const lock = struct {
     extern fn virtax_heal_lock_free(which: *Mutex) void;
     extern fn virtax_heal_lock(which: *Mutex) void;
     extern fn virtax_heal_unlock(which: *Mutex) void;
-    /// The lock of one region's healing (Heal.zig).
+    /// The lock of one memory's healing (Heal.zig).
     pub const newHeal = virtax_heal_lock_new;
     pub const freeHeal = virtax_heal_lock_free;
     pub const holdHeal = virtax_heal_lock;
@@ -100,7 +101,7 @@ pub const store = struct {
     extern fn virtax_store_mark_absent(of: *Store, index: u64) void;
     extern fn virtax_store_take(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_next(of: *Store, index: *u64) bool;
-    extern fn virtax_store_export(of: *Store, to: *File) c_int;
+    extern fn virtax_store_export(of: *Store, to: *File, reached: *u64) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
     extern fn virtax_store_entry(of: *Store, index: u64) u64;
     extern fn virtax_store_look(of: *Store, index: u64, entry: *u64) ?*Page;
@@ -122,6 +123,10 @@ pub const store = struct {
     /// Moves the page `from` has at `index` into `to`, in place of what that
     /// has there. It cannot fail, and the page is at no moment in neither.
     pub const moveTo = virtax_store_move;
+    extern fn virtax_store_swap(of: *Store, index: u64, lost: *Page, page: *Page) bool;
+    /// Puts `page` in the place of `lost`, or answers false when that is not
+    /// there. The store's reference to `lost` is then the caller's.
+    pub const swap = virtax_store_swap;
     pub const unzero = virtax_store_unzero;
     pub const new = virtax_store_new;
     pub const free = virtax_store_free;
@@ -132,6 +137,7 @@ pub const store = struct {
     pub const markAbsent = virtax_store_mark_absent;
     pub const take = virtax_store_take;
     pub const next = virtax_store_next;
+    /// Writes the pages to a file; on a failure `reached` is the page it was at.
     pub const writeTo = virtax_store_export;
     pub const slot = virtax_store_slot;
     /// The whole entry of a page put away: its slot plus one, and the
@@ -334,9 +340,9 @@ pub const hooks = struct {
     /// page that did not find it in memory, before it goes on. A module built
     /// without the hooks has an empty inline function here (c/hooks.h).
     pub const holdLooked = virtax_hold_looked;
-    extern fn virtax_heal_destroy(which: *Page) c_int;
-    /// For the module's tests only (heal_hit): destroys the page's bytes and
-    /// has the kernel mark its frame. A module built without the hooks has an
+    extern fn virtax_heal_destroy(which: *Page, marked: bool) c_int;
+    /// For the module's tests only (heal_hit, heal_change): destroys the page's
+    /// bytes and, where asked, has the kernel mark its frame. A module built without the hooks has an
     /// inline function here that destroys nothing (c/hooks.h).
     pub const destroy = virtax_heal_destroy;
     extern fn virtax_heal_allocates(now: bool) void;
@@ -350,6 +356,18 @@ pub const hooks = struct {
     /// A module built without the hooks has an empty inline function here
     /// (c/hooks.h).
     pub const holdHealOff = virtax_hold_heal_off;
+    extern fn virtax_hold_heal_safe_read() void;
+    /// For the module's tests only (hold_heal_safe_read): holds the making safe
+    /// of a step once it has read the pages of one group.
+    pub const holdHealSafeRead = virtax_hold_heal_safe_read;
+    extern fn virtax_hold_heal_switch() void;
+    /// For the module's tests only (hold_heal_switch): holds the making safe of
+    /// a step that has gone through its pages before it switches it in.
+    pub const holdHealSwitch = virtax_hold_heal_switch;
+    extern fn virtax_hold_heal_rebuilt() void;
+    /// For the module's tests only (hold_heal_rebuilt): holds a page made again
+    /// from its group before it takes the lost one's place.
+    pub const holdHealRebuilt = virtax_hold_heal_rebuilt;
 };
 
 pub const away = struct {
