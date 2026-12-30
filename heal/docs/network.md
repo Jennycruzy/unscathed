@@ -114,8 +114,9 @@ second device to bring a tap's incoming packets to it. That was not used:
 
 On an AMD host that is itself a virtual machine (Linux 6.18), with a machine of one processor
 and 256 MiB, all three passed. In the first the machine was set back 300 times: 16,909 of its
-frames were sent and 22,528 forgotten. Its frames were then kept no more and kept again 100
-times as it ran, and the host heard numbers up to 20,496, each once and in order.
+frames were sent and 22,528 forgotten. Its frames were then kept no more, each time while it
+was held, and kept again, each time as it ran, 100 times over. The host heard numbers up to
+20,496, each once and in order.
 
 What the net takes of a cut, 300 times, microseconds, median / 99th percentile / largest:
 
@@ -137,4 +138,5 @@ most:
 | 119 / 124 / 135 | 119 / 121 / 127 |
 
 The machine makes the bytes with `dd` and sends them with `nc`, on its one processor. The two
-being so near says that this machine is held up by neither, not that neither ever costs more.
+being so near says that this machine is held up by neither, not that neither ever costs more:
+in one run before these, of nearly the same code, it was 188 straight to the tap and 122 kept.
