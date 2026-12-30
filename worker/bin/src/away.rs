@@ -148,14 +148,28 @@ fn refuse_in_memory(file: &Path) -> anyhow::Result<()> {
 /// it, a journal transaction at each write's end, which slows putting memory
 /// away a lot.
 pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
-    prepared_saying(file, size, |why| {
-        tracing::info!(file = %file.display(), size, why = why.said(), "{}", writing_said(why));
-    })
+    prepared_waiting(
+        file,
+        size,
+        |why| {
+            tracing::info!(file = %file.display(), size, why = why.said(), "{}", writing_said(why));
+        },
+        |waited| {
+            tracing::warn!(file = %file.display(), waited_s = waited.as_secs(), "{}", waiting_said(file, waited));
+        },
+    )
 }
 
 /// As [`prepared`], with `say` told why the file is made anew, before it
-/// is: the file locked, nothing of it changed yet.
-fn prepared_saying(file: &Path, size: u64, say: impl FnOnce(Remade)) -> anyhow::Result<Prepared> {
+/// is: the file locked, nothing of it changed yet; and `waits` told how long
+/// the worker has waited for a lock another holds on the file, at once and
+/// every [`SAID_WAITING`] while it waits.
+fn prepared_waiting(
+    file: &Path,
+    size: u64,
+    say: impl FnOnce(Remade),
+    waits: impl FnMut(std::time::Duration),
+) -> anyhow::Result<Prepared> {
     refuse_in_memory(file)?;
     let why = match std::fs::metadata(file) {
         Err(_) => Remade::Missing,
@@ -169,7 +183,7 @@ fn prepared_saying(file: &Path, size: u64, say: impl FnOnce(Remade)) -> anyhow::
     // Locked before it is said, and while it is made and written: a
     // worker that ends meanwhile lets go of its lock with its last
     // descriptor, so that a lock held is a worker writing the file.
-    let _writing = writing(file)?;
+    let _writing = writing(file, waits)?;
     say(why);
     let started = std::time::Instant::now();
     made(file, size)?;
@@ -195,7 +209,10 @@ pub fn writing_said(why: Remade) -> String {
 /// and left as it is otherwise, for `made` to make anew. The lock goes with
 /// the descriptor, when the file is written or the worker ends, however it
 /// ends: from outside, a lock held on the file is a worker writing it.
-fn writing(file: &Path) -> anyhow::Result<std::fs::File> {
+fn writing(
+    file: &Path,
+    mut waits: impl FnMut(std::time::Duration),
+) -> anyhow::Result<std::fs::File> {
     if let Some(directory) = file.parent() {
         std::fs::create_dir_all(directory)?;
     }
@@ -206,16 +223,44 @@ fn writing(file: &Path) -> anyhow::Result<std::fs::File> {
         .truncate(false)
         .open(file)
         .with_context(|| format!("the file to put memory away in, {}", file.display()))?;
-    // SAFETY: flock takes an open descriptor, and touches nothing else.
-    if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| {
-            format!(
-                "the file to put memory away in, {}, cannot be locked for its writing",
-                file.display()
-            )
-        });
+    // Never waited for unsaid: a lock another holds (an installer that
+    // looks, a backup) is said at once, and again while it is held.
+    let started = std::time::Instant::now();
+    let mut said = None::<std::time::Instant>;
+    loop {
+        // SAFETY: flock takes an open descriptor, and touches nothing else.
+        if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(opened);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(error).with_context(|| {
+                format!(
+                    "the file to put memory away in, {}, cannot be locked for its writing",
+                    file.display()
+                )
+            });
+        }
+        if said.is_none_or(|said| said.elapsed() >= SAID_WAITING) {
+            said = Some(std::time::Instant::now());
+            waits(started.elapsed());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(opened)
+}
+
+/// How often a worker that waits for a lock another holds on its file to
+/// put memory away in says so again.
+const SAID_WAITING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a worker says while another process holds a lock on its file to put
+/// memory away in, having waited `waited`.
+fn waiting_said(file: &Path, waited: std::time::Duration) -> String {
+    format!(
+        "another process holds a lock on the file to put memory away in, {}: the worker waits for it to let go before it writes the file, and does not begin until then; it has waited {} s",
+        file.display(),
+        waited.as_secs()
+    )
 }
 
 /// A file's extents as FS_IOC_FIEMAP asks for and answers them.
@@ -876,14 +921,19 @@ mod abi_tests {
     fn says_why_before_it_writes(file: &Path, size: u64, why: Remade) {
         let before = std::fs::metadata(file).ok().map(|found| found.len());
         let mut said = None;
-        match prepared_saying(file, size, |told| {
-            let length = std::fs::metadata(file).ok().map(|found| found.len());
-            let free = std::fs::File::open(file).is_ok_and(|opened| {
-                // SAFETY: flock takes an open descriptor, and touches nothing else.
-                unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
-            });
-            said = Some((writing_said(told), length, !free));
-        })
+        match prepared_waiting(
+            file,
+            size,
+            |told| {
+                let length = std::fs::metadata(file).ok().map(|found| found.len());
+                let free = std::fs::File::open(file).is_ok_and(|opened| {
+                    // SAFETY: flock takes an open descriptor, and touches nothing else.
+                    unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+                });
+                said = Some((writing_said(told), length, !free));
+            },
+            |_| {},
+        )
         .expect("prepared")
         {
             Prepared::Made { why: made, .. } => assert_eq!(made, why),
@@ -907,6 +957,62 @@ mod abi_tests {
         // SAFETY: flock takes an open descriptor, and touches nothing else.
         let free = unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
         assert!(free, "no lock is left once the file is written");
+    }
+
+    /// A file another process holds a lock on (an installer looking, a
+    /// backup) is waited for, the worker saying so at once and again while
+    /// it waits, and written once it is let go.
+    #[test]
+    fn a_worker_says_it_waits_for_a_lock_another_holds_on_its_put_away_file() {
+        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("a directory on the build's disk");
+        let file = directory.path().join("memory");
+        std::fs::write(&file, b"short").expect("a file of another size");
+        let held = std::fs::File::open(&file).expect("the file opens");
+        // SAFETY: flock takes an open descriptor, and touches nothing else.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let (told, waits) = std::sync::mpsc::channel();
+        let preparing = {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                prepared_waiting(
+                    &file,
+                    1 << 20,
+                    |_| {},
+                    |waited| {
+                        let _ = told.send(waited);
+                    },
+                )
+            })
+        };
+        let first = waits
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the worker says at once that it waits for the lock");
+        assert!(first < std::time::Duration::from_secs(1), "{first:?}");
+        assert_eq!(
+            std::fs::metadata(&file).expect("there").len(),
+            5,
+            "nothing is written while another holds its lock"
+        );
+        drop(held);
+        let prepared = preparing.join().expect("it ends").expect("prepared");
+        assert!(matches!(
+            prepared,
+            Prepared::Made {
+                why: Remade::OtherSize,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::metadata(&file).expect("there").len(), 1 << 20);
+        let said = waiting_said(&file, std::time::Duration::from_secs(31));
+        for words in [
+            "another process holds a lock on the file to put memory away in",
+            &file.display().to_string(),
+            "the worker waits for it to let go before it writes the file",
+            "31 s",
+        ] {
+            assert!(said.contains(words), "it says {words:?}: {said}");
+        }
     }
 
     /// A worker says that it writes its file to put memory away in, and
