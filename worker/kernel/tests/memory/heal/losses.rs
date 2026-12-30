@@ -999,3 +999,108 @@ fn a_page_made_again_that_is_not_what_its_sum_is_of_is_never_put_in_place() {
     assert_eq!(mapping.frame(20), frame, "the page there is left");
     removed(&control, vec![(region, mapping)]);
 }
+
+/// A thousand pages lost one after another, each kind in its turn: a safe page;
+/// a group's parity page; and a safe page with, while it is made again and before
+/// it takes the lost one's place, another of its group, or the group's parity,
+/// lost too. Each comes back with its very bytes, which are other for every byte
+/// of the region, and the machine reads nothing else on the way.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_thousand_lost_pages_are_each_made_again_with_their_very_bytes() {
+    test_hooks();
+    const REGION: u64 = 512;
+    const GROUPS: u64 = REGION / 8;
+    const LOST: u64 = 1000;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-thousand-{}", std::process::id());
+    let (region, mapping) = mapped(&control, REGION, &[], &name);
+    let address = mapping.address();
+    let mut drawn = 0x2545_f491_4f6c_dd1d_u64;
+    for at in 0..(REGION * PAGE) as usize / 8 {
+        drawn ^= drawn << 13;
+        drawn ^= drawn >> 7;
+        drawn ^= drawn << 17;
+        // SAFETY: eight bytes of the live, writable mapping, aligned as it is.
+        unsafe { address.0.cast::<u64>().add(at).write_volatile(drawn) };
+    }
+    let healing = &mapping.memory;
+    built(healing);
+    step(healing);
+    let expected = bytes_of(&control, &region, REGION);
+    let is_right = |index: u64, when: &str| {
+        let safe = &expected[(index * PAGE) as usize..][..PAGE as usize];
+        assert!(mapping.page(index) == safe, "page {index}, {when}");
+    };
+    let (mut right, mut safe, mut parity) = (0, 0, 0);
+    let (mut with_page, mut with_parity) = (0, 0);
+    let mut lost = 0;
+    for round in 0.. {
+        let index = round * 37 % REGION;
+        match round % 5 {
+            _ if lost == LOST => break,
+            kind if kind < 2 || lost + 1 == LOST => {
+                hit(&name, "safe", index);
+                is_right(index, "lost and read");
+                (safe, lost) = (safe + 1, lost + 1);
+            }
+            2 => {
+                hit(&name, "parity", index % GROUPS);
+                assert_eq!(healed(healing.heal_now()).parity_made, 1);
+                // Right only if it is the parity of the page then lost.
+                assert_eq!(wrong_group(&name), None, "parity of page {index}");
+                (parity, lost) = (parity + 1, lost + 1);
+            }
+            kind => {
+                hit(&name, "safe", index);
+                let held = Hold::next("hold_heal_rebuilt");
+                let beside = (index + GROUPS) % REGION;
+                std::thread::scope(|scope| {
+                    let (address, is_right) = (&address, &is_right);
+                    let reading = scope.spawn(move || address.read(index));
+                    held.reached();
+                    if kind == 3 {
+                        hit(&name, "safe", beside);
+                    } else {
+                        hit(&name, "parity", index % GROUPS);
+                    }
+                    drop(held);
+                    let first = reading.join().expect("the read ends");
+                    assert_eq!(first, expected[(index * PAGE) as usize]);
+                    is_right(index, "another lost while it was made again");
+                });
+                if kind == 3 {
+                    is_right(beside, "lost while another was made again");
+                } else {
+                    assert_eq!(healed(healing.heal_now()).parity_made, 1);
+                }
+                if kind == 3 {
+                    with_page += 2;
+                } else {
+                    with_parity += 2;
+                }
+                lost += 2;
+            }
+        }
+        let counts = healing.heal_counts().unwrap();
+        right = counts.rebuilt + counts.parity_made;
+        assert_eq!(right, lost, "each once");
+    }
+    println!(
+        "virtax-try: {right} of {lost} lost pages made again: {safe} safe pages, {parity} parity pages, {with_page} in pairs of a group and {with_parity} in pairs of a page and its parity, the second lost while the first was made again"
+    );
+    let counts = healing.heal_counts().unwrap();
+    assert_eq!((counts.hits_found, counts.stopped), (lost, 0));
+    assert_eq!((counts.not_ours, counts.silent), (0, 0));
+    assert_eq!(wrong_group(&name), None);
+    sees(
+        &control,
+        &region,
+        &mapping,
+        &expected,
+        "every page made again",
+    );
+    healed(healing.heal_off());
+    sees(&control, &region, &mapping, &expected, "healing off");
+    removed(&control, vec![(region, mapping)]);
+}
