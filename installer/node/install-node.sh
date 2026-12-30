@@ -2359,9 +2359,9 @@ ensure_forwarding() {
 # Makes what virtax keeps on this host root's alone (worker/storage/server.ts), at every run and before any unit is
 # started, whatever modes it finds there: KEEP and, on a worker, the ways through it to each host service's own
 # directory are passed through and never listed (0711), since a host service's own user reaches its directory there;
-# every other name in KEEP and in KEEP/services, and the programs' runtime directories under RUN, have no bit for
-# anyone but root. Not recursive: a directory nobody else may enter closes all below it at once, so no store is
-# walked, and what the programs running make there afterwards is closed whatever its own mode. A worker (WORKER 1) has
+# every other name in KEEP and in KEEP/services, and every name under RUN (the programs' runtime directories, the
+# worker's control socket's, what vmms kept their assets in), have no bit for anyone but root. Not recursive: a
+# directory nobody else may enter closes all below it at once, so no store is walked, and what the programs running make there afterwards is closed whatever its own mode. A worker (WORKER 1) has
 # the ways to its host services made here, before it starts under its unit's umask. systemd sets the units' own
 # directories so again at each start.
 keep_to_root() {
@@ -2385,8 +2385,9 @@ keep_to_root() {
         esac
     done
     [ ! -d "$run" ] || close_to_others 0711 "$run"
-    for entry in "$run"/storage "$run"/vmm; do
-        [ ! -d "$entry" ] || close_to_others 0700 "$entry"
+    for entry in "$run"/* "$run"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        close_to_others go-rwx "$entry"
     done
 }
 

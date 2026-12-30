@@ -82,7 +82,12 @@ fn open_keep_at(keep: &Path, run: &Path) {
     ] {
         made(&keep.join(path), mode);
     }
-    for (path, mode) in [("storage/link.sock", 0o755), ("vmm/m-1", 0o755)] {
+    for (path, mode) in [
+        ("storage/link.sock", 0o755),
+        ("vmm/m-1", 0o755),
+        ("worker/control.sock", 0o755),
+        ("assets/kernel.img", 0o644),
+    ] {
         made(&run.join(path), mode);
     }
     std::fs::set_permissions(keep, std::fs::Permissions::from_mode(0o755)).expect("keep");
@@ -123,6 +128,8 @@ fn a_node_s_keep_is_closed_but_for_the_way_to_each_host_service_s_own_directory(
             .chain([
                 ("run storage", mode(&run.join("storage"))),
                 ("run vmm", mode(&run.join("vmm"))),
+                ("run worker", mode(&run.join("worker"))),
+                ("run assets", mode(&run.join("assets"))),
             ])
             .collect::<Vec<_>>()
     };
@@ -131,7 +138,12 @@ fn a_node_s_keep_is_closed_but_for_the_way_to_each_host_service_s_own_directory(
         expected
             .iter()
             .copied()
-            .chain([("run storage", 0o700), ("run vmm", 0o700)])
+            .chain([
+                ("run storage", 0o700),
+                ("run vmm", 0o700),
+                ("run worker", 0o700),
+                ("run assets", 0o700),
+            ])
             .collect::<Vec<_>>()
     );
     keep_to_root(&keep, &run, true);
