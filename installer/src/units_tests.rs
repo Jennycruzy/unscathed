@@ -526,3 +526,62 @@ fn every_program_of_ours_is_the_last_the_kernel_ends_when_a_host_runs_out_of_mem
         "a unit the installer writes is named here"
     );
 }
+
+/// What a program of ours makes on its host, and the directories systemd makes for it, are root's alone: every unit
+/// of a program that stays running makes its files with no bit for anyone else, and its state and runtime
+/// directories are entered by root alone, set so at each of its starts.
+#[test]
+fn what_each_program_of_ours_makes_on_its_host_is_root_s_alone() {
+    let script = include_str!("../node/install-node.sh");
+    let start = script
+        .find("\nendpoint_speaker_unit() {")
+        .expect("the speaker's unit");
+    let speaker = &script[start..start + script[start..].find("\n}\n").expect("its end")];
+    let units = [
+        (
+            "virtax-control",
+            include_str!("../node/systemd/virtax-control.service"),
+        ),
+        (
+            "virtax-console",
+            include_str!("../node/systemd/virtax-console.service"),
+        ),
+        (
+            "virtax-ingress",
+            include_str!("../node/systemd/virtax-ingress.service"),
+        ),
+        ("virtax-storage", STORAGE_UNIT),
+        ("virtax-worker", WORKER_UNIT),
+        ("virtax-speaker", speaker),
+    ];
+    for (name, unit) in units {
+        assert_eq!(service_says(unit, "UMask"), ["0077"], "{name}");
+        for (directory, mode) in [
+            ("StateDirectory", "StateDirectoryMode"),
+            ("RuntimeDirectory", "RuntimeDirectoryMode"),
+        ] {
+            let modes = service_says(unit, mode);
+            match service_says(unit, directory).is_empty() {
+                true => assert!(modes.is_empty(), "{name}: {mode} without {directory}"),
+                false => assert_eq!(modes, ["0700"], "{name}: {mode}"),
+            }
+        }
+    }
+    for (name, unit) in [
+        (
+            "virtax-control",
+            include_str!("../node/systemd/virtax-control.service"),
+        ),
+        (
+            "virtax-ingress",
+            include_str!("../node/systemd/virtax-ingress.service"),
+        ),
+        ("virtax-storage", STORAGE_UNIT),
+        ("virtax-worker", WORKER_UNIT),
+    ] {
+        assert!(
+            !service_says(unit, "StateDirectory").is_empty(),
+            "{name} keeps its state in a directory of its own"
+        );
+    }
+}
