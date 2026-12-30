@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, type Client } from "virtax";
+import { control } from "../src/testing/control.js";
 import { fake, type Fake } from "../src/testing/fake.js";
 
 let server: Fake | undefined;
@@ -42,8 +43,35 @@ test("a device given no name takes a name no other device of the machine has, in
   expect(await sent(create((c) => [c.machine.device.net({ network: "net_n1" }), c.machine.device.net({ network: "net_n1" })]))).toEqual(["net0", "net1"]);
 });
 
-/** A machine made from a point has the point's devices as well: a device given no name takes none of their names. */
-test("a device given no name on a machine from a point takes none of the point's names", async () => {
-  const from = { kind: "oci", disk: "dsk_frozen", point: "pnt_p1" } as const;
-  expect(await sent((c) => c.machine.create({ from, devices: [c.machine.device.net({ network: "net_n1" })] }))).toEqual(["net1"]);
+/** The rule is kind-blind: blocks are named as nets are. */
+test("a block given no name takes a name no other block of the machine has, in either order", async () => {
+  const from = { kind: "oci", disk: "dsk_d1", defaults: { command: ["/bin/sh"], args: [], env: {} } } as const;
+  const block = (c: Client, name?: string) => c.machine.device.block({ disk: "dsk_d2", ...(name !== undefined ? { name } : {}) });
+  expect(await sent((c) => c.machine.create({ from, devices: [block(c, "block1"), block(c)] }))).toEqual(["block1", "block0"]);
+  expect(await sent((c) => c.machine.create({ from, devices: [block(c), block(c, "block0")] }))).toEqual(["block1", "block0"]);
+});
+
+/** A machine made from a point lines its devices up with the point's by name: an unnamed net is net0, as on main, and
+ * so is the point's own net of a machine made with one unnamed net. Nothing of the point is read for it. */
+test("a machine from a point whose net was given no name takes one given no name, and is made", async () => {
+  const cluster = await control();
+  try {
+    const c = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+    try {
+      const network = await c.network.create({});
+      const image = await c.image.oci("docker.io/library/nginx:1.29");
+      const source = await c.machine.create({ from: image, devices: [c.machine.device.net({ network })] });
+      const point = await c.machine.capture(source, {}, { wait: true });
+      const from = await c.image.point(point);
+      const gets = () => cluster.server.calls.filter((call) => call.method === "Point.Get").length;
+      const before = gets();
+      const resumed = await c.machine.create({ from, devices: [c.machine.device.net({ network })] });
+      expect(resumed.devices.filter((device) => device.kind === "net").map((device) => device.name)).toEqual(["net0"]);
+      expect(gets()).toBe(before);
+    } finally {
+      await c.close();
+    }
+  } finally {
+    await cluster.close();
+  }
 });
