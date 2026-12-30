@@ -289,7 +289,8 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
  * that this write covers whole is replaced too, and the slot is given back
  * by this write, as by every changer of an entry. A put-away page this
  * write covers only in part (its other bytes are in the slot), a mark or the
- * zero page (which no layer being handed in holds) fails the write there.
+ * zero page (which no layer being handed in holds) fails the write there, and
+ * so does a page it covers in part whose memory is destroyed: -EHWPOISON.
  * `*laid` says how many of the pages were dealt with.
  */
 int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **pages, bool *fresh,
@@ -314,7 +315,6 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 				u64 from = at ? 0 : offset;
 				u64 to = min_t(u64, PAGE_SIZE, offset + bytes - at * PAGE_SIZE);
 				u64 slot = virtax_slot_of(entry);
-				void *own;
 
 				if (slot && from == 0 && to == PAGE_SIZE) {
 					/* Replacing an entry that is there needs no node. */
@@ -331,14 +331,11 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 					failed = -ENOMEM;
 					break;
 				}
-				if (from != 0 || to != PAGE_SIZE) {
-					void *was = kmap_local_page(entry);
-
-					own = kmap_local_page(pages[at]);
-					memcpy(own, was, from);
-					memcpy(own + to, was + to, PAGE_SIZE - to);
-					kunmap_local(own);
-					kunmap_local(was);
+				if ((from != 0 || to != PAGE_SIZE) &&
+				    !(virtax_heal_read_part(pages[at], entry, 0, from) &&
+				      virtax_heal_read_part(pages[at], entry, to, PAGE_SIZE - to))) {
+					failed = -EHWPOISON;
+					break;
 				}
 				/* Replacing an entry that is there needs no node. */
 				xas_store(&xas, pages[at]);
@@ -542,22 +539,28 @@ bool virtax_store_next_page(struct xarray *store, u64 *index)
 
 /*
  * The page at `index` copied into `bounce`, or NULL: where the store has no
- * page there (`*failed` 0), or where it is put away and its slot could not be
- * read (`*failed` -EIO), the entry still that very writing. A page that cannot
- * be read back is never given out as zeros: whatever asks for it fails.
+ * page there (`*failed` 0), where it is put away and its slot could not be
+ * read (`*failed` -EIO), the entry still that very writing, or where its
+ * memory is destroyed (`*failed` -EHWPOISON). A page that cannot be read is
+ * never given out as zeros, nor as what is left of it: whatever asks for it
+ * fails.
  */
-static struct page *virtax_store_read_or_fail(struct xarray *store, u64 index, struct page *bounce, int *failed)
+struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce, int *failed)
 {
 	*failed = 0;
 	for (;;) {
 		u64 put_away;
 		struct page *page = virtax_store_get_held(store, index, &put_away);
-		bool read;
+		int read;
 
 		if (page) {
-			copy_highpage(bounce, page);
+			bool copied = virtax_heal_read(bounce, page);
+
 			put_page(page);
-			return bounce;
+			if (copied)
+				return bounce;
+			*failed = -EHWPOISON;
+			return NULL;
 		}
 		if (!put_away)
 			return NULL;
@@ -566,25 +569,18 @@ static struct page *virtax_store_read_or_fail(struct xarray *store, u64 index, s
 		 * after the read: else, or when the read failed because the entry
 		 * changed meanwhile (brought back, the file let go of), look again.
 		 */
-		read = virtax_away_read((put_away & VIRTAX_SLOT_MASK) - 1, bounce) == 0;
+		read = virtax_away_read((put_away & VIRTAX_SLOT_MASK) - 1, bounce);
 #ifdef VIRTAX_TEST_HOOKS
-		if (read)
+		if (!read)
 			virtax_away_hold_judged();
 #endif
 		if (virtax_store_entry(store, index) == put_away) {
-			if (read)
+			if (!read)
 				return bounce;
-			*failed = -EIO;
+			*failed = read == -EHWPOISON ? -EHWPOISON : -EIO;
 			return NULL;
 		}
 	}
-}
-
-struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce)
-{
-	int failed;
-
-	return virtax_store_read_or_fail(store, index, bounce, &failed);
 }
 
 int virtax_store_export(struct xarray *store, struct file *file)
@@ -607,7 +603,7 @@ int virtax_store_export(struct xarray *store, struct file *file)
 
 		if (xa_is_value(entry) && !xa_to_value(entry))
 			continue;
-		page = virtax_store_read_or_fail(store, index, bounce, &error);
+		page = virtax_store_read(store, index, bounce, &error);
 		if (error)
 			goto out;
 		if (!page)

@@ -71,7 +71,8 @@ fn createRegion(argument: *abi.Create) c_int {
 /// Writes a shared layer out to a file: found and held under the module's
 /// lock, written with it released, as `readPages` reads a region, so that no
 /// fault waits behind the write. A page that cannot be read back fails the
-/// export (-EIO), and the file is not to be taken for the layer.
+/// export (-EIO), as does one whose memory is destroyed (-EHWPOISON), and the
+/// file is not to be taken for the layer.
 fn exportLayer(argument: *abi.Export) c_int {
     if (!names.isValidPath(&argument.to)) return -E.INVAL;
     kernel.lock.hold();
@@ -186,11 +187,7 @@ fn placeMerge(argument: *abi.Merge, merging: *const Merging, merged: *Layer, gat
     for (region.chain.layers[at .. at + argument.count], merging.layers[0..merging.count]) |found, held| {
         if (found != held) return failed(argument, .not_together);
     }
-    @call(.never_inline, merge.place, .{ region, at, argument.count, merged, gathered }) catch |failure| return switch (failure) {
-        error.OutOfMemory => -E.NOMEM,
-        error.Unreadable => -E.IO,
-        error.Lost => -E.HWPOISON,
-    };
+    @call(.never_inline, merge.place, .{ region, at, argument.count, merged, gathered }) catch |failure| return Layer.errno(failure);
     region.describe(&argument.region);
     return done(argument);
 }
@@ -217,11 +214,7 @@ fn mergeApart(bytes: [*]u8) c_int {
     kernel.hooks.holdMergeGathering();
     const gathered = @call(.never_inline, merge.gatherApart, .{ merged, layers }) catch |failure| {
         merged.put();
-        return switch (failure) {
-            error.OutOfMemory => -E.NOMEM,
-            error.Unreadable => -E.IO,
-            error.Lost => -E.HWPOISON,
-        };
+        return Layer.errno(failure);
     };
     kernel.hooks.holdMergeGathered();
     kernel.lock.hold();

@@ -37,6 +37,15 @@ pub var all: ?*Layer = null;
 /// work waits on the module's lock for that. Only touched under the lock.
 var gone: ?*Layer = null;
 
+/// What a call of the module, or a fault, answers for a page it could not have.
+pub fn errno(failure: Error) c_int {
+    return switch (failure) {
+        error.OutOfMemory => -kernel.E.NOMEM,
+        error.Unreadable => -kernel.E.IO,
+        error.Lost => -kernel.E.HWPOISON,
+    };
+}
+
 pub fn find(wanted: *const abi.Name) ?*Layer {
     return list.find(Layer, all, wanted);
 }

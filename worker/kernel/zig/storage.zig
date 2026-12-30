@@ -34,9 +34,13 @@ export fn virtax_storage_runs(layer: *Layer, to: u64, capacity: u64, count: *u64
     return runs.ofLayer(layer, to, capacity, count);
 }
 
+/// Page `index` of the layer in `bounce`, or null where the layer has none or
+/// it cannot be read. A page of a layer's file whose memory is destroyed is
+/// read again from the file.
 export fn virtax_storage_page(layer: *Layer, index: u64, bounce: *kernel.Page) callconv(.c) ?*kernel.Page {
     if (index >= layer.pages) return null;
-    if (kernel.store.read(layer.store, index, bounce)) |page| return page;
+    var failed: c_int = 0;
+    if (kernel.store.read(layer.store, index, bounce, &failed)) |page| return page;
     const file = layer.file orelse return null;
     if (kernel.store.isAbsent(layer.store, index)) return null;
     return if (kernel.file.readPage(file, index, bounce) > 0) bounce else null;

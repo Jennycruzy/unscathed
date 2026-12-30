@@ -103,7 +103,7 @@ pub const store = struct {
     extern fn virtax_store_bring(of: *Store, index: u64, entry: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
-    extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page) ?*Page;
+    extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page, failed: *c_int) ?*Page;
     extern fn virtax_store_set(of: *Store, index: u64, page: *Page) c_int;
     extern fn virtax_store_unzero(of: *Store, index: u64, page: *Page) ?*Page;
     pub const set = virtax_store_set;
@@ -130,6 +130,8 @@ pub const store = struct {
     pub const bring = virtax_store_bring;
     pub const drop = virtax_store_drop;
     pub const nextPage = virtax_store_next_page;
+    /// The page at `index` copied into `bounce`, or null: `failed` is then 0
+    /// where the store has none, else why it cannot be read.
     pub const read = virtax_store_read;
 };
 
@@ -303,7 +305,7 @@ pub const away = struct {
     extern fn virtax_kept_add(slot: u64, page: *Page) void;
     extern fn virtax_kept_get(slot: u64) ?*Page;
     extern fn virtax_kept_take(slot: u64) ?*Page;
-    extern fn virtax_kept_copy(slot: u64, into: *Page) bool;
+    extern fn virtax_kept_copy(slot: u64, into: *Page) c_int;
     extern fn virtax_fail_writeback() bool;
     extern fn virtax_fail_read() bool;
     extern fn virtax_hold_writeback() void;

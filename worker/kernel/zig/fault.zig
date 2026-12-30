@@ -153,16 +153,12 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
     }
     defer kernel.lock.releaseBucket(region.table, bucket);
     const brought = bringing(region, index);
-    const answer = served(region, index, fault, write, current) catch |failure| return switch (failure) {
-        error.OutOfMemory => -E.NOMEM,
-        error.Unreadable => -E.IO,
+    const answer = served(region, index, fault, write, current) catch |failure| {
         // Taken out of every mapping of the region, so that none goes on
         // reading or writing destroyed memory: each access faults, and is
         // answered as this one.
-        error.Lost => lost: {
-            region.zap(index, 1);
-            break :lost -E.HWPOISON;
-        },
+        if (failure == error.Lost) region.zap(index, 1);
+        return Layer.errno(failure);
     };
     if (brought) around(memory, region, offset, index, fault);
     return @intCast(answer);

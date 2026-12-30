@@ -2,6 +2,7 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
+const Layer = @import("Layer.zig");
 const Region = @import("Region.zig");
 const runs = @import("runs.zig");
 
@@ -10,9 +11,7 @@ const page_size = kernel.page_size;
 
 const group = 64;
 
-const Error = error{ OutOfMemory, Unreadable };
-
-fn spare(bounce: *?*kernel.Page) Error!*kernel.Page {
+fn spare(bounce: *?*kernel.Page) Layer.Error!*kernel.Page {
     if (bounce.*) |page| return page;
     const page = kernel.page.new() orelse return error.OutOfMemory;
     bounce.* = page;
@@ -24,7 +23,7 @@ fn spare(bounce: *?*kernel.Page) Error!*kernel.Page {
 /// a layer keeps in memory is given as it is, with a reference taken on it;
 /// one put away or in a file is read into `bounce`, made when first needed.
 /// Under the index's bucket lock.
-fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) Error!?*kernel.Page {
+fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) Layer.Error!?*kernel.Page {
     var level = chain.depth;
     while (level > 0) {
         level -= 1;
@@ -62,6 +61,8 @@ const Away_ = struct {
 
 const Scratch = struct {
     bounces: [group]?*kernel.Page,
+    /// Where the pages kept in memory are copied, one after the other.
+    copy: ?*kernel.Page,
     held: [group]?*kernel.Page,
     aways: [group]?Away_,
     indices: [group]u64,
@@ -75,7 +76,7 @@ const Scratch = struct {
 /// Reads the group's pages put away, each run of them from one store in
 /// one read where it can (Away.readAway), the rest one by one; each lands
 /// in its bounce and is held. Under the group's bucket lock.
-fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
+fn readAways(scratch: *Scratch, first: u64, looked: u64) Layer.Error!void {
     var at: u64 = 0;
     while (at < looked) {
         const store = (scratch.aways[at] orelse {
@@ -98,11 +99,24 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
         for (scratch.indices[0..count], scratch.done[0..count]) |index, done| {
             const offset = index - first;
             const bounce = scratch.bounces[offset].?;
-            scratch.held[offset] = if (done) bounce else kernel.store.read(store, index, bounce) orelse return error.Unreadable;
+            var failed: c_int = 0;
+            scratch.held[offset] = if (done) bounce else kernel.store.read(store, index, bounce, &failed) orelse
+                return if (failed == -E.HWPOISON) error.Lost else error.Unreadable;
             scratch.aways[offset] = null;
         }
         at = next;
     }
+}
+
+/// The page found, for the caller to be given its bytes: read already when it
+/// is the reader's own `bounce`, and else copied into `copy` first, as only
+/// that read of a page whose memory is destroyed ends in an error. The zero
+/// page's bytes are known, and it is not read.
+fn copied(page: *kernel.Page, bounce: ?*kernel.Page, copy: *?*kernel.Page) Layer.Error!*kernel.Page {
+    if (page == bounce or page == kernel.page.zero()) return page;
+    const into = try spare(copy);
+    if (!kernel.heal.read(into, page)) return error.Lost;
+    return into;
 }
 
 /// Copies the pages from `first` on, `count` of them, as the region's
@@ -115,16 +129,18 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
 /// waits for. A page kept in memory is held by a reference meanwhile: it
 /// leaves its layer only under the same lock, and its bytes stay as they
 /// are, but for a page of the region's own layer the machine writes through
-/// its mapping, which a read never kept out.
+/// its mapping, which a read never kept out. One whose memory is destroyed
+/// fails the read (-EHWPOISON): it is neither zeros nor what is left of it.
 pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, capacity: u64, told: *u64) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
     const scratch = kernel.heap.make(Scratch) orelse return -E.NOMEM;
     defer kernel.heap.free(scratch);
-    scratch.* = .{ .bounces = @splat(null), .held = undefined, .aways = @splat(null), .indices = undefined, .slots = undefined, .into = undefined, .done = undefined, .writer = .{ .to = zeros, .capacity = capacity, .held = &.{} }, .gathered = undefined };
+    scratch.* = .{ .bounces = @splat(null), .copy = null, .held = undefined, .aways = @splat(null), .indices = undefined, .slots = undefined, .into = undefined, .done = undefined, .writer = .{ .to = zeros, .capacity = capacity, .held = &.{} }, .gathered = undefined };
     scratch.writer.held = &scratch.gathered;
     defer for (scratch.bounces) |bounce| {
         if (bounce) |page| kernel.page.put(page);
     };
+    defer if (scratch.copy) |page| kernel.page.put(page);
     const bounces = &scratch.bounces;
     const held = &scratch.held;
     const writer = &scratch.writer;
@@ -140,18 +156,12 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
         while (index + looked < group_end) : (looked += 1) {
             scratch.aways[looked] = null;
             held[looked] = seen(chain, index + looked, &bounces[looked], &scratch.aways[looked]) catch |failure| {
-                failed = switch (failure) {
-                    error.OutOfMemory => -E.NOMEM,
-                    error.Unreadable => -E.IO,
-                };
+                failed = Layer.errno(failure);
                 break;
             };
         }
         if (failed == 0) readAways(scratch, index, looked) catch |failure| {
-            failed = switch (failure) {
-                error.OutOfMemory => -E.NOMEM,
-                error.Unreadable => -E.IO,
-            };
+            failed = Layer.errno(failure);
         };
         kernel.lock.releaseBucket(region.table, bucket);
         for (held[0..looked], bounces[0..looked], index..) |found, bounce, at| {
@@ -160,10 +170,12 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
                 continue;
             };
             if (failed == 0) {
-                if (kernel.page.isZero(page))
-                    writer.add(at, 1)
-                else
-                    failed = kernel.page.toUser(buffer + (at - first) * page_size, page);
+                if (copied(page, bounce, &scratch.copy)) |copy| {
+                    if (copy == kernel.page.zero() or kernel.page.isZero(copy))
+                        writer.add(at, 1)
+                    else
+                        failed = kernel.page.toUser(buffer + (at - first) * page_size, copy);
+                } else |failure| failed = Layer.errno(failure);
             }
             if (page != bounce) kernel.page.put(page);
         }

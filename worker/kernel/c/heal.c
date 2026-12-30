@@ -40,6 +40,25 @@ bool virtax_heal_read(struct page *into, struct page *from)
 	return !virtax_heal_bad(from) && copy_mc_highpage(into, from) == 0;
 }
 
+/* As virtax_heal_read, `length` bytes from `offset` on, each to its own place in `into`. */
+bool virtax_heal_read_part(struct page *into, struct page *from, size_t offset, size_t length)
+{
+	unsigned long left;
+	void *source;
+	void *target;
+
+	if (virtax_heal_bad(from))
+		return false;
+	source = kmap_local_page(from);
+	target = kmap_local_page(into);
+	left = copy_mc_to_kernel(target + offset, source + offset, length);
+	kunmap_local(target);
+	kunmap_local(source);
+	if (left)
+		memory_failure_queue(page_to_pfn(from), 0);
+	return !left;
+}
+
 #ifdef VIRTAX_TEST_HOOKS
 #include <linux/moduleparam.h>
 #include <linux/random.h>
@@ -62,7 +81,7 @@ MODULE_PARM_DESC(heal_frame, "for tests: the number of the frame heal_hit last d
  * does after a machine check; the trap itself is what is missing, and the
  * page is taken out of the region's mappings in its stead.
  */
-static const char *const virtax_heal_places[] = { "own", "below" };
+static const char *const virtax_heal_places[] = { "own", "below", "kept" };
 
 static int virtax_heal_hit_set(const char *value, const struct kernel_param *param)
 {
@@ -84,7 +103,24 @@ static const struct kernel_param_ops virtax_heal_hit_ops = {
 	.set = virtax_heal_hit_set,
 };
 module_param_cb(heal_hit, &virtax_heal_hit_ops, NULL, 0200);
-MODULE_PARM_DESC(heal_hit, "for tests: \"<memory> <region> own|below <page>\" destroys that page's bytes, has its frame marked, and unmaps it");
+MODULE_PARM_DESC(heal_hit, "for tests: \"<memory> <region> own|below|kept <page>\" destroys that page's bytes, has its frame marked, and unmaps it");
+
+/* As heal_hit, "<layer> <page>": a page of a layer no region lies on, one still being received among them. */
+static int virtax_heal_hit_layer_set(const char *value, const struct kernel_param *param)
+{
+	char layer[VIRTAX_NAME_SIZE] = "";
+	u64 page;
+
+	if (sscanf(value, "%63s %llu", layer, &page) != 2)
+		return -EINVAL;
+	return virtax_heal_hit_layer(layer, page);
+}
+
+static const struct kernel_param_ops virtax_heal_hit_layer_ops = {
+	.set = virtax_heal_hit_layer_set,
+};
+module_param_cb(heal_hit_layer, &virtax_heal_hit_layer_ops, NULL, 0200);
+MODULE_PARM_DESC(heal_hit_layer, "for tests: \"<layer> <page>\" destroys that page of a layer no region lies on, and has its frame marked");
 
 /* MF_SW_SIMULATED: no hardware reported this frame, so the kernel counts no hardware error. */
 int virtax_heal_destroy(struct page *page)

@@ -1,6 +1,6 @@
 # The tests that need the module's test hooks (fail_writebacks, fail_reads, fail_look_at, hold_writebacks, hold_reads, steer_slot, hold_listed, vmalloc_heap, probe_stack, refuse_runs_buffer,
 # hold_written_taken, hold_written_protected, hold_write, hold_zap_flush, hold_zap_at, hold_freeze_protect, hold_copied, hold_freeze_faults, hold_looked, hold_merge_gathering, hold_merge_gathered, as_loaded_anew, failed_batches, zaps,
-# heal_hit, heal_frame, heal_no_erms),
+# heal_hit, heal_hit_layer, heal_frame, heal_no_erms),
 # one full name a line: a run on a module without them (try/gate-module) skips
 # exactly these, and a run with them checks that these are the tests that say so.
 away::a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory
@@ -36,4 +36,9 @@ heal::a_fault_never_maps_a_marked_page
 heal::a_copy_up_from_a_lost_page_answers_a_bus_error_and_the_server_lives
 heal::a_region_not_healing_answers_a_marked_page_with_a_bus_error_and_no_panic
 heal::a_marked_page_is_never_put_away
+heal::a_read_of_a_lost_page_fails_and_gives_none_of_its_bytes
+heal::an_export_of_a_layer_with_a_lost_page_fails
+heal::a_lost_page_read_from_the_storage_device_is_a_medium_error
+heal::a_write_over_part_of_a_lost_page_is_a_medium_error_and_one_over_all_of_it_lays_the_page
+heal::a_page_lost_while_it_is_being_put_away_is_lost_until_its_file_has_it
 heal::healing_is_refused_on_a_kernel_or_processor_that_cannot_mark_or_survive_a_bad_page

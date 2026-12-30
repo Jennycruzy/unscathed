@@ -35,11 +35,13 @@ void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
 int virtax_heal_ioctl(void *memory, u32 command, void *argument);
 int virtax_heal_hit_at(const char *memory, u32 region, u32 place, u64 index);
+int virtax_heal_hit_layer(const char *layer, u64 index);
 
 void virtax_heal_init(void);
 bool virtax_heal_survives(void);
 bool virtax_heal_bad(struct page *page);
 bool virtax_heal_read(struct page *into, struct page *from);
+bool virtax_heal_read_part(struct page *into, struct page *from, size_t offset, size_t length);
 int virtax_heal_destroy(struct page *page);
 
 u64 virtax_held_pages(void);
@@ -65,7 +67,7 @@ u64 virtax_random(void);
 bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page);
 void virtax_store_hold(struct xarray *store);
 void virtax_store_put(struct xarray *store);
-bool virtax_kept_copy(u64 slot, struct page *into);
+int virtax_kept_copy(u64 slot, struct page *into);
 bool virtax_fail_writeback(void);
 bool virtax_fail_read(void);
 void virtax_hold_writeback(void);
@@ -108,7 +110,7 @@ u64 virtax_away_seen(void);
 int virtax_away_wait(u64 seen);
 int virtax_away_start(void);
 void virtax_away_stop(void);
-struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce);
+struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce, int *failed);
 
 void virtax_parallel(void (*run)(void *context, u32 part, u32 parts), void *context, u32 parts);
 void *virtax_alloc(size_t size);

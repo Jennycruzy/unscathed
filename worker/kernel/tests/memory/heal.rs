@@ -1,19 +1,21 @@
 //! Pages whose memory is destroyed: the module maps none of them, copies
-//! none of them, and says of each that it is lost. They are destroyed by the
-//! module's test hook heal_hit, which writes random bytes over a page and has
-//! the kernel mark its frame, as the kernel does after a machine check.
+//! none of them, gives none out, and says of each that it is lost. They are
+//! destroyed by the module's test hook heal_hit, which writes random bytes
+//! over a page and has the kernel mark its frame, as the kernel does after a
+//! machine check.
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
-use virtax_host_module::{HealFailure, HealState, Memory, PAGE};
-use virtax_machine::Bytes;
+use virtax_host_module::{HealFailure, HealState, Memory, PAGE, Pages, Region, Storage};
+use virtax_machine::{Bytes, HostFile};
 
 use crate::away::{
-    Asked, File, ROOMY_KEEP, hook, kick, put_away, put_away_now, settled, test_hooks,
+    Asked, File, HeldWriteback, ROOMY_KEEP, hook, kick, put_away, put_away_now, settled, test_hooks,
 };
 use crate::common::{
-    Base, base_page, forgotten, freeze, frozen_layer, mapped, memory, own, pages, removed, stamped,
+    Base, Opened, base_page, forgotten, freeze, frozen_layer, layer, mapped, memory, own, pages,
+    removed, stamped,
 };
 use crate::freeze::{mapped_again, unmap};
 use crate::mapping::Mapping;
@@ -21,7 +23,8 @@ use crate::mapping::Mapping;
 const MIB: u64 = 1 << 20;
 
 /// Destroys the page that the region last mapped into `memory` has at
-/// `index`: its own layer's (`own`), or the one its writes copy (`below`).
+/// `index`: its own layer's (`own`), the one its writes copy (`below`), or the
+/// one its own layer is putting away (`kept`).
 fn hit(memory: &str, place: &str, index: u64) {
     std::fs::write(hook("heal_hit"), format!("{memory} 0 {place} {index}\n"))
         .unwrap_or_else(|error| panic!("page {index} of {memory} is destroyed: {error}"));
@@ -338,6 +341,252 @@ fn a_marked_page_is_never_put_away() {
     );
     assert_eq!(touch(&mapping, MARKED, None), LOST);
     assert_eq!(touch(&mapping, MARKED + 1, None), Ok(0x44));
+    removed(&control, vec![(region, mapping)]);
+    drop(away);
+}
+
+/// What a call of the module answers for a page whose memory is destroyed.
+const EHWPOISON: i32 = 133;
+
+/// Page `index` of the region, as the module's read call gives it: its bytes,
+/// or the error the call failed with, having left the buffer as it was.
+fn read_out_of(control: &Opened, region: &Region, index: u64) -> Result<Vec<u8>, i32> {
+    let mut page = vec![0xee; PAGE as usize];
+    let asked = Pages {
+        from: Bytes(index * PAGE),
+        size: Bytes(PAGE),
+    };
+    match control.read(&region.name, asked, &mut page) {
+        Ok(zeros) => {
+            assert_eq!(zeros, Ok(vec![]), "page {index} is not of zeros");
+            Ok(page)
+        }
+        Err(error) => {
+            assert_eq!(page, vec![0xee; PAGE as usize], "page {index} is not given");
+            Err(error.raw_os_error().expect("the module's own answer"))
+        }
+    }
+}
+
+/// A read of a region, as a move and a capture make it, meets a page lost
+/// from its own layer and one lost from the layer below: it fails with
+/// EHWPOISON, telling neither zeros nor any of the bytes; every other page is
+/// given as ever, and the runs of zeros are named.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_read_of_a_lost_page_fails_and_gives_none_of_its_bytes() {
+    test_hooks();
+    const REGION: u64 = 16;
+    const OWN: u64 = 1;
+    const BELOW: u64 = 2;
+    const EMPTY: u64 = 9;
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-read-{}", std::process::id());
+    let (region, mapping) = mapped(&control, REGION, &[], &name);
+    for index in (0..REGION).filter(|&index| index != EMPTY) {
+        mapping.write(index, 0x51);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    mapping.write(OWN, 0x52);
+    let mut expected = vec![0; PAGE as usize];
+    expected[100] = 0x52;
+    assert_eq!(read_out_of(&control, &region, OWN), Ok(expected.clone()));
+    hit(&name, "own", OWN);
+    hit(&name, "below", BELOW);
+    expected[100] = 0x51;
+    for index in (0..REGION).filter(|&index| index != EMPTY) {
+        let read = read_out_of(&control, &region, index);
+        if [OWN, BELOW].contains(&index) {
+            assert_eq!(read, Err(EHWPOISON), "page {index}");
+        } else {
+            assert_eq!(read, Ok(expected.clone()), "page {index}");
+        }
+    }
+    let mut all = vec![0; (REGION * PAGE) as usize];
+    let whole = Pages {
+        from: Bytes(0),
+        size: Bytes(REGION * PAGE),
+    };
+    let read = control.read(&region.name, whole, &mut all);
+    assert_eq!(read.unwrap_err().raw_os_error(), Some(EHWPOISON));
+    let after = (BELOW + 1) * PAGE;
+    let whole = Pages {
+        from: Bytes(after),
+        size: Bytes(REGION * PAGE - after),
+    };
+    let zeros = control
+        .read(&region.name, whole, &mut all[after as usize..])
+        .unwrap()
+        .unwrap();
+    // The runs are told from the start of the region.
+    assert_eq!(pages(&zeros), vec![(EMPTY, 1)]);
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+}
+
+/// A shared layer with a lost page is not written out as if it were whole:
+/// the export fails with EHWPOISON.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn an_export_of_a_layer_with_a_lost_page_fails() {
+    test_hooks();
+    const REGION: u64 = 16;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let name = format!("heal-export-{run}");
+    let (region, mapping) = mapped(&control, REGION, &[], &name);
+    for index in 0..REGION {
+        mapping.write(index, 0x61);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    let path = crate::common::try_directory().join(format!("virtax-heal-export-{run}"));
+    let to = HostFile::from(path.clone());
+    control.export(&frozen, &to).unwrap().unwrap();
+    hit(&name, "below", 7);
+    match control.export(&frozen, &to) {
+        Err(virtax_host_module::Error::Host(error)) => {
+            assert_eq!(error.raw_os_error(), Some(EHWPOISON));
+        }
+        other => panic!("the export of a layer with a lost page answered {other:?}"),
+    }
+    std::fs::remove_file(&path).unwrap();
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+}
+
+/// The storage device answers a lost page with a medium error, as a disk
+/// answers a sector it cannot read, and gives the pages beside it; a page of a
+/// layer's file it reads again from the file.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_lost_page_read_from_the_storage_device_is_a_medium_error() {
+    test_hooks();
+    const REGION: u64 = 16;
+    const LOST_PAGE: u64 = 7;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let base = Base::imported(&control, "heal-out", REGION);
+    let name = format!("heal-out-{run}");
+    let (region, mapping) = mapped(&control, REGION, std::slice::from_ref(&base.layer), &name);
+    let _ = mapping.frame(0);
+    hit(&name, "below", 0);
+    for index in 1..REGION {
+        mapping.write(index, 0x71);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    hit(&name, "below", LOST_PAGE);
+    let outgoing = storage.outgoing(&frozen).unwrap().unwrap();
+    for index in 1..REGION {
+        let mut page = vec![0xee; PAGE as usize];
+        let read = outgoing.read(index * PAGE, &mut page);
+        if index == LOST_PAGE {
+            assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::ENODATA));
+            assert_eq!(page, vec![0xee; PAGE as usize], "none of it is given");
+        } else {
+            read.unwrap();
+            assert_eq!(page, stamped(index, 0x71), "page {index}");
+        }
+    }
+    let mut page = vec![0; PAGE as usize];
+    let from_file = storage.outgoing(&base.layer).unwrap().unwrap();
+    from_file.read(0, &mut page).unwrap();
+    assert_eq!(page, base_page(0), "read again from the layer's file");
+    drop((outgoing, from_file));
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+    base.forgotten(&control);
+}
+
+/// A layer being received has a page lost: a write that covers only a part of
+/// it would need its other bytes, and is answered with a medium error; one
+/// that covers it whole puts a new page in its place.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_write_over_part_of_a_lost_page_is_a_medium_error_and_one_over_all_of_it_lays_the_page() {
+    test_hooks();
+    const SIZE: u64 = 4;
+    const LOST_PAGE: u64 = 2;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let received = layer(&format!("heal-in-{run}"));
+    control
+        .receive(&received, Bytes(SIZE * PAGE))
+        .unwrap()
+        .unwrap();
+    let incoming = storage.incoming(&received).unwrap().unwrap();
+    for index in 0..SIZE {
+        incoming.write(index * PAGE, &stamped(index, 0x81)).unwrap();
+    }
+    std::fs::write(
+        hook("heal_hit_layer"),
+        format!("{} {LOST_PAGE}\n", received.as_str()),
+    )
+    .expect("the page is destroyed");
+    for part in [0, 100, PAGE - 100] {
+        assert_eq!(
+            incoming
+                .write(LOST_PAGE * PAGE + part, &[0x82; 100])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENODATA),
+            "a write over 100 bytes at {part}"
+        );
+    }
+    // The part of a page beside it is laid as ever.
+    incoming.write(PAGE, &[0x82; 100]).unwrap();
+    incoming
+        .write(LOST_PAGE * PAGE, &stamped(LOST_PAGE, 0x83))
+        .unwrap();
+    incoming.finish().unwrap();
+    let mut beside = stamped(1, 0x81);
+    beside[..100].fill(0x82);
+    assert_eq!(
+        crate::common::read_out(&storage, &received),
+        vec![
+            (0, stamped(0, 0x81)),
+            (1, beside),
+            (2, stamped(2, 0x83)),
+            (3, stamped(3, 0x81)),
+        ]
+    );
+    forgotten(&control, [&received]);
+}
+
+/// A page is lost between its copy into the put-away file and the end of the
+/// batch's write-back, while the module still keeps it: it is answered as
+/// lost, never read from a file that may not have it yet; once the file has
+/// it, it reads as it was written.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_lost_while_it_is_being_put_away_is_lost_until_its_file_has_it() {
+    test_hooks();
+    const REGION: u64 = 8;
+    const LOST_PAGE: u64 = 3;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let file = File::made("heal-batch", 4 * MIB);
+    let name = format!("heal-batch-{run}");
+    let (region, mapping) = mapped(&control, REGION, &[], &name);
+    for index in 0..REGION {
+        mapping.write(index, 0x91);
+    }
+    let away = put_away(&control, &file, ROOMY_KEEP);
+    let held = HeldWriteback::held();
+    hit(&name, "kept", LOST_PAGE);
+    assert_eq!(touch(&mapping, LOST_PAGE, None), LOST);
+    assert_eq!(
+        read_out_of(&control, &region, LOST_PAGE),
+        Err(EHWPOISON),
+        "the read call"
+    );
+    drop(held);
+    put_away_now(&control, &file, REGION);
+    assert_eq!(touch(&mapping, LOST_PAGE, None), Ok(0x91));
     removed(&control, vec![(region, mapping)]);
     drop(away);
 }
