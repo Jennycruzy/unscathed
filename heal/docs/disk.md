@@ -99,6 +99,7 @@ ring if other writes than it knows of are missing.
 
     cargo test --package virtax-storage --lib -- vhost::pending taking
     cargo test --package virtax-storage --test server -- carry::pending
+    worker/vmm/try/step-back-here kept_pending
 
 - `pending_tests.rs` holds `Pending` alone to the above. In one test eight threads write
   over each other while each step is committed as the next runs: after each of 40 commits
@@ -109,11 +110,27 @@ ring if other writes than it knows of are missing.
   process that is killed: each row of the table above has a test there. In the one killed
   in a commit, it kills itself after 37 of 96 writes, and the disk then holds the 37 (one of
   them of zeroes, which cannot be told from none) and none of the others.
+- `a_machine_whose_writes_are_kept_pending_is_set_back_with_its_disk_though_its_link_breaks`
+  (`worker/vmm/tests/step_back.rs`) boots a machine of one processor and 256 MiB. It runs
+  `unbroken.c`, which writes to its disk and reads back past the page cache. A step is cut and
+  committed, the machine runs on for 20 ms or more, its memory is put back by hand and its
+  disk by `Abandon`. It has a storage server of the test's own, which serves a file
+  through the same `Pending`.
+
+On an AMD host that is itself a virtual machine (Linux 6.18) the last set the machine back
+300 times, 100 of them after its link broke and 100 after what was pending was gone too.
+Microseconds, median / 99th percentile / largest, with about three writes a step,
+while other work ran on the host:
+
+| `Cut` | `Commit` | `Abandon` |
+|---|---|---|
+| 396 / 5215 / 8530 | 418 / 8331 / 8524 | 461 / 4729 / 19410 |
+
+Each includes the call to the storage server and the thread the test makes it from.
 
 What it costs a disk that does not keep its writes is one atomic load a request and one
-each time a ring is looked at. On an AMD host that is itself a virtual machine (Linux 6.18),
-with a disk in memory, one ring four requests deep and half of them 4 KiB writes, requests a
-second, over 15 runs of each
+each time a ring is looked at. On the same host, with a disk in memory, one ring four
+requests deep and half of them 4 KiB writes, requests a second, over 15 runs of each
 (`what_a_disk_that_could_keep_its_writes_costs_while_it_does_not`):
 
 | | Least | Median | Most |

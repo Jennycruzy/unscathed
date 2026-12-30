@@ -64,10 +64,10 @@ back by as much (`IA32_TSC_ADJUST` says how much).
 | What | What happens |
 |---|---|
 | Memory | the caller's to put back |
-| The contents of disks | the caller's to put back |
+| The contents of disks | the caller's to put back; [disk.md](disk.md) says how a storage server does it |
 | TSC, KVM clock, ACPI timer, the RTC's time | run on |
 | Connections over vsock | reset; the machine is told its transport was reset. The host's ports go on from where they are |
-| A block's link that went down since | joined again as the block starts; until it can be, the resume is refused, as after a pause |
+| A block's link that went down since | joined again as the block starts; until it can be, the resume is refused, as after a pause. A block whose writes are kept pending is joined again only here |
 | Requests a storage server has in flight | waited for as the devices are quieted; if one is not answered in time the set is refused |
 | What was typed into the serial port since | gone |
 | What the machine wrote to its serial port, or sent on its net, since | stays written and sent |
@@ -89,7 +89,8 @@ boots a machine of one processor and 256 MiB on this host, on a vhost-user disk
 and a vhost-net tap, and runs `worker/vmm/try/unbroken.c` in it: sums whose results
 it knows, clocks that may not go back, 1 ms sleeps that must end, writes to the
 disk read back past the page cache, and answers to the host by UDP. It needs KVM,
-`/dev/vhost-net`, gcc and sudo. Two tests (`worker/vmm/tests/step_back.rs`):
+`/dev/vhost-net`, gcc and sudo. Two of its tests (`worker/vmm/tests/step_back.rs`) are of
+this alone, the third of a [disk set back with its machine](disk.md):
 
 - `a_machine_set_back_to_the_state_just_taken_again_and_again_works_on_unbroken`:
   held, its state taken, set back to that state and resumed, 10,000 times, a few

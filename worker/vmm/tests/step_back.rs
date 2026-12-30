@@ -1,13 +1,14 @@
 //! A machine held still and set back, where it is, to a state it had: under
 //! work that knows its own results (try/unbroken.c), first to the state just
 //! taken, again and again, then to one it ran on from for a while, its memory
-//! and its disk put back by hand.
+//! and its disk put back by hand, then with its disk put back by the storage
+//! server that keeps its writes pending, whose link breaks meanwhile.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::UdpSocket;
 use std::os::unix::fs::FileExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,10 +23,14 @@ use virtax_machine::{
 };
 use virtax_storage::storage_server::{self, StorageServer};
 use virtax_storage::vhost;
-use virtax_storage::{AttachAnswer, AttachRequest, DetachAnswer, DetachRequest};
+use virtax_storage::{
+    AbandonAnswer, AbandonRequest, AttachAnswer, AttachRequest, CommitAnswer, CommitRequest,
+    CutAnswer, CutRequest, DetachAnswer, DetachRequest, GoAnswer, GoRequest, NotPending,
+    PendAnswer, PendRequest,
+};
 use virtax_vmm::fitting::{self, Fittings, Largest, Tap, TapName};
 use virtax_vmm::proto::saved;
-use virtax_vmm::storage::Storage;
+use virtax_vmm::storage::{Storage, Undone};
 use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
 
 const UP: &str = "virtax-guest: up";
@@ -95,11 +100,44 @@ impl vhost::Room for Plenty {
     }
 }
 
+/// A volume of the stand-in: what its vmms are served through, and the link
+/// to the one it has.
+struct Volume {
+    kept: Arc<vhost::Pending<FileBlock>>,
+    file: Arc<File>,
+    /// What the orders about its pending writes name them by.
+    number: u64,
+    link: Option<UnixStream>,
+    /// How many links it was served on so far.
+    links: usize,
+}
+
+impl Volume {
+    fn of(file: &Arc<File>) -> Self {
+        Self {
+            kept: Self::kept(file),
+            file: file.clone(),
+            number: 1,
+            link: None,
+            links: 0,
+        }
+    }
+
+    fn kept(file: &Arc<File>) -> Arc<vhost::Pending<FileBlock>> {
+        let size = file.metadata().expect("the disk is there").len();
+        let block = Arc::new(FileBlock {
+            file: file.clone(),
+            size,
+        });
+        Arc::new(vhost::Pending::new(block, Arc::default(), vhost::MOST))
+    }
+}
+
 /// A storage server that serves each of its volumes from a file, on the
 /// socket the vmm looks for it at, once attached.
 #[derive(Clone)]
 struct Served {
-    files: Arc<BTreeMap<String, Arc<File>>>,
+    volumes: Arc<Mutex<BTreeMap<String, Volume>>>,
     vhost: PathBuf,
     watcher: Arc<vhost::Watcher>,
     listening: Arc<Mutex<BTreeMap<String, ()>>>,
@@ -110,15 +148,17 @@ impl Served {
         let socket = virtax_vmm::storage::socket(&self.vhost, &VolumeName::from(volume));
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("the stand-in listens");
-        let file = self.files[volume].clone();
-        let size = file.metadata().expect("the disk is there").len();
+        let volumes = self.volumes.clone();
         let (watcher, volume) = (self.watcher.clone(), volume.to_owned());
         std::thread::spawn(move || {
             while let Ok((stream, _)) = listener.accept() {
-                let block = Arc::new(FileBlock {
-                    file: file.clone(),
-                    size,
-                });
+                let kept = {
+                    let mut volumes = volumes.lock().expect("the lock is not poisoned");
+                    let volume = volumes.get_mut(&volume).expect("a volume");
+                    volume.link = Some(stream.try_clone().expect("a copy of the link"));
+                    volume.links += 1;
+                    volume.kept.clone()
+                };
                 let mapped = Arc::new(vhost::Mapped::default());
                 let around = vhost::Around {
                     channel: &vhost::Channel::default(),
@@ -126,9 +166,55 @@ impl Served {
                     volume: &volume,
                     mapped: &mapped,
                 };
-                let _ = vhost::serve(stream, block, [7; vhost::ID_BYTES], 2, around);
+                let _ = vhost::serve(stream, kept, [7; vhost::ID_BYTES], 2, around);
+                // The copy kept to break it would keep the link open.
+                let mut volumes = volumes.lock().expect("the lock is not poisoned");
+                volumes.get_mut(&volume).expect("a volume").link = None;
             }
         });
+    }
+
+    fn with<T>(&self, volume: &str, act: impl FnOnce(&mut Volume) -> T) -> T {
+        let mut volumes = self.volumes.lock().expect("the lock is not poisoned");
+        act(volumes.get_mut(volume).expect("a volume"))
+    }
+
+    /// Breaks the link of `volume`; with `forgets`, as a storage server that
+    /// is killed and started again does: what was pending is gone.
+    fn break_link(&self, volume: &str, forgets: bool) {
+        self.with(volume, |volume| {
+            if forgets {
+                volume.kept = Volume::kept(&volume.file);
+                volume.number += 1;
+            }
+            let link = volume.link.as_ref().expect("a link");
+            link.shutdown(std::net::Shutdown::Both).expect("it breaks");
+        });
+    }
+
+    /// Carries out `order` on what keeps the writes of `volume` pending, if
+    /// it still goes by `number`.
+    async fn order<T: Send + 'static>(
+        &self,
+        volume: String,
+        number: u64,
+        order: impl FnOnce(&vhost::Pending<FileBlock>) -> Result<T, vhost::pending::Refused>
+        + Send
+        + 'static,
+    ) -> Result<T, Status> {
+        let kept = self.with(&volume, |of| (of.number == number).then(|| of.kept.clone()));
+        let Some(kept) = kept else {
+            return Err(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                "nothing keeps them",
+                "virtax.storage.NotPending",
+                &NotPending { volume },
+            ));
+        };
+        tokio::task::spawn_blocking(move || order(&kept))
+            .await
+            .expect("the order is carried out")
+            .map_err(|refused| Status::unavailable(refused.to_string()))
     }
 }
 
@@ -139,7 +225,12 @@ impl storage_server::Storage for Served {
         request: Request<AttachRequest>,
     ) -> Result<Response<AttachAnswer>, Status> {
         let volume = request.into_inner().volume;
-        if !self.files.contains_key(&volume) {
+        let known = self
+            .volumes
+            .lock()
+            .expect("the lock is not poisoned")
+            .contains_key(&volume);
+        if !known {
             return Err(Status::not_found("no such volume"));
         }
         let first = self
@@ -169,6 +260,59 @@ impl storage_server::Storage for Served {
             detached: request.into_inner().volume,
             ..Default::default()
         }))
+    }
+
+    async fn pend(&self, request: Request<PendRequest>) -> Result<Response<PendAnswer>, Status> {
+        let PendRequest { volume, step, .. } = request.into_inner();
+        let pending = self.with(&volume, |volume| volume.number);
+        let committed = self
+            .order(volume, pending, move |kept| {
+                kept.keep(step)?;
+                Ok(kept.stands().committed)
+            })
+            .await?;
+        Ok(Response::new(PendAnswer { pending, committed }))
+    }
+
+    async fn cut(&self, request: Request<CutRequest>) -> Result<Response<CutAnswer>, Status> {
+        let request = request.into_inner();
+        let step = request.step;
+        self.order(request.volume, request.pending, move |kept| kept.cut(step))
+            .await?;
+        Ok(Response::new(CutAnswer::default()))
+    }
+
+    async fn go(&self, request: Request<GoRequest>) -> Result<Response<GoAnswer>, Status> {
+        let request = request.into_inner();
+        self.order(request.volume, request.pending, |kept| kept.go())
+            .await?;
+        Ok(Response::new(GoAnswer {}))
+    }
+
+    async fn commit(
+        &self,
+        request: Request<CommitRequest>,
+    ) -> Result<Response<CommitAnswer>, Status> {
+        let request = request.into_inner();
+        let step = request.step;
+        self.order(request.volume, request.pending, move |kept| {
+            kept.commit(step)
+        })
+        .await?;
+        Ok(Response::new(CommitAnswer {}))
+    }
+
+    async fn abandon(
+        &self,
+        request: Request<AbandonRequest>,
+    ) -> Result<Response<AbandonAnswer>, Status> {
+        let request = request.into_inner();
+        let after = request.after;
+        self.order(request.volume, request.pending, move |kept| {
+            kept.abandon(after)
+        })
+        .await?;
+        Ok(Response::new(AbandonAnswer {}))
     }
 }
 
@@ -336,6 +480,8 @@ struct Running {
     console: Console,
     memory: Arc<File>,
     disk: Arc<File>,
+    storage: Storage,
+    served: Served,
     stop: CancellationToken,
     _directory: tempfile::TempDir,
 }
@@ -375,7 +521,12 @@ async fn running() -> Running {
     let vhost = directory.path().join("vhost");
     std::fs::create_dir(&vhost).expect("the try is set up");
     let served = Served {
-        files: Arc::new(files),
+        volumes: Arc::new(Mutex::new(
+            files
+                .iter()
+                .map(|(name, file)| (name.clone(), Volume::of(file)))
+                .collect(),
+        )),
         vhost,
         watcher: vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).expect("a watcher"),
         listening: Arc::default(),
@@ -384,13 +535,14 @@ async fn running() -> Running {
     let socket = directory.path().join("blocks.sock");
     {
         let (socket, stop) = (socket.clone(), stop.clone());
-        let router = Server::builder().add_service(StorageServer::new(served));
+        let router = Server::builder().add_service(StorageServer::new(served.clone()));
         tokio::spawn(async move { virtax_program::serve_unix(router, &socket, stop).await });
     }
     while !socket.exists() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let storage = Storage::new(&socket, tokio::runtime::Handle::current());
+    let orders = storage.clone();
     let first = blocks.remove(0);
     let machine = Machine {
         id: MachineId::from("virtax-try-back"),
@@ -467,6 +619,8 @@ async fn running() -> Running {
         console,
         memory,
         disk,
+        storage: orders,
+        served,
         stop,
         _directory: directory,
     }
@@ -745,5 +899,153 @@ async fn a_machine_set_back_with_its_memory_goes_on_from_then_and_its_clock_from
         last.late / 1000,
         last.gap / 1000
     );
+    running.end().await;
+}
+
+/// The volume whose writes are kept pending: the machine's root, which its
+/// work writes to and reads back.
+const KEPT: &str = "virtax-try-back-root";
+
+/// Runs `order`, which waits for the storage server's answer, off the
+/// runtime's threads.
+async fn ordered<T: Send + 'static>(
+    storage: &Storage,
+    order: impl FnOnce(&Storage, &VolumeName) -> T + Send + 'static,
+) -> T {
+    let storage = storage.clone();
+    tokio::task::spawn_blocking(move || order(&storage, &VolumeName::from(KEPT)))
+        .await
+        .expect("the order is asked for")
+}
+
+/// The machine goes on step by step, its writes kept pending by the storage
+/// server and each step committed as it runs on, and is set back from the
+/// middle of the next: its memory put back by hand, its disk by the server
+/// forgetting what it wrote since. In every third round the block's link
+/// breaks first, and in every third the server is another by then, with
+/// nothing pending: the block is joined to no server until the machine is set
+/// back. The last round has the server gone before the step is committed, and
+/// the machine cannot go on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user disk: needs root, KVM, vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_PROGRAM (try/unbroken.c, static) and VIRTAX_TRY_TAP (10.99.0.1/24)"]
+async fn a_machine_whose_writes_are_kept_pending_is_set_back_with_its_disk_though_its_link_breaks()
+{
+    let mut running = running().await;
+    let rounds = number("VIRTAX_TRY_ROUNDS", BEFORE);
+    let mut memory = Kept::new(&running.memory);
+    let mut steps = Steps::default();
+    let storage = running.storage.clone();
+    let links = |running: &Running| running.served.with(KEPT, |volume| volume.links);
+    ordered(&storage, |storage, root| {
+        storage.pend(root, 0).expect("kept");
+        storage.go(root).expect("gone on");
+    })
+    .await;
+    let first = running.sound(None, 0);
+    let started = Instant::now();
+    let mut done = 0;
+    let mut writes = 0;
+    let mut broken = 0;
+    while done < rounds && started.elapsed() < LONGEST {
+        done += 1;
+        let step = done as u64;
+        let (then, since) = (2 * step, 2 * step + 1);
+        assert_eq!(running.asking.ask(then).marked, then);
+        let _ = running.vm.pause();
+        let state = running.vm.save().expect("the state is taken");
+        let cutting = Instant::now();
+        let cut = ordered(&storage, move |storage, root| storage.cut(root, step)).await;
+        cut.expect("the step is cut");
+        steps.add("cut", cutting.elapsed().as_micros());
+        memory.keep();
+        running.vm.resume().expect("the machine runs on");
+        ordered(&storage, |storage, root| storage.go(root))
+            .await
+            .expect("gone on");
+        writes += running
+            .served
+            .with(KEPT, |volume| volume.kept.stands().entries);
+        let committing = Instant::now();
+        ordered(&storage, move |storage, root| storage.commit(root, step))
+            .await
+            .expect("the step is committed");
+        steps.add("commit", committing.elapsed().as_micros());
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(running.asking.ask(since).marked, since, "it ran on");
+        let before = links(&running);
+        if done % 3 != 0 {
+            broken += 1;
+            running.served.break_link(KEPT, done % 3 == 2);
+            let until = Instant::now() + Duration::from_secs(5);
+            while running.vm.lost().is_empty() {
+                assert!(Instant::now() < until, "round {done}: the block is lost");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if done < 7 {
+                // Longer than a block that may be joined again waits.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert_eq!(running.vm.lost(), ["root"]);
+        }
+
+        let _ = running.vm.pause();
+        if done % 3 != 0 {
+            let refused = running.vm.resume().expect_err("not before it is set back");
+            assert_eq!(refused, ["root"]);
+        }
+        // The devices write into the machine's memory until they are quiet,
+        // as a save leaves them. The resume, though refused, had set the
+        // others going.
+        let _ = running.vm.save().expect("the devices are quiet");
+        assert_eq!(links(&running), before, "round {done}: joined to no server");
+        let abandoning = Instant::now();
+        ordered(&storage, move |storage, root| storage.abandon(root, step))
+            .await
+            .expect("the writes since are forgotten");
+        steps.add("abandon", abandoning.elapsed().as_micros());
+        memory.put_back();
+        running
+            .vm
+            .set_in_place(&state)
+            .unwrap_or_else(|error| panic!("round {done}: {error}"));
+        running.vm.resume().expect("the machine runs on");
+        ordered(&storage, |storage, root| storage.go(root))
+            .await
+            .expect("gone on");
+        assert_eq!(links(&running), before + usize::from(done % 3 != 0));
+        let told = running.sound(None, done);
+        assert_eq!(
+            told.marked, then,
+            "round {done}: the machine remembers what it was told after the step"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let last = running.sound(Some(first), done);
+    println!(
+        "\nvirtax-try: set back {done} times with its disk, {broken} of them with its link broken, in {:.1} s, {} writes a step: median/p99/largest us: {}",
+        started.elapsed().as_secs_f64(),
+        writes / done.max(1),
+        steps.said()
+    );
+    println!("virtax-try: the machine, before: {first:?}");
+    println!("virtax-try: the machine, after: {last:?}");
+
+    let step = done as u64 + 1;
+    ordered(&storage, move |storage, root| {
+        storage.cut(root, step).expect("cut");
+        storage.go(root).expect("gone on");
+    })
+    .await;
+    running.served.break_link(KEPT, true);
+    for _ in 0..2 {
+        let lost = ordered(&storage, move |storage, root| storage.commit(root, step)).await;
+        assert!(
+            matches!(lost, Err(Undone::Lost { step: of, .. }) if of == step),
+            "{lost:?}"
+        );
+    }
+    let _ = running.vm.pause();
+    assert_eq!(running.vm.resume().expect_err("it never runs on"), ["root"]);
     running.end().await;
 }
