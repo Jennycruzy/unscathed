@@ -1,7 +1,7 @@
 //! What holding a machine still and taking its state cost, step by step: the
 //! pause, each device's quiet and save, each processor, the interrupt
-//! controllers and the encoding, for a machine with real vhost-user disks and
-//! a net, idle and busy.
+//! controllers, the encoding and the resume after it, for a machine with real
+//! vhost-user disks and a net, idle and busy.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -30,7 +30,10 @@ const UP: &str = "virtax-guest: up";
 const COMMAND_LINE: &str =
     "console=ttyS0 root=/dev/vda rw init=/init panic=-1 virtax_address=10.99.0.2";
 const WRITER: &str = "(i=0; while true; do dd if=/dev/urandom of=/w.$((i % 8)) bs=64k count=8 conv=fsync 2>/dev/null; i=$((i + 1)); done) &";
+/// How many times the state is taken, and how long the machine runs between,
+/// unless VIRTAX_TRY_ROUNDS and VIRTAX_TRY_APART_MS say otherwise.
 const ROUNDS: usize = 7;
+const APART_MS: usize = 500;
 
 fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
@@ -250,8 +253,11 @@ fn flow(tap: String, per_second: u64, stop: CancellationToken) {
 /// Boots a machine of VIRTAX_TRY_CPUS (2) processors and VIRTAX_TRY_DISKS
 /// (1) vhost-user disks, with one net on VIRTAX_TRY_TAP, idle or busy
 /// (VIRTAX_TRY_BUSY=1: a writer syncing its disk, every processor spinning,
-/// and a flow of datagrams to it), then holds it still and takes its state
-/// ROUNDS times, and says what each step took: the median and the largest.
+/// and a flow of datagrams to it), then holds it still, takes its state and
+/// lets it run again VIRTAX_TRY_ROUNDS times (ROUNDS), and says what each step
+/// took: the median, the 99th percentile and the largest. The total is the
+/// pause and the save, encoded; held is the whole time the machine stood
+/// still, its resume with it and the encoding, which needs no hold, left out.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from vhost-user disks: needs root, KVM, VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT; with a net on VIRTAX_TRY_TAP (10.99.0.1/24) where /dev/vhost-net exists"]
 async fn what_holding_a_machine_still_and_taking_its_state_costs() {
@@ -388,9 +394,11 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
         }
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
+    let rounds = number("VIRTAX_TRY_ROUNDS", ROUNDS).max(1);
+    let apart = u64::try_from(number("VIRTAX_TRY_APART_MS", APART_MS)).expect("milliseconds");
     let mut all: BTreeMap<String, Vec<u128>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         let started = Instant::now();
         let _ = vm.pause();
         let (state, steps) = vm.save_timed().expect("the state is taken");
@@ -398,10 +406,14 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
         let bytes = virtax_vmm::saved::encode(&state);
         let encode = encoding.elapsed().as_micros();
         let total = started.elapsed().as_micros();
+        let resuming = Instant::now();
         vm.resume().expect("the machine runs on");
+        let resume = resuming.elapsed().as_micros();
         for (step, us) in steps.into_iter().chain([
             (String::from("encode"), encode),
             (String::from("total"), total),
+            (String::from("resume"), resume),
+            (String::from("held"), total - encode + resume),
         ]) {
             if !order.contains(&step) {
                 order.push(step.clone());
@@ -409,7 +421,7 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
             all.entry(step).or_default().push(us);
         }
         let _ = bytes;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(apart)).await;
     }
     let line: Vec<String> = order
         .iter()
@@ -417,14 +429,15 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
             let mut values = all[step].clone();
             values.sort_unstable();
             format!(
-                "{step}={}/{}",
+                "{step}={}/{}/{}",
                 values[values.len() / 2],
+                values[(values.len() * 99 / 100).min(values.len() - 1)],
                 values[values.len() - 1]
             )
         })
         .collect();
     println!(
-        "\nvirtax-try: {cpus} processors, {disks} disks, {} net, {}: median/largest us: {}",
+        "\nvirtax-try: {cpus} processors, {disks} disks, {} net, {}, {rounds} rounds: median/p99/largest us: {}",
         if tap.is_some() { "one" } else { "no" },
         if busy { "busy" } else { "idle" },
         line.join(" ")
