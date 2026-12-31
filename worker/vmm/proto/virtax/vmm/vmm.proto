@@ -26,6 +26,69 @@ service Vmm {
   rpc Gain(GainRequest) returns (Busy);
   rpc Seen(SeenRequest) returns (Seen);
   rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
+  // Turns the healing of the machine's memory on or off, for a machine that
+  // runs. Answered once it is on, its first step safe, or off, its last step
+  // safe and let out. Refused, with why, where the machine cannot be healed.
+  rpc Heal(HealRequest) returns (HealAnswer);
+  // How the healing of the machine's memory stands, and what it counted.
+  rpc Healing(HealingRequest) returns (HealingAnswer);
+}
+
+message HealRequest {
+  bool on = 1;
+  // How long a step is, in milliseconds: 100 if unset. What the machine sends
+  // and writes waits for its step to end and be safe.
+  optional uint32 interval_ms = 2;
+}
+
+message HealAnswer {}
+
+message HealingRequest {}
+
+// The counters are told in heal/docs/counters.md. Those up to folds_given_up
+// are the host module's, since healing was last turned on.
+message HealingAnswer {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_OFF = 1;
+    // The parity is being built, or the first step made safe: nothing is
+    // promised yet.
+    STATE_TURNING_ON = 2;
+    STATE_ON = 3;
+    STATE_STOPPED = 4;
+  }
+  State state = 1;
+  // Why the machine was stopped, or why healing was not turned on.
+  string reason = 2;
+  uint64 step = 3;
+  uint64 safe_step = 4;
+  uint64 steps_made = 5;
+  uint64 steps_safe = 6;
+  uint64 hits_found = 7;
+  uint64 rebuilt = 8;
+  uint64 parity_made = 9;
+  uint64 stepped_back = 10;
+  uint64 stopped = 11;
+  uint64 silent = 12;
+  uint64 not_ours = 13;
+  uint64 before_on = 14;
+  uint64 patrolled = 15;
+  uint64 retired_frames = 16;
+  uint64 parity_pages = 17;
+  uint64 heal_layers = 18;
+  uint64 last_bad_frame = 19;
+  uint64 last_bad_index = 20;
+  uint64 walk_us_last = 21;
+  uint64 fold_us_max = 22;
+  uint64 folds_given_up = 23;
+  uint64 pause_us_last = 24;
+  uint64 pause_us_max = 25;
+  uint64 safe_us_last = 26;
+  uint64 pending_write_bytes = 27;
+  uint64 pending_frames = 28;
+  uint64 frames_not_sent = 29;
+  uint64 ring_waits = 30;
+  uint64 interval_ms = 31;
 }
 
 message TelemetryRequest {

@@ -383,6 +383,36 @@ async fn a_machine_taken_but_not_prepared_is_not_restored_nor_throttled() {
     }
 }
 
+#[tokio::test]
+async fn a_machine_that_does_not_run_is_not_healed_and_no_step_is_too_short_or_too_long() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    let heal = |on, interval_ms| orders.heal(Request::new(proto::HealRequest { on, interval_ms }));
+    for held in [false, true] {
+        if held {
+            orders
+                .take(Request::new(taking(&two.second, None, None)))
+                .await
+                .expect("the machine is taken");
+        }
+        for on in [false, true] {
+            let refused = heal(on, None).await.expect_err("no machine runs");
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+        }
+        let asked = orders.healing(Request::new(proto::HealingRequest {})).await;
+        let state = asked.map(|healing| healing.into_inner().state());
+        assert!(
+            !matches!(state, Ok(proto::healing_answer::State::On)),
+            "{state:?}"
+        );
+    }
+    for interval in [0, 9, 10_001] {
+        let refused = heal(true, Some(interval)).await.expect_err("no such step");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{interval}");
+    }
+}
+
 fn preparing(from: &Path, assets: Option<&SeenName>) -> proto::PrepareRequest {
     let taken = taking(from, None, None);
     proto::PrepareRequest {

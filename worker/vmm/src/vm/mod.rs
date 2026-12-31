@@ -1,6 +1,7 @@
 pub mod arch;
 pub mod bus;
 pub mod comeback;
+pub mod heal;
 pub mod hotplug;
 pub mod interrupts;
 pub mod memory;
@@ -182,6 +183,11 @@ pub struct Vm {
     /// Whether the processors run, for the nets plugged in again, which
     /// wait on it.
     running: Arc<Running>,
+    /// What the machine's memory is given back through, and the memory itself
+    /// where it is the host module's.
+    giver: Arc<memory::Giver>,
+    /// Told how the machine ended, by its processors or its healing.
+    endings: UnboundedSender<Ending>,
     /// The threads that plug nets in again: ended and awaited when the
     /// machine goes.
     replugs: Vec<std::thread::JoinHandle<()>>,
@@ -1602,7 +1608,7 @@ impl Built {
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
                 .context("cannot tell the machine it was carried on")?;
         }
-        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
+        let processors = Processors::start(gate, vcpus, buses.clone(), endings.clone())?;
         steps.mark("started");
         if how != How::Booted {
             let mut changed: Vec<usize> = lock(&root)
@@ -1677,6 +1683,8 @@ impl Built {
             still: Mutex::new(still),
             paused,
             running,
+            giver,
+            endings,
             replugs,
             refill,
             processors,
@@ -2213,9 +2221,32 @@ impl Vm {
             steps.push((String::from("clocks"), started.elapsed().as_micros()));
         }
         drop(held);
+        let state = self.read_state(&serial, &mut steps, pci::Root::save_timed)?;
+        drop(serial);
+        Ok((state, steps))
+    }
+
+    /// The machine's state, its processors parked and every device standing
+    /// still for the cut of a step ([`pci::Root::stand`]): as
+    /// [`Self::save_timed`] takes it, but nothing is quieted for it, and
+    /// neither the machine's clocks nor its refill are touched. Refused if a
+    /// device runs on.
+    fn standing_state(&self) -> anyhow::Result<saved::State> {
+        let serial = lock(&self.serial);
+        self.read_state(&serial, &mut Taken::new(), |root, _| root.save_standing())
+    }
+
+    /// The machine's state, its devices' as `devices` reads them, and what each
+    /// step took. `serial` is held throughout.
+    fn read_state(
+        &self,
+        serial: &serial::Port,
+        steps: &mut Taken,
+        devices: impl FnOnce(&mut pci::Root, &mut Taken) -> anyhow::Result<Vec<saved::Device>>,
+    ) -> anyhow::Result<saved::State> {
         let (devices, pci_address, owed) = {
             let mut root = lock(&self.root);
-            (root.save_timed(&mut steps)?, root.address(), root.owed())
+            (devices(&mut root, steps)?, root.address(), root.owed())
         };
         // The interrupt controllers before the processors: KVM's read of the
         // IOAPIC leaves out what it delivered, so an edge it delivers in
@@ -2251,7 +2282,7 @@ impl Vm {
             let clock = lock(&self.clock);
             (u32::from(clock.index()), clock.setting())
         };
-        let state = saved::State {
+        Ok(saved::State {
             architecture: arch::ARCHITECTURE.into(),
             cpus: u32::try_from(processors.len())?,
             memory: self.size,
@@ -2276,9 +2307,7 @@ impl Vm {
             devices,
             assets: String::new(),
             owed,
-        };
-        drop(serial);
-        Ok((state, steps))
+        })
     }
 
     /// Sets the machine, held still, back to `state`, taken of it in this vmm,

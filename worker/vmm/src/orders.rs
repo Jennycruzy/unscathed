@@ -20,6 +20,7 @@ use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
+use crate::vm::heal::{self, Healable};
 use crate::vm::{
     Backing, Beginning, Ending, NotRestored, Prepared, Room, Setup, Shape, Unresizable, Vm,
 };
@@ -79,7 +80,7 @@ struct Held {
     phase: Phase,
     run: u64,
     boots: u64,
-    vm: Option<Vm>,
+    vm: Option<Healable>,
     assets: Option<Shown>,
     /// The connections to init the run's calls are made on.
     connections: crate::call::Connections,
@@ -193,8 +194,8 @@ fn busy(held: &Held) -> proto::Busy {
         boots: held.boots,
         built,
         prepared: held.prepared.is_some(),
-        lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
-        reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
+        lost: held.vm.as_ref().map_or_else(Vec::new, |vm| vm.lost()),
+        reset: held.vm.as_ref().map_or_else(Vec::new, |vm| vm.reset()),
         why_ended: held.why_ended.clone(),
         faulted: held.faulted,
     }
@@ -304,6 +305,80 @@ fn wrong_phase(phase: Phase) -> Status {
             toward: None,
         },
     )
+}
+
+/// Refuses what would change the machine, or carry it off, from under the steps
+/// its healing takes it through.
+fn not_while_healed(vm: &Healable) -> Result<(), Status> {
+    match vm.healed() {
+        true => Err(Status::failed_precondition(
+            "the machine's memory is being healed: turn healing off first",
+        )),
+        false => Ok(()),
+    }
+}
+
+fn healing_answer(stands: Option<heal::Stands>) -> proto::HealingAnswer {
+    use proto::healing_answer::State;
+    let Some(stands) = stands else {
+        return proto::HealingAnswer {
+            state: State::Off.into(),
+            ..Default::default()
+        };
+    };
+    let answer = proto::HealingAnswer {
+        state: match stands.standing {
+            heal::Standing::Off => State::Off,
+            heal::Standing::TurningOn => State::TurningOn,
+            heal::Standing::On => State::On,
+            heal::Standing::Stopped => State::Stopped,
+        }
+        .into(),
+        reason: stands.why.unwrap_or_default(),
+        pause_us_last: stands.pause_us_last,
+        pause_us_max: stands.pause_us_max,
+        safe_us_last: stands.safe_us_last,
+        pending_write_bytes: stands.pending_write_bytes,
+        pending_frames: stands.pending_frames,
+        frames_not_sent: stands.frames_not_sent,
+        ring_waits: stands.ring_waits,
+        interval_ms: u64::try_from(stands.interval.as_millis()).unwrap_or(u64::MAX),
+        ..Default::default()
+    };
+    let Some(module) = stands.module else {
+        return answer;
+    };
+    proto::HealingAnswer {
+        step: module.step,
+        safe_step: module.safe_step,
+        steps_made: module.steps_made,
+        steps_safe: module.steps_safe,
+        hits_found: module.hits_found,
+        rebuilt: module.rebuilt,
+        parity_made: module.parity_made,
+        stepped_back: module.stepped_back,
+        stopped: module.stopped,
+        silent: module.silent,
+        not_ours: module.not_ours,
+        before_on: module.before_on,
+        patrolled: module.patrolled,
+        retired_frames: module.retired_frames,
+        parity_pages: module.parity_pages,
+        heal_layers: module.heal_layers,
+        last_bad_frame: module.last_bad_frame,
+        last_bad_index: module.last_bad_index,
+        walk_us_last: module.walk_us_last,
+        fold_us_max: module.fold_us_max,
+        folds_given_up: u64::from(module.folds_given_up),
+        ..answer
+    }
+}
+
+fn unhealed(why: heal::Unhealed) -> Status {
+    match why {
+        heal::Unhealed::Refused(why) => Status::failed_precondition(why),
+        heal::Unhealed::NotYet(_) => Status::unavailable(why.to_string()),
+    }
 }
 
 fn over_most(most: Most) -> Status {
@@ -819,6 +894,16 @@ impl Shared {
             .clone()
             .map_or(Backing::Plain, Backing::Module);
         let storage = self.storage.for_machine(&held.machine.id);
+        // A machine healed that could not end its disks' keeping of its writes
+        // leaves it to be ended here: nothing would take from their rings.
+        for block in held.machine.blocks.iter() {
+            storage.settle(&block.volume, 0).with_context(|| {
+                format!(
+                    "what the machine left pending of its block {} is not dealt with",
+                    block.name
+                )
+            })?;
+        }
         self.out.serves(&held.machine.id);
         let setup = Setup {
             machine: &held.machine,
@@ -945,7 +1030,7 @@ impl Shared {
                 shared.let_go_late(run, kind, &name);
             }
         }));
-        held.vm = Some(vm);
+        held.vm = Some(vm.into());
         held.run = run;
         held.boots += 1;
         held.why_ended = None;
@@ -982,7 +1067,7 @@ impl Shared {
     /// Takes back the machine of `run`, which ended itself. Its disks are let
     /// go, which waits on the storage server, without holding what this vmm
     /// holds: an order that looks at it meanwhile waits for nothing else.
-    fn end(self: &Arc<Self>, run: u64, ending: Ending) {
+    fn end(self: &Arc<Self>, run: u64, mut ending: Ending) {
         tracing::debug!(run, ?ending, "the machine ended");
         let vm = {
             let mut holding = lock(&self.holding);
@@ -994,7 +1079,7 @@ impl Shared {
             }
             let vm = held.vm.take();
             held.ending = vm.is_some();
-            held.leaving = vm.as_ref().map(crate::vm::Vm::leaving);
+            held.leaving = vm.as_ref().map(|vm| vm.leaving());
             vm
         };
         let Some(vm) = vm else {
@@ -1007,6 +1092,12 @@ impl Shared {
         let leaving = vm.leaving();
         if !matches!(ending, Ending::Reset) {
             vm.going();
+        }
+        // What a healed machine did last is let out before its disks are let
+        // go: a machine that restarts reads it again. One whose last step is
+        // not safe ends as if it crashed.
+        if let Some(why) = vm.over(!matches!(ending, Ending::Crash(_))) {
+            ending = Ending::Crash(why);
         }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
@@ -1570,7 +1661,10 @@ impl vmm_server::Vmm for Orders {
             // A processor whose thread ended leaves the machine ending: its
             // state is never taken, and it runs on as before until its end
             // stops or restarts it.
-            if vm.pause() == crate::vm::vcpu::Paused::Ended {
+            let paused = vm
+                .pause()
+                .map_err(unhealed)?;
+            if paused == crate::vm::vcpu::Paused::Ended {
                 tracing::info!(machine = %held.machine.id, "the machine is not paused: one of its processors ended, and the machine with it");
                 let _ = vm.resume();
                 return Err(ending());
@@ -1610,6 +1704,73 @@ impl vmm_server::Vmm for Orders {
         .await
     }
 
+    async fn heal(
+        &self,
+        request: Request<proto::HealRequest>,
+    ) -> Result<Response<proto::HealAnswer>, Status> {
+        let proto::HealRequest { on, interval_ms } = request.into_inner();
+        let interval = interval_ms.map_or(heal::INTERVAL, |ms| Duration::from_millis(ms.into()));
+        if !(heal::SHORTEST..=heal::LONGEST).contains(&interval) {
+            return Err(Status::invalid_argument(format!(
+                "a step of a healed machine is of {} to {} ms",
+                heal::SHORTEST.as_millis(),
+                heal::LONGEST.as_millis()
+            )));
+        }
+        self.blocking(move |shared| {
+            let begun = {
+                let holding = lock(&shared.holding);
+                let Holding::Busy(held) = &*holding else {
+                    return Err(unoccupied());
+                };
+                if held.ending {
+                    return Err(ending());
+                }
+                let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                    return Err(wrong_phase(held.phase));
+                };
+                match on {
+                    false => {
+                        vm.heal_no_more().map_err(unhealed)?;
+                        None
+                    }
+                    true => Some(
+                        vm.heal(
+                            &held.machine,
+                            held.fittings.files.keys().cloned(),
+                            &shared.storage.for_machine(&held.machine.id),
+                            interval,
+                        )
+                        .map_err(unhealed)?,
+                    ),
+                }
+            };
+            // Building the parity of a large machine takes seconds: what the
+            // vmm holds is let go meanwhile, for the other orders.
+            if let Some(begun) = begun {
+                begun.wait().map_err(unhealed)?;
+            }
+            Ok(Response::new(proto::HealAnswer {}))
+        })
+        .await
+    }
+
+    async fn healing(
+        &self,
+        _request: Request<proto::HealingRequest>,
+    ) -> Result<Response<proto::HealingAnswer>, Status> {
+        self.blocking(|shared| {
+            let holding = lock(&shared.holding);
+            let Holding::Busy(held) = &*holding else {
+                return Err(unoccupied());
+            };
+            Ok(Response::new(healing_answer(
+                held.vm.as_ref().and_then(|vm| vm.stands()),
+            )))
+        })
+        .await
+    }
+
     async fn save(
         &self,
         _request: Request<proto::SaveRequest>,
@@ -1625,6 +1786,7 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
+            not_while_healed(vm)?;
             let started = std::time::Instant::now();
             let (mut state, mut steps) = vm
                 .save_timed()
@@ -1884,6 +2046,7 @@ impl vmm_server::Vmm for Orders {
             }
             match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => {
+                    not_while_healed(vm)?;
                     if let Some(memory) = memory
                         && memory != vm.size().memory
                     {
@@ -1943,6 +2106,7 @@ impl vmm_server::Vmm for Orders {
                 (phase, _) => return Err(wrong_phase(phase)),
             };
             if let Some(vm) = running {
+                not_while_healed(vm)?;
                 plugs_while_running(vm.plugs())?;
             }
             match plug {
@@ -2030,6 +2194,7 @@ impl vmm_server::Vmm for Orders {
                 (phase, _) => return Err(wrong_phase(phase)),
             };
             if let Some(vm) = running {
+                not_while_healed(vm)?;
                 plugs_while_running(vm.plugs())?;
             }
             let (kind, name) = match &unplug {

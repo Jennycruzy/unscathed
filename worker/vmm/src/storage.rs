@@ -443,6 +443,29 @@ impl Storage {
         Ok(())
     }
 
+    /// Ends the keeping of the writes of `volume`, whose machine is over: those
+    /// up to step `safe`, and up to any step whose commit was asked for, are
+    /// written to its disk, the rest forgotten. A storage server that no longer
+    /// has them leaves nothing to end. A volume not kept is as it was.
+    pub fn settle(&self, volume: &VolumeName, safe: u64) -> Result<(), Undone> {
+        let Ok(known) = self.known(volume) else {
+            return Ok(());
+        };
+        let last = safe.max(known.asked);
+        match self
+            .commit(volume, last)
+            .and_then(|()| self.abandon(volume, last))
+            .and_then(|()| self.pend_no_more(volume))
+        {
+            Err(undone @ (Undone::Lost { .. } | Undone::Gone { .. })) => {
+                tracing::warn!(%volume, last, %undone, "the storage server no longer has the writes a machine left pending");
+                locked(&self.pended).remove(volume);
+                Ok(())
+            }
+            settled => settled,
+        }
+    }
+
     fn known(&self, volume: &VolumeName) -> Result<Pended, Undone> {
         self.note(volume, |_| {})
     }

@@ -3,7 +3,8 @@
 A machine that may be set back to an earlier step must not have changed its disk
 since. `virtax-storage` can keep a volume's writes in its memory, in the order they
 came, and write them to the disk only when told that their step will stand. When the
-machine is set back instead, it forgets them. Nothing in virtax asks for it yet.
+machine is set back instead, it forgets them. A machine that goes on
+in steps asks for it ([steps.md](steps.md)).
 
 `Pending<B>` (`worker/storage/src/vhost/pending.rs`) lies around the disk of every
 volume a vmm attaches. It passes everything through until it is told to keep the
@@ -93,7 +94,7 @@ ring if other writes than it knows of are missing.
 - A snapshot of the volume, or a move to another worker, has what is committed. Neither
   waits for what is pending.
 - A block unplugged while its writes are kept keeps them until the vmm ends.
-- Who decides that a step stands, and when to cut one, is not here.
+- Who decides that a step stands, and when to cut one, is in [steps.md](steps.md).
 
 ## Trying it
 

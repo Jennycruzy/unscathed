@@ -3,7 +3,8 @@
 A machine that may be set back to an earlier step must not have told anyone of what it
 did since. The vmm can keep the frames a machine sends in its own memory, in the order
 they came, and give them to the tap only when told that their step will stand. When the
-machine is set back instead, it forgets them. Nothing in virtax asks for it yet.
+machine is set back instead, it forgets them. A machine that goes on
+in steps asks for it ([steps.md](steps.md)).
 
 The frames a machine receives are not kept: they come from outside and are the
 machine's as they arrive. One it got in a step abandoned is lost to it, as on a wire.
