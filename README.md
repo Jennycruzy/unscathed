@@ -3,7 +3,7 @@
 **Destroy a piece of a server's memory under a running [virtax](VIRTAX.md) machine. The machine runs on, and nothing it has told the outside is lost or wrong.**
 
 <!-- heal/verify: lead -->
-We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 5.8 ms at the median, and ran on: 62,895 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 8.9 ms, and the machine never noticed.
+We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 5.8 ms at the median, and ran on: 62,895 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 8.9 ms, and the machine never noticed. Then we gave the processor 30 machine checks from outside the server while it ran the machine, each for a page destroyed under it: the machine ran on after every one. With healing off, one ends it.
 <!-- heal/verify: end -->
 
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
@@ -28,11 +28,17 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 | 50 pages at rest destroyed, all over the memory | **50 of 50 rebuilt from parity**, each within 8.9 ms. The machine was taken back 0 times for them: it never noticed |
 | A page destroyed in a step in which the machine wrote a file and synced it | **5 of 5 such writes never reached the disk**, and the machine has no such file: the step never was |
 | 1,000 steps under load, nothing destroyed | all made safe in 101 s; the machine was never held longer than 8.5 ms |
-| Every real-machine test | **23 of 23 passed** |
+| 30 machine checks taken by the processor that ran the machine, each for a page destroyed from outside the server | **the machine ran on after all 30**: 20 of 20 pages it was writing took it back, held for 6.6 ms at the median, and 10 of 10 at rest were rebuilt. The kernel logged 30 of 30 at their address, and 119,320 numbered frames reached the host, each once and in order. Not counted: 7 that never reached the server's kernel, by its own count, so that nothing told it of the loss; another machine was booted each time |
+| The same machine check, healing off | the monitor ended with a bus error (SIGBUS), and the machine with it |
+| Every real-machine test | **25 of 25 passed** |
 | The unit tests | 453 of 453 passed |
 <!-- heal/verify: end -->
 
-How the memory is destroyed: a hook in the host module writes random bytes over the page and hands its frame to Linux's own `memory_failure()`, the function a machine check ends in ([`worker/kernel/c/heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The bytes are gone and the frame is marked as after a hardware error; the processor's trap is not part of these runs. The machines run a stock Ubuntu 6.17 kernel's KVM, two hypervisors deep, on a 4-processor AMD server. Inside each machine [`unbroken.c`](worker/vmm/try/unbroken.c) does work whose results it knows: sums, clocks that may not go back, 1 ms sleeps, disk writes read back past the page cache, and numbered datagrams to the host.
+How the memory is destroyed, in every row but the machine checks: a hook in the host module writes random bytes over the page and hands its frame to Linux's own `memory_failure()`, the function a machine check ends in ([`worker/kernel/c/heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The bytes are gone and the frame is marked as after a hardware error; the processor's trap is not part of those runs.
+
+The machine checks have the trap, and nothing of ours in the server takes part in the damage. A [tool outside the server](worker/vmm/try/machine-check) stops it while its processor is running the machine, writes random bytes over a page of the machine's memory, and has QEMU give that processor a machine check for the address, as QEMU does when its own host's memory fails. Ubuntu's own kernel takes the trap, marks the page and signals the monitor. No memory chip was harmed: the check comes from the hypervisor.
+
+The machines run a stock Ubuntu 6.17 kernel's KVM, two hypervisors deep, on a 4-processor AMD server. Inside each machine [`unbroken.c`](worker/vmm/try/unbroken.c) does work whose results it knows: sums, clocks that may not go back, 1 ms sleeps, disk writes read back past the page cache, and numbered datagrams to the host.
 
 What the same damage does, by where it lands:
 
@@ -56,6 +62,8 @@ Parity takes one page for every eight of the machine's memory, and the checksums
 | a step every 100 ms | 1.8 to 2.2 MB/s | 5.1 to 6.1 MB/s | 597 to 654 a second |
 
 A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 352 ms.
+
+Across the 30 machine checks, with a step every 500 ms, the longest sleep of 1 ms took the machine 0.6 s, and 0.1 s the test server's own processor beside it, which is stopped to be given a check and at times wakes late from it.
 <!-- heal/verify: end -->
 
 These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.
@@ -140,6 +148,8 @@ Each of these is a fact of the code that decided a part of the design.
 | A page lost while its step is being made safe never gets into parity | `a_page_lost_while_its_step_is_made_safe_never_reaches_parity` | [module](worker/kernel/tests/memory/heal/steps.rs) |
 | Memory that changed with nothing to tell of it is found by its checksum and rebuilt | `a_safe_page_changed_without_a_mark_is_found_by_the_patrol_and_rebuilt` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | A rebuilt page whose checksum is wrong is never put in place | `a_page_made_again_that_is_not_what_its_sum_is_of_is_never_put_in_place` | [module](worker/kernel/tests/memory/heal/losses.rs) |
+| A machine check the processor takes while it runs the machine is survived | `machine_check_after_machine_check_the_machine_runs_on` | [real machines](worker/vmm/tests/heal.rs) |
+| Healing is what survives it: without, the monitor ends | `machine_check_with_healing_off_ends_the_machine` | [real machines](worker/vmm/tests/heal.rs) |
 | What cannot be rebuilt stops the machine, with the reason | `a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason` | [real machines](worker/vmm/tests/heal.rs) |
 | A lost frame is never given out again | `a_bad_frame_is_never_given_out_again` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | A step is safe in every region of a memory or in none | `a_step_of_two_regions_is_safe_in_both_or_in_neither` | [module](worker/kernel/tests/memory/heal/steps.rs) |
@@ -169,7 +179,7 @@ All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them writt
 | Pending disk writes | [`pending.rs`](worker/storage/src/vhost/pending.rs), [`taking.rs`](worker/storage/src/vhost/taking.rs), [`worker/vmm/src/storage.rs`](worker/vmm/src/storage.rs) | Writes kept in the storage server until their step is committed; five new orders |
 | Pending network frames | [`net_pending.rs`](worker/vmm/src/vm/virtio/net_pending.rs), [`net.rs`](worker/vmm/src/vm/virtio/net.rs) | The transmit queue served in the monitor while frames are kept |
 | Orders | [`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto), [`orders.rs`](worker/vmm/src/orders.rs) | `Heal` turns it on and off, `Healing` answers how it stands, with every counter |
-| Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 23 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
+| Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 25 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
 | Test rigs | [`worker/vmm/try/heal`](worker/vmm/try/heal), [`step-back-here`](worker/vmm/try/step-back-here), [`unbroken.c`](worker/vmm/try/unbroken.c), [`heal/run`](heal/run), [`heal/verify`](heal/verify) | Real machines healed in a kernel that can mark a lost page; the recount of this page's numbers |
 
 ## Earlier work
@@ -184,6 +194,7 @@ On Ubuntu 24.04, x86-64, with KVM and nested virtualization:
 ./setup                 # once: installs what the build needs
 heal/run                # the module's healing tests, then real machines healed
 heal/run guests thousand_step_backs    # one test by part of its name
+heal/run checks         # machine checks from outside the server; on AMD, VIRTAX_TRY_QEMU=a QEMU of 9.1 or later
 heal/verify             # the numbers of heal/evidence
 heal/verify --readme    # fails if this page says anything else
 ```

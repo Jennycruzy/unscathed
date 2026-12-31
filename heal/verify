@@ -149,11 +149,11 @@ def counted(directory):
         checked,
         r"(\d+) machine checks in [0-9.]+ s, (\d+) of them in the kernel's log at their address: "
         r"of (\d+) pages being written (\d+) took the machine back, of (\d+) at rest (\d+) were made again, "
-        r"(\d+) frames heard, .* (\d+) checks the server never took and as many machines given up for them, of (\d+)",
+        r"(\d+) frames heard, its longest sleep of 1 ms (\d+) us and the server's own (\d+) us, .* (\d+) checks the server never took and as many machines given up for them, of (\d+)",
     )
     held = first(checked, r"back from a machine check, median/p99/largest us: (\d+)/(\d+)/(\d+) of")
     if given and held:
-        checks, logged, written, back, resting, rebuilt, heard, lost, machines = map(int, given.groups())
+        checks, logged, written, back, resting, rebuilt, heard, slept, server, lost, _ = map(int, given.groups())
         median = int(held.group(1))
         rows.append(
             (
@@ -164,17 +164,22 @@ def counted(directory):
                 f"rebuilt. The kernel logged {logged} of {checks} at their address, and {heard:,} numbered "
                 f"frames reached the host, each once and in order"
                 + (
-                    f". {lost} more checks never reached the server's kernel, by its own count, so "
-                    f"nothing told it of the loss: those machines were given up and others booted, "
-                    f"{machines} in all"
+                    f". Not counted: {lost} that never reached the server's kernel, by its own count, so "
+                    f"that nothing told it of the loss; another machine was booted each time"
                     if lost
                     else ""
                 ),
             )
         )
         lead.append(
-            f"Then the processor itself reported the loss: {checks} machine checks, given from outside the "
-            f"server and taken by its own kernel, and the machine ran on after every one."
+            f"Then we gave the processor {checks} machine checks from outside the server while it ran the "
+            f"machine, each for a page destroyed under it: the machine ran on after every one. With healing "
+            f"off, one ends it."
+        )
+        notes.append(
+            f"Across the {checks} machine checks, with a step every 500 ms, the longest sleep of 1 ms took the "
+            f"machine {slept / 1e6:.1f} s, and {server / 1e6:.1f} s the test server's own processor beside it, "
+            f"which is stopped to be given a check and at times wakes late from it."
         )
     ended = first(checked, r"a machine check with healing off: its vmm ended with signal: 7 \(SIGBUS\)")
     if ended:
@@ -234,7 +239,7 @@ def counted(directory):
         "|---|---|---|---|",
     ]
     cost += [f"| {' | '.join(each)} |" for each in costs]
-    cost += [""] + notes
+    cost += [""] + ["\n\n".join(notes)]
     blocks = {"lead": " ".join(lead), "result": "\n".join(result), "cost": "\n".join(cost)}
     return blocks, failed
 
