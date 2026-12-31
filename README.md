@@ -1,303 +1,196 @@
-![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
-![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
+# Unscathed
 
-<p align="center">
-  Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
-  Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
-</p>
+**Destroy a piece of a server's memory under a running [virtax](VIRTAX.md) machine. The machine runs on, and nothing it has told the outside is lost or wrong.**
 
-<p align="center">
-  <b>Free for individuals, homelabs, non-profits and companies under 25 people and $10M revenue.</b><br>
-  Build your product on it. Once it makes you significant money, you buy a license.
-</p>
+<!-- heal/verify: lead -->
+We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 6.1 ms at the median, and ran on: 60,920 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 3.9 ms, and the machine never noticed.
+<!-- heal/verify: end -->
 
-<p align="center">
-  <a href="#install"><b>Install</b></a> ·
-  <a href="#an-example">Example</a> ·
-  <a href="https://docs.virtax.dev">Docs</a> ·
-  <a href="#more-examples">SDK examples</a> ·
-  <a href="#license">License</a> ·
-  <a href="https://discord.gg/ka46ermEUB">Discord</a>
-</p>
+Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
 
-<br>
+With healing on, the same machine goes back a fraction of a second, takes the payment again and runs on. The operator reads in the counters which frame failed, and that frame is kept out of use. Healing is turned on per machine, while it runs, with one order to its monitor.
 
-## Why
+## Judges: start here
 
-Virtualization workloads are changing. It is no longer about running a few dozen virtual machines with no idea what runs inside them. It is about running the same kind of machine at huge scale: hundreds of thousands of CI jobs, AI sandboxes or game servers. You control what runs inside, and you want to own the compute layer too, usually for a multi-tenant product.
+| Path | What you get | Needs | Time |
+|---|---|---|---|
+| Read the result | [The result](#the-result): what was destroyed and what the machine did | nothing | 1 minute |
+| Check our numbers | `heal/verify --readme` recounts the numbers of the result and the cost on this page from the raw logs in [`heal/evidence`](heal/evidence), and fails if the page says anything else | Python 3 | 1 minute |
+| Run it | `heal/run` heals real machines on your server, destroys their memory, and prints the same table from your run | x86-64 Linux with KVM, see [Run it](#run-it) | about an hour |
+| Read the code | [What was built](#what-was-built-during-the-hackathon) lists every part by file, and [Properties](#properties-and-the-tests-that-hold-them) names the test behind each claim | nothing | as long as you like |
 
-Modern microVM hypervisors such as [Firecracker](https://github.com/firecracker-microvm/firecracker) fit these workloads well. What they lack is the infrastructure around them that traditional virtualization platforms such as [ESXi](https://www.vmware.com/products/cloud-infrastructure/vsphere) provide: orchestration, integrated storage and networking, live migration and backups.
+## The result
 
-That is why we built Virtax: a general-purpose virtualization platform for microVM workloads. It brings copy-on-write primitives for storage and memory, a clean network abstraction, and orchestration across bare-metal machines.
+<!-- heal/verify: result -->
+| What was done to a running machine | What happened |
+|---|---|
+| A page the machine was writing destroyed, 1,000 times in a row under load (128 of them straight after the one before) | **went back 1,000 times and ran on every time**, in 290 s. Held for 6.1 ms at the median, 10.2 ms at p99, 14.7 ms at most. **60,920 numbered frames** reached the host, each once and in order. No clock went back, and all it wrote to its disk read back right |
+| 50 pages at rest destroyed, all over the memory | **50 of 50 rebuilt from parity**, each within 3.9 ms. The machine was taken back 0 times for them: it never noticed |
+| 1,001 steps under load, nothing destroyed | all made safe in 101 s; the machine was never held longer than 5.7 ms |
+| Every real-machine test | **21 of 23 passed** |
+| The unit tests | 453 of 453 passed |
+<!-- heal/verify: end -->
 
-## What is Virtax?
+How the memory is destroyed: a hook in the host module writes random bytes over the page and hands its frame to Linux's own `memory_failure()`, the function a machine check ends in ([`worker/kernel/c/heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The bytes are gone and the frame is marked as after a hardware error; the processor's trap is not part of these runs. The machines run a stock Ubuntu 6.17 kernel's KVM, two hypervisors deep, on a 4-processor AMD server. Inside each machine [`unbroken.c`](worker/vmm/try/unbroken.c) does work whose results it knows: sums, clocks that may not go back, 1 ms sleeps, disk writes read back past the page cache, and numbered datagrams to the host.
 
-Virtax is a virtualization platform, purpose-built for running thousands of machines at the same time, all started from a template: sandboxes, AI agents, CI jobs, or whatever you build on top. A template is a snapshot of a running machine, so every new machine starts already booted and set up. Compute, storage and network are one system behind one API. Virtax runs workloads in copy-on-write virtual machines, from microVMs that start straight from an OCI image to full virtual machines with [UEFI boot](https://github.com/cloud-hypervisor/edk2). It combines the speed and efficiency of microVMs with built-in orchestration: live migration, placement and detached storage.
+What the same damage does, by where it lands:
 
-## Overview
-
-The main components of Virtax are a virtual machine monitor (VMM), written in Rust on the Linux Kernel Virtual Machine (KVM), and the platform around it: a control plane that places machines across your servers, storage for disks and memory on shared block storage, an S3 bucket or a Google zonal bucket, a network, and ingress. Virtax has a [zero-compromise](#zero-compromise) design. It does not trade performance for live migration, for placement on any server, or for storage that is detached from compute. Memory and disks are copy-on-write by default (memory through a kernel module of our own), and a machine's state lives in the shared storage, so no machine is tied to the server it runs on. This is what makes a clone of a running machine usable in a fraction of a second, lets a machine hibernate and wake on another server, and lets it move while it runs. Virtax is made to be built on. Everything is one API and four things you make with it: machines, disks, networks and points (snapshots of a running machine). The product, the tenant model and the billing on top are yours.
-
-Virtax is built by [Boxd](https://boxd.sh), from the technology that runs its sandboxes. Its source is public; see [License](#license).
-
-## Zero compromise
-
-Workloads now range from a few long-lived servers to thousands of short-lived machines that start in bursts and run in parallel. **Zero compromise means everything a modern workload needs, in one system**: the virtualization of a modern hypervisor and the orchestration of a full platform.
-
-- **Full virtualization platforms ([ESXi](https://www.vmware.com/products/cloud-infrastructure/vsphere), [Proxmox](https://www.proxmox.com/en/products/proxmox-virtual-environment/overview), [OpenStack](https://www.openstack.org/)).** ESXi became the standard because it is a whole platform: install it on a server and you get virtual machines through an API, with storage and network included. But these platforms were built for a company's long-lived servers. A new VM takes seconds, and a running VM cannot be forked with its memory onto another server.
-- **Modern hypervisors ([Firecracker](https://github.com/firecracker-microvm/firecracker), [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor)).** They made the VM itself fast: it starts in a fraction of a second and can be snapshotted with its memory. But each is one process that runs one VM on one host. Placement, shared storage, the network between hosts and everything else a cluster needs is yours to build.
-- **Virtax.** Both in one system: our own modern hypervisor, inside a full platform. Memory and disks are copy-on-write, a machine live-migrates and can be placed on any server, storage is detached from compute, and none of that is paid for in performance. It is optimized for overprovisioning.
-
-## Performance
-
-Measured on build `e446862e` in December 2026, on two workers with AMD EPYC processors, by the test suite in `worker/try/nightly`: a machine made from an OCI image runs its first command 0.69 s after the call, and one started from a point 0.09 s after. Hibernating takes 0.16 s and waking 0.09 s. A live move holds the machine still for 31 ms at the median and 55 ms at p99, over 390 moves under load. An fsync from inside a machine returns in 0.08 ms. [Performance](https://docs.virtax.dev/internals/performance) says how each figure is measured, on what, and what it means.
-
-## The four primitives
-
-Everything on Virtax is made from four components, we like to call the virtax primitives. Understand them and you understand the whole system.
-
-![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives-light.png#gh-light-mode-only)
-![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives-dark.png#gh-dark-mode-only)
-
-| Primitive | What it is | What you do with it |
+| Memory destroyed in | Healing off | Healing on |
 |---|---|---|
-| **Machine** | A KVM virtual machine on our own VMM in Rust. It starts from an OCI image like a container, or boots its own operating system through UEFI. Its disks live in shared storage, so it is not tied to the server it runs on. | create, start, stop, pause, resume, hibernate, wake, move, resize, plug and unplug devices, capture |
-| **Disk** | Block storage that exists on its own and outlives its machine. It is copy-on-write: a copy takes no time and no space until something writes to it. | create (empty, from an OCI image or from a URL), copy, grow, pin to every server, remove |
-| **Network** | A private network for a set of machines: they reach each other, and nothing on another network reaches them. eBPF programs on every server enforce it, with no bridges and no VLAN per network. | create, remove; a machine joins through a net, with its own address and egress rules |
-| **Point** | A machine at one instant: memory, processors, devices and disks. Taking one copies nothing, because memory is copy-on-write too, through our own kernel module. Machines started from it share its memory, so a clone is usable in 0.27 s. | capture from a machine; start new machines from it on any server; pin it to every server so they start without reading the pool |
+| a page at rest | the next touch is a bus error: the monitor ends, and the machine with it | rebuilt from parity before anyone reads it |
+| a page the machine is writing | the same | the machine goes back to its last safe step and runs on |
+| a parity page | there is none | made again from its group while the machine runs |
+| two pages of one group at once | the same as one | the machine stops and says why; nothing it did since its safe step gets out |
 
-Together: capture a machine to snapshot it, start machines from the point to fork it, keep the point as a template, and start from an older point to roll back.
+## Why it only works on virtax
 
-## Install
+Healing is not a layer on top of virtax. Each part of it stands on something virtax already does.
 
-Install `vx`, the command line, on Linux or macOS:
+| virtax has | Healing uses it for | Without it |
+|---|---|---|
+| Copy-on-write layers for memory ([`Chain.zig`](worker/kernel/zig/Chain.zig), [`fault.zig`](worker/kernel/zig/fault.zig)) | When a step writes a page, the old copy stays in the layer below. Parity is updated from the old and the new bytes of that page alone | every step would read the whole machine again |
+| Freeze ([`freeze.zig`](worker/kernel/zig/freeze.zig)) | One exact instant of all of a machine's memory, with the races already solved. That instant is a step | no line to go back to |
+| A layer is the list of the pages written since the freeze ([`store.c`](worker/kernel/c/store.c)) | Making a step safe walks that list and nothing else | a scan for dirty pages every step |
+| Merge ([`merge.zig`](worker/kernel/zig/merge.zig)) | Eight safe steps become one layer by moving the very pages, so no byte and no parity changes, and the chain stays short | the 64 layers a region can have are used up in seconds |
+| One memory mapped by many ([`memory.c`](worker/kernel/c/memory.c), [`inode.c`](worker/kernel/c/inode.c)) | A lost page is taken out of the monitor, KVM and the storage server in one place | a fix in every process |
+| Saved state of processor and devices ([`vm/mod.rs`](worker/vmm/src/vm/mod.rs), `save_timed`) | The state of each step, in a format that is already tested | a new format to get wrong |
+| Its own storage server behind one trait ([`vhost/mod.rs`](worker/storage/src/vhost/mod.rs), `Block`) | A step's disk writes are kept pending around that trait and forgotten with the step | writes already on the disk |
+| Its own monitor ([`vcpu.rs`](worker/vmm/src/vm/vcpu.rs)) | It catches the bus error, holds the processor and takes the machine back | the process dies |
+
+## How it works
+
+A machine that heals goes on in steps, 100 ms long unless told otherwise. At any moment there are three kinds:
+
+```
+            safe steps              the frozen step              the open step
+            (41 and before)         (42)                         (43)
+
+memory      in parity:              being put into parity,       the machine
+            1 page for every 8      only the pages it wrote      writes here
+
+disk        on the disk             kept in the storage          kept
+                                    server's memory
+
+network     sent                    kept in the monitor          kept
+
+a page      rebuilt from the        both steps are dropped; the machine is set
+lost here   other 7 and parity      back to step 41 and runs on from there
+```
+
+One step, in order ([`worker/vmm/src/vm/heal.rs`](worker/vmm/src/vm/heal.rs), `Steps::take`):
+
+1. The disks and nets come to a stand, then the processor is parked. This is the only time the machine is held: a few milliseconds.
+2. The processor's and the devices' state is read, and the module freezes the step: the open step becomes the frozen one.
+3. The machine runs again.
+4. While it runs, the module puts the frozen step into parity. For each page the step wrote it takes the page's old bytes out of its group's parity and puts the new ones in. Every page and every parity page has a checksum, and nothing whose checksum is wrong is used.
+5. When every group is done, the new parity takes the place of the old in one move. The step is now safe.
+6. The storage server writes the step's disk writes to the disk. Then the monitor gives the step's network frames to the host. Writes go first, because a frame may tell someone about a write.
+
+So nothing a machine did is seen outside until the memory it did it with can be rebuilt.
+
+When a page is lost that is not safe yet, its bytes are nowhere else. The machine goes back (`Steps::go_back`): the processor is parked, the kept writes and frames of the lost steps are forgotten, the module drops the layers of the frozen and the open step so that every byte of memory is the safe step's again, and the monitor sets the processor and every device back to the state read at that step, in the machine that is already there. Nothing is made again and nothing is booted. The machine's clocks are not set back: to the machine a little time has passed.
+
+More on each part: [steps](heal/docs/steps.md), [the module's healing](heal/docs/healing.md), [pages whose memory is destroyed](heal/docs/marked-pages.md), [setting a machine back where it is](heal/docs/step-back.md), [pending disk writes](heal/docs/disk.md), [pending network frames](heal/docs/network.md), [counters](heal/docs/counters.md).
+
+## What we found in virtax and built on
+
+Each of these is a fact of the code that decided a part of the design.
+
+- **Linux marks a lost frame and does nothing more for a kernel module's pages.** They are on none of its lists, so it neither unmaps nor replaces them. The module itself has to make sure a marked page is never mapped, copied up, put away or read out. That is the first commit, and it is useful with healing off too: branch [`marked-pages`](../../tree/marked-pages).
+- **Network frames never pass through the monitor.** vhost-net moves them in the host's kernel. But each queue is given its tap on its own, and vhost-net leaves a queue alone that has none. So while frames are kept, the monitor serves the transmit queue itself and vhost-net keeps the receive queue. The machine's driver is told nothing.
+- **A disk has no way back, but it has one door.** Every request goes through the storage server's `Block` trait. `Pending<B>` wraps it: writes become numbered entries in memory, reads see them over the disk, and a commit writes a step's entries in order.
+- **Nothing put state into a running machine.** Saved state was only ever loaded into a new one. `Vm::set_in_place` is new, and the order it sets things in matters at seven points, each written down with its reason in [step-back.md](heal/docs/step-back.md).
+- **A region can have 64 layers.** A step every 100 ms would use them up in seconds, so safe steps are merged, eight at a time, while the machine writes on.
+- **The worker owns a machine's layers and may restart at any time.** Healing's layers are private to the module. A worker that lists the region meanwhile sees it as it knew it, and when healing is turned off, or the monitor is killed, the region gets its chain back.
+- **A frame's `page->private` belongs to the page's owner.** Each page carries its index there, so when the kernel reports a lost frame the module finds the page in one step instead of searching the memory.
+- **A machine asks its neighbour's address again after a few seconds.** Frames kept longer than that make it drop the neighbour. Steps held for 8 s showed it: the machine counted 230 datagrams dropped, the same 230 the host missed. That is why no step may be longer than 2 s.
+- **Some kernels cannot mark a lost page.** The test rig boots a stock Ubuntu 6.17 kernel in a virtual machine of its own and heals machines inside it. On a host that cannot survive a bad read, the module loads as ever and refuses to turn healing on, with the reason.
+
+## Properties and the tests that hold them
+
+| Property | Test | In |
+|---|---|---|
+| A page of a safe step that is lost comes back with its very bytes | `a_thousand_lost_pages_are_each_made_again_with_their_very_bytes` | [module](worker/kernel/tests/memory/heal/losses.rs) |
+| The machine does not notice | `a_hit_on_a_safe_page_is_not_noticed_by_the_guest` | [real machines](worker/vmm/tests/heal.rs) |
+| A page lost before it is safe takes the machine back, and it runs on | `guest_time_never_goes_back_across_a_thousand_step_backs` | [real machines](worker/vmm/tests/heal.rs) |
+| After going back, every byte of memory is the safe step's | `after_a_step_back_every_byte_is_the_safe_steps` | [module](worker/kernel/tests/memory/heal/back.rs) |
+| What a step did is seen outside only once the step is safe | `what_a_step_did_is_seen_outside_only_once_the_step_is_safe` | [real machines](worker/vmm/tests/heal.rs) |
+| A write made in a step that was lost never reaches the disk | `a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on` | [real machines](worker/vmm/tests/heal.rs) |
+| No frame of a step that was lost reaches the host, and every frame of a step sent does, in order | `no_frame_of_a_step_abandoned_reaches_the_host_and_every_frame_of_one_sent_does_in_order` | [real machines](worker/vmm/tests/step_back.rs) |
+| A page lost while its step is being made safe never gets into parity | `a_page_lost_while_its_step_is_made_safe_never_reaches_parity` | [module](worker/kernel/tests/memory/heal/steps.rs) |
+| Memory that changed with nothing to tell of it is found by its checksum and rebuilt | `a_safe_page_changed_without_a_mark_is_found_by_the_patrol_and_rebuilt` | [module](worker/kernel/tests/memory/heal/losses.rs) |
+| A rebuilt page whose checksum is wrong is never put in place | `a_page_made_again_that_is_not_what_its_sum_is_of_is_never_put_in_place` | [module](worker/kernel/tests/memory/heal/losses.rs) |
+| What cannot be rebuilt stops the machine, with the reason | `a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason` | [real machines](worker/vmm/tests/heal.rs) |
+| A lost frame is never given out again | `a_bad_frame_is_never_given_out_again` | [module](worker/kernel/tests/memory/heal/losses.rs) |
+| A step is safe in every region of a memory or in none | `a_step_of_two_regions_is_safe_in_both_or_in_neither` | [module](worker/kernel/tests/memory/heal/steps.rs) |
+| Running out of memory at any point of a step changes nothing | `a_step_that_runs_out_of_memory_at_any_point_changes_nothing` | [module](worker/kernel/tests/memory/heal/steps.rs) |
+| A step that cannot go on never lets the machine run on, nor its output out | `a_step_that_cannot_go_on_never_lets_the_machine_run_on_nor_its_output_out` | [monitor](worker/vmm/src/vm/heal_tests.rs) |
+| A pending write whose checksum is wrong is never written, nor any of its step | `a_pending_write_whose_sum_is_wrong_is_never_written_nor_any_of_its_step` | [storage](worker/storage/src/vhost/pending_tests.rs) |
+| A storage server killed in a commit says what is gone | `a_server_killed_in_a_commit_leaves_the_first_of_its_writes_and_says_they_are_gone` | [storage](worker/storage/tests/server/pending.rs) |
+| A machine set back in place 10,000 times under load works on | `a_machine_set_back_to_the_state_just_taken_again_and_again_works_on_unbroken` | [real machines](worker/vmm/tests/step_back.rs) |
+| A monitor killed while healing leaves a region the worker can use | `the_vmm_killed_while_healing_leaves_a_region_the_worker_can_use` | [real machines](worker/vmm/tests/heal.rs) |
+| A bus error that is not of the healed memory still ends the monitor, as before | `a_bus_error_that_is_not_ours_still_ends_the_vmm` | [real machines](worker/vmm/tests/heal.rs) |
+| A disk whose writes are not kept has every request passed straight through | `a_disk_whose_writes_are_not_kept_has_every_request_passed_through` | [storage](worker/storage/src/vhost/pending_tests.rs) |
+
+The module's tests also make every allocation of a step, of a step back and of turning healing on fail in turn, and hold each of them at the points where a second caller could slip in (`hold_heal_*`, [healing.md](heal/docs/healing.md#trying-it)).
+
+## What was built during the hackathon
+
+All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them written before the hackathon. Everything else in this repository is virtax's.
+
+| Part | Where | What it is |
+|---|---|---|
+| Lost pages in the module | [`heal.c`](worker/kernel/c/heal.c), [`watch.c`](worker/kernel/c/watch.c), changes in [`fault.zig`](worker/kernel/zig/fault.zig), [`Chain.zig`](worker/kernel/zig/Chain.zig), [`Away.zig`](worker/kernel/zig/Away.zig), [`read.zig`](worker/kernel/zig/read.zig), [`store.c`](worker/kernel/c/store.c) | Reads that survive destroyed memory; a marked page is never mapped, copied, put away or read out; the kernel's reports of lost frames |
+| Healing in the module | [`Heal.zig`](worker/kernel/zig/Heal.zig), [`steps.zig`](worker/kernel/zig/steps.zig), [`losses.zig`](worker/kernel/zig/losses.zig) | Parity and checksums, steps, making a step safe, merging safe steps, rebuilding, going back, the patrol, turning it on and off under a running machine |
+| The module's interface | [`abi.h`](worker/kernel/c/abi.h), [`worker/kernel/src/heal.rs`](worker/kernel/src/heal.rs) | Nine new calls on `/dev/virtax-memory` (`VIRTAX_MEMORY_HEAL_*`), ABI 3 |
+| Setting a machine back where it is | [`vm/mod.rs`](worker/vmm/src/vm/mod.rs) (`set_in_place`), [`arch/x86_64/state.rs`](worker/vmm/src/vm/arch/x86_64/state.rs), the virtio transports | Processor, interrupt controllers and every device set back to a state taken earlier, in the machine that is running |
+| The steps | [`vm/heal.rs`](worker/vmm/src/vm/heal.rs) | The thread that takes a machine through its steps, goes back, and decides what a failure means |
+| The bus error | [`vm/lost.rs`](worker/vmm/src/vm/lost.rs), [`vcpu.rs`](worker/vmm/src/vm/vcpu.rs) | A signal handler that allocates nothing and takes no lock: it has the module heal, holds the processor and wakes the steps |
+| Pending disk writes | [`pending.rs`](worker/storage/src/vhost/pending.rs), [`taking.rs`](worker/storage/src/vhost/taking.rs), [`worker/vmm/src/storage.rs`](worker/vmm/src/storage.rs) | Writes kept in the storage server until their step is committed; five new orders |
+| Pending network frames | [`net_pending.rs`](worker/vmm/src/vm/virtio/net_pending.rs), [`net.rs`](worker/vmm/src/vm/virtio/net.rs) | The transmit queue served in the monitor while frames are kept |
+| Orders | [`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto), [`orders.rs`](worker/vmm/src/orders.rs) | `Heal` turns it on and off, `Healing` answers how it stands, with every counter |
+| Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 23 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
+| Test rigs | [`worker/vmm/try/heal`](worker/vmm/try/heal), [`step-back-here`](worker/vmm/try/step-back-here), [`unbroken.c`](worker/vmm/try/unbroken.c), [`heal/run`](heal/run), [`heal/verify`](heal/verify) | Real machines healed in a kernel that can mark a lost page; the recount of this page's numbers |
+
+## What it costs
+
+Parity takes one page for every eight of the machine's memory, and the checksums 8 bytes a page. A step's frames wait for the end of their step, so an answer takes up to one step longer, and a TCP connection carries one window a step. After each freeze every page the machine touches faults once.
+
+<!-- heal/verify: cost -->
+| | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
+|---|---|---|---|
+| healing off | 334 to 493 MB/s | 11.6 to 17.4 MB/s | 1,657 to 2,068 a second |
+| a step every 1000 ms | 0.1 MB/s | 9.9 to 10.4 MB/s | 1,306 to 1,511 a second |
+| a step every 300 ms | 0.3 MB/s | 8.2 to 9.1 MB/s | 1,062 to 1,191 a second |
+| a step every 100 ms | 1.2 to 1.4 MB/s | 3.2 to 3.8 MB/s | 275 to 446 a second |
+
+A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 376 ms.
+<!-- heal/verify: end -->
+
+These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.
+
+Healing takes a machine of one processor on x86-64, whose disks are served by virtax's storage server and whose nets have one pair of queues. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back. The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
+
+## Earlier work
+
+Remus (Cully et al., NSDI 2008) keeps a second server in step and holds output until it has the step. Healing holds output the same way, and needs no second server: the copy is parity inside the same machine's memory. Diskless checkpointing (Plank, Li and Puening, 1998) kept parity of checkpoints across processors. Memory mirroring gives up half the memory to survive what this survives with an eighth. Linux's own handling of lost memory (`memory_failure`) answers the process that maps the page with a bus error, which is where this starts.
+
+## Run it
+
+On Ubuntu 24.04, x86-64, with KVM and nested virtualization:
 
 ```sh
-curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
+./setup                 # once: installs what the build needs
+heal/run                # the module's healing tests, then real machines healed
+heal/run guests thousand_step_backs    # one test by part of its name
+heal/verify             # the numbers of heal/evidence
+heal/verify --readme    # fails if this page says anything else
 ```
 
-To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Install a cluster](https://docs.virtax.dev/setup/install) walks through it, from what the servers need to the first `vx node list`. A Terraform stack that makes the servers can write that file with the [`virtaxinstall` provider](https://docs.virtax.dev/setup/install/terraform).
+`heal/run` fetches a stock 6.17 kernel from Ubuntu's archive, boots it in a virtual machine of its own, loads the host module there and heals machines inside it. It keeps what the tests print in `target/heal-run` and prints the result table from your run. `VIRTAX_TRY_BACKS`, `VIRTAX_TRY_HITS` and `VIRTAX_TRY_STEPS` set how many times.
 
-## The parts
-
-![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts-light.png#gh-light-mode-only)
-![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts-dark.png#gh-dark-mode-only)
-
-**Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
-
-**Workers** run the machines. Each worker has a virtual machine monitor per machine, a storage server that serves the machines' disks from the pool, and a network that gives every machine its addresses.
-
-**Ingress nodes** are where the outside reaches the cluster. They hold the public addresses, and they send what arrives to the right machine: public ports, SSH gateways, and hosts reached by a name in DNS, with certificates the cluster gets and renews.
-
-**The console** is a web page served beside every control node. You sign in with your organization's identity provider and see and change everything the API offers.
-
-**`vx`** is the command line. Every command maps to one operation of the API.
-
-**`virtax-install`** sets up a cluster on your servers over SSH from one file that describes it, and upgrades it one node at a time.
-
-**The SDKs** are a TypeScript library, the npm package `virtax`, a Rust crate, the crate `virtax` on crates.io, and a Python package, `virtax` on PyPI, for programs that make and manage machines.
-
-## An example
-
-Install `vx`, and sign in once. `vx login` shows a code, and you approve it in the console:
-
-```text
-$ curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
-$ vx login --api https://api.example.com
-```
-
-Make a network, and a disk from an image. The command answers at once, and the disk is ready when the image has been fetched and turned into a block device:
-
-```text
-$ vx network create --name web
-  ID: net_7c1e5a90b2d44f0e8a31
-Name: web
-
-$ vx disk from-image docker.io/library/busybox:1.37 --name web-boot
-   ID: dsk_0b9f37c2e15a4d6b9e70
- Name: web-boot
- Size: 0 B
-State: making
-
-$ vx disk wait dsk_0b9f37c2e15a4d6b9e70
-The disk dsk_0b9f37c2e15a4d6b9e70 is ready.
-```
-
-Start a machine from the disk, with two processors, 2 GiB of memory and a net on the network. The words after `--` are the command it runs, in place of the image's:
-
-```text
-$ vx machine create dsk_0b9f37c2e15a4d6b9e70 --name web-1 --cpus 2 --memory 2G \
-    --net eth0=net_7c1e5a90b2d44f0e8a31 -- httpd -f -p 8080
-        ID: mch_4e2d81f6a09c4b37d512
-      Name: web-1
-      Kind: oci
-     Phase: stopped → running
-    Worker: worker-2
-Processors: 2 of at most 2
-    Memory: 2 GiB of at most 2 GiB
-   Devices: boot  block  dsk_0b9f37c2e15a4d6b9e70
-            eth0  net  net_7c1e5a90b2d44f0e8a31  10.64.0.2  out: everything
-   Command: httpd -f -p 8080
- Variables: PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-```
-
-The answer comes as soon as the cluster has placed the machine. A moment later its worker has booted it and the command runs, and `vx machine get` shows `Phase: running`. Init gives the machine its name as its host name:
-
-```text
-$ vx machine exec mch_4e2d81f6a09c4b37d512 -- hostname
-web-1
-```
-
-Take a point of it while it runs. The machine is held still for an instant and runs on. The point is ready once its memory and disks are in the pool:
-
-```text
-$ vx machine capture mch_4e2d81f6a09c4b37d512 --name web-1-ready
-        ID: pnt_a83c0e6d27f14b59c6e2
-      Name: web-1-ready
-   Machine: mch_4e2d81f6a09c4b37d512
-     Ready: no
-      Kind: oci
-Processors: 2
-    Memory: 2 GiB
-     Disks: boot  dsk_5d10fa7c93e24c08b1a6
-
-$ vx point wait pnt_a83c0e6d27f14b59c6e2
-The point pnt_a83c0e6d27f14b59c6e2 is ready.
-```
-
-A machine started from the point needs a boot disk of its own, a copy of the point's. It carries on where `web-1` was, with `httpd` already running, on whichever worker has room:
-
-```text
-$ vx disk copy dsk_5d10fa7c93e24c08b1a6 --name web-2-boot
-       ID: dsk_e7b2c4198a3f4d60b5c9
-     Name: web-2-boot
-     Size: 10 GiB
-    State: ready
-    Image: docker.io/library/busybox:1.37
-  Command: sh
-Variables: PATH
-
-$ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --name web-2 \
-    --net eth0=net_7c1e5a90b2d44f0e8a31
-```
-
-`web-2` gets an address of its own on the network. [Points](https://docs.virtax.dev/concepts/points) says what else a machine from a point keeps and what changes.
-
-## More examples
-
-The SDKs come with short programs for the things people build most:
-
-- [Fork a running machine](sdk/typescript/examples/fork.ts) ([Rust](sdk/rust/examples/fork.rs))
-- [A template for every new machine](sdk/typescript/examples/template.ts)
-- [Roll back to an earlier point](sdk/typescript/examples/rollback.ts)
-- [Hibernate and wake](sdk/typescript/examples/hibernate.ts) ([Rust](sdk/rust/examples/hibernate.rs))
-- [Resize, plug in a disk, move to another worker](sdk/typescript/examples/operate.ts) ([Rust](sdk/rust/examples/operate.rs))
-- [Reach a machine from the outside](sdk/typescript/examples/ingress.ts) ([Rust](sdk/rust/examples/ingress.rs))
-- [A fresh machine with a network and a data disk](sdk/typescript/examples/fresh-machine.ts) ([Rust](sdk/rust/examples/fresh_machine.rs))
-
-## The programs
-
-| Program | Where it runs | Directory |
-|---|---|---|
-| `virtax-control` | every control node | `control/` |
-| `virtax-console` | beside every control node | `console/` |
-| `virtax-worker` | every worker, with `virtax-storage` and one `virtax-vmm` per machine | `worker/` |
-| `virtax-ingress` | every ingress node | `ingress/` |
-| `virtax-init` | inside every oci machine, on virtax's own kernel | `guest/` |
-| `vx` | your computer | `cli/` |
-| `virtax-install` | your computer | `installer/` |
-| `virtax` on npm | your programs | `sdk/typescript/` |
-| `virtax` on crates.io | your Rust programs | `sdk/rust/` |
-| `virtax` on PyPI | your Python programs | `sdk/python/` |
-
-Every node runs Linux on x86-64 or arm64, and one cluster can have workers of both: a Debian-based distribution such as Ubuntu 24.04 or later or Debian 13, Fedora 43 or later, or RHEL 10 and its rebuilds on a newer kernel than their own 6.12. Workers need KVM and a kernel of 6.17 or later, which DKMS builds virtax's host module for. Every node, and the computer `vx` and `virtax-install` run on, needs the GNU C library 2.34 or later (Ubuntu 22.04, Debian 12 and later); `up` refuses a node with an older one. On 2.34 to 2.38, `virtax-worker`, `virtax-ingress` and `vx` print "weak version \`GLIBC_2.39' not found" when they start: it is harmless, and names a function they use only where the library has it. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
-
-## Documentation
-
-The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each part in more detail:
-
-- [Overview](https://docs.virtax.dev)
-- [Machines](https://docs.virtax.dev/concepts/machines)
-- [Disks](https://docs.virtax.dev/concepts/disks)
-- [Networks](https://docs.virtax.dev/concepts/networks)
-- [Points, hibernation and moving](https://docs.virtax.dev/concepts/points)
-- [Reaching machines from the outside](https://docs.virtax.dev/concepts/reaching-machines)
-- [Running a cluster](https://docs.virtax.dev/setup/workers)
-- [vx](https://docs.virtax.dev/reference/vx), the [TypeScript SDK](https://docs.virtax.dev/reference/typescript-sdk) and the [Python SDK](https://docs.virtax.dev/reference/python-sdk)
-- [Install a cluster](https://docs.virtax.dev/setup/install)
-- [Monitoring](https://docs.virtax.dev/setup/monitoring)
-- [How it works inside](https://docs.virtax.dev/internals/cluster-state)
-
-## What we are working on next
-
-**Making Virtax easier to self-host**
-
-- Installer support for cloud providers, starting with GCP and AWS
-- More storage integrations: our own simple distributed block storage with RDMA support (source coming soon)
-- IPv6 for machines
-- More host distributions: Secure Boot, and kernels built with clang
-
-**Making Virtax easier to extend**
-
-- Simpler configuration for custom Linux kernels and inits on OCI machines
-- More examples of how the SDK and the host and guest services work
-- More integration points: eBPF programs, plugins for placement, custom API endpoints, metering, and many other places
-- Virtax Apps: install them in a cluster and let your team use higher abstractions on top of the same compute layer, such as managed databases, managed Kubernetes and AI sandboxes
-
-**Making Virtax safer**
-
-- Hardening: a sandbox around each machine's VMM and an identity for every node
-- RBAC and identity management
-
-**Making Virtax run on more hardware**
-
-- GPU virtualization with live migration support
-
-**Making Virtax faster**
-
-- Performance work is always ongoing: faster wakes and moves, and larger clusters
-
-**Making Virtax available to everyone**
-
-- Windows support for the `vx` CLI
-
-## Community
-
-Questions, ideas, or something you built on Virtax: join us in #virtax on the [boxd Discord](https://discord.gg/ka46ermEUB). Bugs and feature requests go to [GitHub issues](https://github.com/boxd-sh/virtax/issues).
+To heal a machine of your own, send its monitor the order `Heal` with a step length from 10 to 2,000 ms ([`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto)); `Healing` answers the counters.
 
 ## License
 
-**Build on Virtax.** Use it for anything: at home, for research, at a non-profit, or as the base of your own product. It is free until you make significant money with it, meaning your company has 25 or more people or $10M or more in revenue. Then you buy a commercial license, and that pays for the work on Virtax.
-
-**Your code is yours.** What you build against the SDKs, CLI and API is yours, under any license you choose. The SDKs, CLI and API themselves are open source (Apache-2.0).
-
-### Can I...
-
-<table>
-  <tr><td>run it at home, in a homelab or for research?</td><td>Yes</td></tr>
-  <tr><td>run it at a non-profit, school or government institution?</td><td>Yes</td></tr>
-  <tr><td>run it in production at a company under 25 people and $10M revenue?</td><td>Yes</td></tr>
-  <tr><td>build and sell my own product on top of it?</td><td>Yes. Your code is yours.</td></tr>
-  <tr><td>try it out at a larger company?</td><td>Yes, for 30 days, not in production</td></tr>
-  <tr><td>run it at a larger company, also for internal use?</td><td>With a <a href="https://virtax.dev/register">commercial license</a></td></tr>
-  <tr><td>fork it and change it?</td><td>Yes. The fork keeps this license.</td></tr>
-</table>
-
-People and revenue count for your whole group of companies together, and people include employees and contractors.
-
-### Our commitments
-
-- Your cluster runs without a license key, and never stops for lack of one.
-- Once a release is out, its license stays, as long as you keep to its terms. A license change only applies to later releases.
-- License changes are announced at least 6 months in advance.
-- If your company grows past 25 people or $10M revenue, you have 6 months to get a commercial license.
-- If Boxd publishes no new release, or sells no commercial license, for 9 months in a row, the core of the last release also becomes Apache-2.0. The kernel modules and eBPF programs stay GPL-2.0-only.
-
-### The licenses in detail
-
-- **SDKs, CLI and APIs:** [Apache-2.0](LICENSES/Apache-2.0.txt), open source.
-- **Virtax core:** source-available under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0), with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md).
-- **Kernel modules and eBPF programs:** [GPL-2.0-only](LICENSES/GPL-2.0-only.txt).
-
-This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
-
+Unscathed is a change to virtax and keeps virtax's licenses for each part it touches; see [LICENSE](LICENSE). virtax's own README is [VIRTAX.md](VIRTAX.md).

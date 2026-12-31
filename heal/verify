@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Recounts the README's numbers from the logs of the runs they come from.
+
+    heal/verify                 prints the numbers of heal/evidence
+    heal/verify DIRECTORY       prints those of another run (heal/run writes one)
+    heal/verify --readme        fails if the README says anything else
+    heal/verify --write         puts them into the README, between its marks
+
+Reads only what the tests printed: every line it uses begins "virtax-try:" or
+"test ". Needs Python 3 and nothing else.
+"""
+
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+README = HERE.parent / "README.md"
+END = "<!-- heal/verify: end -->"
+
+
+def begin(name):
+    return f"<!-- heal/verify: {name} -->"
+
+
+def lines(directory, name):
+    log = directory / name
+    return log.read_text(errors="replace").splitlines() if log.exists() else []
+
+
+def milliseconds(duration):
+    """A Rust duration as printed, in milliseconds."""
+    value, unit = re.fullmatch(r"([0-9.]+)(ns|µs|us|ms|s)", duration).groups()
+    return float(value) * {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1e3}[unit]
+
+
+def tests(log):
+    """Each test's last outcome: a log may hold a test more than once."""
+    outcome = {}
+    for line in log:
+        found = re.match(r"test (\S+) \.\.\. (ok|FAILED)$", line)
+        if found:
+            outcome[found.group(1)] = found.group(2)
+    return outcome
+
+
+def first(log, pattern):
+    for line in log:
+        found = re.search(pattern, line)
+        if found:
+            return found
+    return None
+
+
+def spread(values, digits=1):
+    low, high = min(values), max(values)
+    shown = (lambda v: f"{v:,.0f}") if digits == 0 else (lambda v: f"{v:.{digits}f}")
+    return shown(low) if shown(low) == shown(high) else f"{shown(low)} to {shown(high)}"
+
+
+def counted(directory):
+    guests = lines(directory, "real-guests.log")
+    if not guests:
+        sys.exit(f"heal/verify: no real-guests.log in {directory}")
+    rows, costs, lead, notes = [], [], [], []
+
+    outcome = tests(guests)
+    passed = sum(1 for result in outcome.values() if result == "ok")
+    whole = any(line.strip() == "virtax-try: every test passed" for line in guests)
+
+    back = first(
+        guests,
+        r"went back (\d+) times in ([0-9.]+) s, (\d+) of them at once after the time before, "
+        r"(\d+) frames heard, its longest sleep of 1 ms (\d+) us.*stepped_back: (\d+)",
+    )
+    took = first(guests, r"a go-back, median/p99/largest us: (\d+)/(\d+)/(\d+) of (\d+)")
+    if back and took:
+        times, seconds, at_once, frames, sleep, module = back.groups()
+        median, p99, largest, of = (int(value) for value in took.groups())
+        rows.append(
+            (
+                f"A page the machine was writing destroyed, {int(times):,} times in a row "
+                f"under load ({int(at_once)} of them straight after the one before)",
+                f"**went back {int(module):,} times and ran on every time**, in {float(seconds):.0f} s. "
+                f"Held for {median / 1000:.1f} ms at the median, {p99 / 1000:.1f} ms at p99, "
+                f"{largest / 1000:.1f} ms at most. **{int(frames):,} numbered frames** reached "
+                f"the host, each once and in order. No clock went back, and all it wrote to "
+                f"its disk read back right",
+            )
+        )
+        lead.append(
+            f"We destroyed a page that a running machine was writing, {int(times):,} times in a row. "
+            f"Every time it went back to its last safe step, in {median / 1000:.1f} ms at the median, "
+            f"and ran on: {int(frames):,} numbered network frames reached the host, each once and "
+            f"in order, and no clock went back."
+        )
+        notes.append(
+            f"A machine that goes back loses the time since its safe step. Across the {int(times):,} "
+            f"step backs, with a step every 100 ms, its longest sleep of 1 ms took "
+            f"{int(sleep) / 1000:.0f} ms."
+        )
+
+    safe = first(
+        guests, r"(\d+) safe pages lost, each made again within (\S+?), .*rebuilt: (\d+).*stepped_back: (\d+)"
+    )
+    if safe:
+        lost, within, rebuilt, stepped = safe.groups()
+        rows.append(
+            (
+                f"{int(lost)} pages at rest destroyed, all over the memory",
+                f"**{int(rebuilt)} of {int(lost)} rebuilt from parity**, each within "
+                f"{milliseconds(within):.1f} ms. The machine was taken back {int(stepped)} times "
+                f"for them: it never noticed",
+            )
+        )
+        lead.append(
+            f"{int(lost)} pages at rest were destroyed too: each was rebuilt from parity within "
+            f"{milliseconds(within):.1f} ms, and the machine never noticed."
+        )
+
+    never = first(
+        guests,
+        r"(\d+) writes made in a step the machine went back on never were, in (\d+) rounds",
+    )
+    if never:
+        rows.append(
+            (
+                "A page destroyed in a step in which the machine wrote a file and synced it",
+                f"**{int(never.group(1))} of {int(never.group(1))} such writes never reached the disk**, "
+                f"and the machine has no such file: the step never was",
+            )
+        )
+
+    steps = first(guests, r"(\d+) steps safe in ([0-9.]+) s, the longest pause (\d+) us")
+    if steps:
+        made, seconds, pause = steps.groups()
+        rows.append(
+            (
+                f"{int(made):,} steps under load, nothing destroyed",
+                f"all made safe in {float(seconds):.0f} s; the machine was never held "
+                f"longer than {int(pause) / 1000:.1f} ms",
+            )
+        )
+
+    rows.append(
+        (
+            "Every real-machine test",
+            f"**{passed} of {len(outcome)} passed**" + (", in one run" if whole else ""),
+        )
+    )
+
+    for name, what in (("module.log", "module tests of healing"), ("units.log", "unit tests")):
+        log = lines(directory, name)
+        if not log:
+            continue
+        ok = failed = 0
+        for line in log:
+            found = re.search(r"test result: \w+\. (\d+) passed; (\d+) failed", line)
+            if found:
+                ok, failed = ok + int(found.group(1)), failed + int(found.group(2))
+        rows.append((f"The {what}", f"{ok} of {ok + failed} passed"))
+
+    carried = {}
+    for line in guests:
+        found = re.search(
+            r"carried, turn \d+, a step every (None|Some\((\d+)\)) ms: ([0-9.]+) MB/s over TCP, "
+            r"([0-9.]+) MB/s to the disk, (\d+) writes of 4 KiB",
+            line,
+        )
+        if found:
+            every = int(found.group(2)) if found.group(2) else 0
+            carried.setdefault(every, []).append(
+                (float(found.group(3)), float(found.group(4)), int(found.group(5)))
+            )
+    for every in sorted(carried, key=lambda each: (each != 0, -each)):
+        tcp, disk, small = zip(*carried[every])
+        costs.append(
+            (
+                "healing off" if every == 0 else f"a step every {every} ms",
+                spread(tcp, 0 if min(tcp) >= 10 else 1) + " MB/s",
+                spread(disk) + " MB/s",
+                spread(small, 0) + " a second",
+            )
+        )
+
+    failed = sorted(name for name, result in outcome.items() if result != "ok")
+    result = ["| What was done to a running machine | What happened |", "|---|---|"]
+    result += [f"| {what} | {outcome} |" for what, outcome in rows]
+    cost = [
+        "| | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |",
+        "|---|---|---|---|",
+    ]
+    cost += [f"| {' | '.join(each)} |" for each in costs]
+    cost += [""] + notes
+    blocks = {"lead": " ".join(lead), "result": "\n".join(result), "cost": "\n".join(cost)}
+    return blocks, failed
+
+
+def main():
+    arguments = [argument for argument in sys.argv[1:] if not argument.startswith("--")]
+    flags = {argument for argument in sys.argv[1:] if argument.startswith("--")}
+    if flags - {"--readme", "--write"} or len(arguments) > 1:
+        sys.exit(__doc__)
+    directory = Path(arguments[0]) if arguments else HERE / "evidence"
+    blocks, failed = counted(directory)
+    print("\n\n".join(blocks.values()))
+    if "--write" in flags or "--readme" in flags:
+        readme, otherwise = README.read_text(), []
+        for name, text in blocks.items():
+            try:
+                before, rest = readme.split(begin(name), 1)
+                said, after = rest.split(END, 1)
+            except ValueError:
+                sys.exit(f"heal/verify: {README} has no place for {name}")
+            if said.strip() != text.strip():
+                otherwise.append(name)
+            readme = f"{before}{begin(name)}\n{text}\n{END}{after}"
+        if "--write" in flags:
+            README.write_text(readme)
+        elif otherwise:
+            sys.exit("heal/verify: the README says otherwise than the logs in: " + ", ".join(otherwise))
+    if failed:
+        sys.exit("heal/verify: failed in this run: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()

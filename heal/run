@@ -1,0 +1,41 @@
+#!/bin/bash
+# Runs the tests the README's numbers come from, keeps what they print, and
+# recounts the numbers from it (heal/verify).
+#
+#   heal/run            the module's tests of healing, then real machines healed
+#   heal/run module     the host module's tests of healing, on a stock 6.17 kernel
+#   heal/run guests     real machines healed, two hypervisors deep (worker/vmm/try/heal)
+#   heal/run guests PART OF A TEST'S NAME     only the tests it is in
+#
+# Needs what ./setup installs, KVM with nesting, sudo, and an Ubuntu machine
+# whose apt sources carry the 6.17 kernel. The module's tests go first: they
+# fetch that kernel and its headers, which the machines' tests build against.
+# What is printed is kept in target/heal-run, or where VIRTAX_HEAL_LOGS says.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/.." && pwd)
+logs=${VIRTAX_HEAL_LOGS:-$repository/target/heal-run}
+part=${1:-all}
+[ $# -gt 0 ] && shift
+case "$part" in
+all | module | guests) ;;
+*)
+    sed -n '2,13s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+    ;;
+esac
+
+mkdir -p "$logs"
+cd "$repository"
+failed=0
+if [ "$part" != guests ]; then
+    # The very release worker/vmm/try/heal builds against.
+    VIRTAX_TRY_FILTER=heal:: worker/kernel/try/stock 6.17.0-42-generic 2>&1 | tee "$logs/module.log" || failed=1
+fi
+if [ "$part" != module ]; then
+    worker/vmm/try/heal "$@" 2>&1 | tee "$logs/real-guests.log" || failed=1
+    echo
+    "$here/verify" "$logs" || failed=1
+fi
+exit $failed
