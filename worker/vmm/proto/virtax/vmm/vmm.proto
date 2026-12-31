@@ -89,6 +89,8 @@ message HealingAnswer {
   uint64 frames_not_sent = 29;
   uint64 ring_waits = 30;
   uint64 interval_ms = 31;
+  uint64 back_us_last = 32;
+  uint64 back_us_max = 33;
 }
 
 message TelemetryRequest {

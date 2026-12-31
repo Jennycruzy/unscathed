@@ -4,8 +4,8 @@
 still back to a state taken of it earlier by the same vmm. The machine keeps its
 VM, its processor and its devices; nothing is made again. It sets everything but
 the machine's memory: whoever calls it puts the memory back to what it was when
-the state was taken, before the machine is resumed. Nothing in virtax calls it
-yet.
+the state was taken, before the machine is resumed. A machine that is healed goes back to its last safe
+step so ([steps.md](steps.md#going-back)), and nothing else calls it.
 
 It is for a machine of one processor on x86-64. On arm64 it is refused.
 

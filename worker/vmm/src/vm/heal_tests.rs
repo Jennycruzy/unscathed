@@ -25,6 +25,16 @@ impl Noted {
         });
         (self.answers)(what, step)
     }
+
+    fn ran(&self) {
+        if let Some(shared) = &self.shared {
+            let turn = lock(&shared.turn);
+            assert!(
+                !turn.paused || turn.under_way,
+                "a machine an order paused is run"
+            );
+        }
+    }
 }
 
 impl Parts for Noted {
@@ -62,12 +72,7 @@ impl Parts for Noted {
     }
     fn run(&self) {
         let _noted = self.note("run", 0);
-        if let Some(shared) = &self.shared {
-            assert!(
-                !lock(&shared.turn).paused || lock(&shared.turn).under_way,
-                "a machine an order paused is run"
-            );
-        }
+        self.ran();
     }
     fn go(&self) -> Result<(), Halt> {
         self.note("go", 0)
@@ -83,6 +88,27 @@ impl Parts for Noted {
     }
     fn patrol(&self) -> Result<(), Halt> {
         (self.answers)("patrol", self.frozen.load(Ordering::Relaxed))
+    }
+    fn quiet(&self) -> Result<(), Halt> {
+        self.note("quiet", 0)
+    }
+    fn forget(&self, safe: u64) -> Result<(), Halt> {
+        self.note("forget", safe)
+    }
+    fn back(&self, safe: u64) -> Result<(), Halt> {
+        self.note("back", safe)?;
+        self.frozen.store(safe, Ordering::Relaxed);
+        Ok(())
+    }
+    fn set_back(&self, state: &u64) -> Result<(), Halt> {
+        self.note("set back", *state)
+    }
+    fn start(&self) -> Result<(), Halt> {
+        self.note("start", 0)
+    }
+    fn run_from_before(&self) {
+        let _noted = self.note("run from before", 0);
+        self.ran();
     }
     fn turn_off(&self) -> Result<(), Halt> {
         self.note("turn off", 0)
@@ -119,6 +145,38 @@ fn failing(what: &'static str, step: u64, halt: Halt) -> Answers {
         true => Err(halt.clone()),
         false => Ok(()),
     })
+}
+
+/// Answers `halt` the first time `what` is asked at `step`.
+fn failing_once(what: &'static str, step: u64, halt: Halt) -> Answers {
+    let left = AtomicU64::new(1);
+    Box::new(move |asked, at| {
+        match asked == what && at == step && left.swap(0, Ordering::Relaxed) == 1 {
+            true => Err(halt.clone()),
+            false => Ok(()),
+        }
+    })
+}
+
+/// All a machine that goes back to step `safe` is asked, in order.
+fn going_back(safe: u64) -> Vec<String> {
+    vec![
+        "park".into(),
+        "quiet".into(),
+        format!("commit {safe}"),
+        format!("send {safe}"),
+        format!("forget {safe}"),
+        format!("back {safe}"),
+        format!("set back {safe}"),
+        "start".into(),
+        "run from before".into(),
+        "go".into(),
+    ]
+}
+
+/// What the thread of the steps shares, of steps under way.
+fn at_work() -> Shared {
+    Shared::new(NOT_DUE, Arc::default()).expect("an event")
 }
 
 fn back() -> Halt {
@@ -192,27 +250,25 @@ fn the_state_of_the_safe_step_is_kept_until_the_next_one_is_safe_and_let_out() {
         ("commit", 3, 3),
         ("patrol", 3, 3),
     ] {
-        let (mut steps, calls) = steps(failing(what, at, back()));
+        let (mut steps, calls) = steps(failing_once(what, at, back()));
         assert_eq!(steps.begin(), Ok(vcpu::Paused::Whole));
         assert_eq!(steps.take(Then::Runs), Ok(vcpu::Paused::Whole));
         taken(&calls);
         let halt = steps.take(Then::Runs).expect_err("the step is lost");
+        let before = lock(&calls).len();
         assert_eq!(steps.safe, safe, "{what}");
         assert!(
             steps.kept.contains(&(safe, safe)),
             "{what}: the state of step {safe} is not in {:?}",
             steps.kept
         );
-        let reason = steps.halted(halt);
-        assert_eq!(
-            reason,
-            format!(
-                "a page was lost: the machine would have to go back to step {safe}, its last safe one, which this vmm cannot do yet"
-            )
-        );
-        let calls = taken(&calls);
-        let halted = after(&calls, &format!("abandon {safe}"));
-        assert_eq!(halted, [format!("stop: {reason}")], "{what}");
+        assert_eq!(steps.recover(halt, &at_work()), Ok(()), "{what}");
+        assert_eq!(taken(&calls)[before..], going_back(safe), "{what}");
+        assert_eq!(steps.kept, [(safe, safe)], "{what}: it may go back again");
+        assert_eq!(steps.backs, 1);
+        // The step after has the number of the one lost.
+        assert_eq!(steps.take(Then::Runs), Ok(vcpu::Paused::Whole), "{what}");
+        assert_eq!(steps.kept, [(safe + 1, safe + 1)], "{what}");
     }
 }
 
@@ -222,8 +278,101 @@ fn a_machine_whose_safe_state_is_not_kept_says_so_as_it_stops() {
     assert_eq!(steps.begin(), Ok(vcpu::Paused::Whole));
     steps.kept.clear();
     assert_eq!(
-        steps.halted(back()),
-        "a page was lost, and the state the machine had at step 1 is not kept"
+        steps.recover(back(), &at_work()),
+        Err(String::from(
+            "a page was lost, and the state the machine had at step 1 is not kept"
+        ))
+    );
+}
+
+/// What is lost while the machine goes back takes it back again, from the
+/// start; nothing of it has run meanwhile, or it is parked again.
+#[test]
+fn what_is_lost_while_the_machine_goes_back_takes_it_back_again() {
+    for (what, at) in [
+        ("quiet", 0),
+        ("commit", 1),
+        ("forget", 1),
+        ("back", 1),
+        ("set back", 1),
+        ("start", 0),
+        ("go", 0),
+    ] {
+        // The first go is that of the first step.
+        let skipped = AtomicU64::new(u64::from(what == "go") + u64::from(what == "commit"));
+        let once = failing_once(what, at, back());
+        let (mut steps, calls) = steps(Box::new(move |asked, step| {
+            match asked == what
+                && skipped
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                true => Ok(()),
+                false => once(asked, step),
+            }
+        }));
+        assert_eq!(steps.begin(), Ok(vcpu::Paused::Whole));
+        taken(&calls);
+        assert_eq!(steps.recover(back(), &at_work()), Ok(()), "{what}");
+        let calls = taken(&calls);
+        let second = calls
+            .iter()
+            .rposition(|call| call == "park")
+            .expect("it is parked");
+        assert!(second > 0, "{what}: {calls:?}");
+        assert_eq!(calls[second..], going_back(1), "{what}");
+        assert_eq!(steps.kept, [(1, 1)], "{what}");
+    }
+}
+
+/// A machine that goes back a second time before another step is safe goes back
+/// to the same one.
+#[test]
+fn a_machine_goes_back_to_the_same_step_until_another_is_safe() {
+    let (mut steps, calls) = steps(all_well());
+    assert_eq!(steps.begin(), Ok(vcpu::Paused::Whole));
+    for _ in 0..3 {
+        taken(&calls);
+        assert_eq!(steps.recover(back(), &at_work()), Ok(()));
+        assert_eq!(taken(&calls), going_back(1));
+    }
+    assert_eq!(steps.backs, 3);
+}
+
+/// One that has no safe step, or that is being ended, stops: it does not run
+/// for its end to be put off.
+#[test]
+fn a_machine_that_is_being_ended_or_has_no_safe_step_is_not_taken_back() {
+    let (mut steps, calls) = steps(failing("make safe", 1, back()));
+    let halt = steps.begin().expect_err("the first step is lost");
+    assert_eq!(
+        steps.recover(halt, &at_work()),
+        Err(String::from(
+            "a page was lost, and the machine is not taken back to a safe step: it has none yet"
+        ))
+    );
+    assert!(taken(&calls).contains(&String::from("abandon")));
+    let (mut steps, calls) = self::steps(all_well());
+    assert_eq!(steps.begin(), Ok(vcpu::Paused::Whole));
+    taken(&calls);
+    let shared = at_work();
+    lock(&shared.turn).over = Some(Over::Machine { whole: true });
+    let reason = steps
+        .recover(back(), &shared)
+        .expect_err("it is being ended");
+    assert_eq!(
+        reason,
+        "a page was lost, and the machine is not taken back to step 1, its last safe one: what it did since is lost"
+    );
+    assert_eq!(
+        taken(&calls),
+        [
+            String::from("park"),
+            String::from("abandon 1"),
+            format!("stop: {reason}")
+        ]
     );
 }
 
@@ -243,9 +392,18 @@ fn a_step_that_cannot_go_on_never_lets_the_machine_run_on_nor_its_output_out() {
         ("send", false),
         ("patrol", false),
     ] {
-        for halt in [back(), stop.clone()] {
+        // As it is, or as the machine goes back on it.
+        for (halt, then) in [
+            (stop.clone(), "none"),
+            (back(), "forget"),
+            (back(), "start"),
+        ] {
             let shared = Arc::new(Shared::new(Duration::ZERO, Arc::default()).expect("an event"));
-            let (mut steps, calls) = steps(failing(what, 2, halt));
+            let (first, stop) = (failing_once(what, 2, halt), stop.clone());
+            let (mut steps, calls) = steps(Box::new(move |asked, at| match asked == then {
+                true => Err(stop.clone()),
+                false => first(asked, at),
+            }));
             serve(&mut steps, &shared);
             assert!(
                 matches!(shared.stage(), Stage::Stopped(_)),
@@ -258,16 +416,30 @@ fn a_step_that_cannot_go_on_never_lets_the_machine_run_on_nor_its_output_out() {
                 assert!(
                     !step
                         .iter()
-                        .any(|call| call.starts_with("commit") || call.starts_with("send")),
+                        .any(|call| call == "commit 2" || call == "send 2"),
                     "{what}: {step:?}"
                 );
             }
             if what == "commit" {
-                assert!(!step.contains(&String::from("send 2")), "{step:?}");
+                // No frame of the step goes out before its writes are
+                // committed: none at all of a machine the commit stops, and of
+                // one it sends back only after the commit made again as it goes.
+                let sent = step.iter().position(|call| call == "send 2");
+                let committed = sent.map(|sent| {
+                    step[..sent]
+                        .iter()
+                        .filter(|call| *call == "commit 2")
+                        .count()
+                });
+                assert_eq!(committed, (then != "none").then_some(2), "{step:?}");
             }
             let last_run = step.iter().rposition(|call| call == "run");
             let last_park = step.iter().rposition(|call| call == "park");
             assert!(last_park > last_run, "{what}: it runs on: {step:?}");
+            assert!(
+                !step.contains(&String::from("run from before")),
+                "{what}: {step:?}"
+            );
             assert!(step.last().is_some_and(|call| call.starts_with("stop: ")));
         }
     }
@@ -303,11 +475,19 @@ fn healing_that_cannot_be_turned_on_leaves_the_machine_running() {
 
 /// Serves steps of `interval` on a thread of its own until `over`.
 fn served(interval: Duration, ends_at: u64) -> (Arc<Shared>, Calls, JoinHandle<()>) {
+    served_with(interval, ends_at, all_well())
+}
+
+fn served_with(
+    interval: Duration,
+    ends_at: u64,
+    answers: Answers,
+) -> (Arc<Shared>, Calls, JoinHandle<()>) {
     let shared = Arc::new(Shared::new(interval, Arc::default()).expect("an event"));
     let calls = Calls::default();
     let parts = Noted {
         calls: calls.clone(),
-        answers: all_well(),
+        answers,
         frozen: AtomicU64::new(0),
         ends_at,
         shared: Some(shared.clone()),
@@ -431,6 +611,142 @@ fn a_pause_gives_up_on_a_step_that_does_not_end_and_the_steps_go_on() {
     assert!(!lock(&shared.turn).paused, "the order did not pause it");
     shared.done();
     assert!(shared.pause(Duration::from_millis(1)));
+}
+
+/// Something lost while an order has the machine paused takes it back only once
+/// that lets it run, and as a turn of its own.
+#[test]
+fn a_machine_an_order_paused_goes_back_only_once_it_is_resumed() {
+    let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looked = Arc::new(AtomicU64::new(0));
+    let (is_lost, looks) = (lost.clone(), looked.clone());
+    let (shared, calls, serving) = served_with(
+        NOT_DUE,
+        u64::MAX,
+        Box::new(move |asked, _| match asked {
+            "look" => {
+                looks.fetch_add(1, Ordering::Relaxed);
+                match is_lost.load(Ordering::Relaxed) {
+                    true => Err(back()),
+                    false => Ok(()),
+                }
+            }
+            "back" => {
+                is_lost.store(false, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Ok(()),
+        }),
+    );
+    assert!(shared.pause(LONGEST));
+    taken(&calls);
+    let before = looked.load(Ordering::Relaxed);
+    lost.store(true, Ordering::Relaxed);
+    shared.wake.write(1).expect("the event");
+    while looked.load(Ordering::Relaxed) == before {
+        std::thread::yield_now();
+    }
+    assert!(!lock(&shared.turn).under_way);
+    assert_eq!(
+        taken(&calls),
+        [""; 0],
+        "it goes back under an order's pause"
+    );
+    shared.resume();
+    while lost.load(Ordering::Relaxed) {
+        std::thread::yield_now();
+    }
+    assert!(shared.pause(LONGEST), "a pause waits for it to be back");
+    assert_eq!(taken(&calls), going_back(1));
+    shared.resume();
+    shared.change(|turn| turn.over = Some(Over::Off));
+    serving.join().expect("the steps end");
+    assert_eq!(shared.stage(), Stage::Off(None));
+}
+
+/// Loses what the machine did since step 1, once.
+fn lost_at_the_look() -> Answers {
+    failing_once("look", 2, back())
+}
+
+/// A machine that ended for what was lost under it goes back, and so does one
+/// that ended as it meant to where that is lost: it has not ended. What it said
+/// of it before it went back is no end either.
+#[test]
+fn a_machine_that_ended_in_a_step_that_is_lost_goes_back_and_runs_on() {
+    for whole in [true, false] {
+        let (shared, calls, serving) = served_with(NOT_DUE, 2, lost_at_the_look());
+        taken(&calls);
+        for _ in 0..2 {
+            shared.change(|turn| turn.over = Some(Over::Itself { whole, backs: 0 }));
+            assert!(shared.wait_while(None, |turn| turn.over.is_some()));
+            assert_eq!(shared.stage(), Stage::On);
+        }
+        assert_eq!(taken(&calls), going_back(1));
+        shared.change(|turn| turn.over = Some(Over::Itself { whole, backs: 1 }));
+        serving.join().expect("the steps end");
+        assert_eq!(shared.stage(), Stage::Off(None));
+        let calls = taken(&calls);
+        match whole {
+            true => assert_eq!(calls.last().map(String::as_str), Some("turn off")),
+            false => assert_eq!(calls, ["park", "abandon 1"]),
+        }
+    }
+}
+
+#[test]
+fn a_machine_that_ended_while_an_order_had_it_paused_is_not_run_to_go_back() {
+    let (shared, calls, serving) = served_with(NOT_DUE, u64::MAX, failing("look", 2, back()));
+    assert!(shared.pause(LONGEST));
+    taken(&calls);
+    shared.change(|turn| {
+        turn.over = Some(Over::Itself {
+            whole: true,
+            backs: 0,
+        });
+    });
+    serving.join().expect("the steps end");
+    assert!(matches!(shared.stage(), Stage::Stopped(_)));
+    assert!(!taken(&calls).contains(&String::from("run from before")));
+}
+
+/// Healing turned off, or a machine told to end, in a step that is lost: the
+/// one goes back and has its healing turned off then, the other stops.
+#[test]
+fn a_last_step_that_is_lost_is_gone_back_on_unless_the_machine_is_being_ended() {
+    let (shared, calls, serving) =
+        served_with(NOT_DUE, u64::MAX, failing_once("make safe", 2, back()));
+    taken(&calls);
+    shared.change(|turn| turn.over = Some(Over::Off));
+    serving.join().expect("the steps end");
+    assert_eq!(shared.stage(), Stage::Off(None));
+    let calls = taken(&calls);
+    let then = after(&calls, "run from before");
+    assert_eq!(
+        then,
+        [
+            "go",
+            "stand 2",
+            "park",
+            "read 2",
+            "freeze 2",
+            "make safe 2",
+            "commit 2",
+            "send 2",
+            "turn off",
+            "run",
+            "go"
+        ]
+    );
+    let (shared, calls, serving) =
+        served_with(NOT_DUE, u64::MAX, failing_once("make safe", 2, back()));
+    taken(&calls);
+    shared.change(|turn| turn.over = Some(Over::Machine { whole: true }));
+    serving.join().expect("the steps end");
+    assert!(matches!(shared.stage(), Stage::Stopped(_)));
+    let calls = taken(&calls);
+    assert!(!calls.iter().any(|call| call.starts_with("run")));
+    assert!(calls.contains(&String::from("abandon 1")));
 }
 
 fn volume() -> VolumeName {

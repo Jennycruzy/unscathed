@@ -272,37 +272,415 @@ async fn settled(numbered: &Numbered) -> u64 {
     }
 }
 
-/// A page written since the safe step is lost: the machine must not go on from
-/// it, and does not. What it did since is not let out.
+/// A step of a machine that goes back: short, for it counts the time since the
+/// step it goes back to, and says so of a sleep of a second.
+const SHORT: u32 = 300;
+
+/// A page written since the safe step is lost: the machine goes back to that
+/// step and runs on. What it did since never was, on its disk, on its net and
+/// to itself; and what it does then is as of any machine.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
-async fn a_hit_above_the_safe_step_stops_the_machine_and_lets_nothing_out() {
+async fn a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on() {
     let mut tried = Try::boot().await;
     let numbered = Numbered::new();
-    let _asking = tried.works(Some(&numbered)).await;
+    let mut asking = tried.works(Some(&numbered)).await;
+    // Steps long enough for a write to be made, and lost, within one.
     tried.vmm.heal(LONG).await.expect("healing is turned on");
-    let safe = tried.vmm.healing().await.safe_step;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut told = asking.sound(None, &tried.vmm.console);
+    let (mut lost, mut slow) = (0, 0);
+    let mut round = 0;
+    while lost < 5 {
+        round += 1;
+        assert!(round < 100, "no write is ever made in time");
+        let word = format!("never-was-{round}-{}", std::process::id());
+        // One program, whose file is on the disk when it ends: the machine has
+        // but one processor, and its other work takes most of it. The name of
+        // the file is what is looked for on the disk.
+        let write = format!(
+            "dd if=/unbroken of=/{word} bs=64k count=1 conv=fsync 2>/dev/null && echo wrote-$((1+1))"
+        );
+        let before = tried.vmm.healing().await;
+        // A step has just been made safe: the one the write is made in has
+        // nearly all of its time left.
+        tried
+            .vmm
+            .healing_until("a step ends", |healing| {
+                healing.steps_safe > before.steps_safe
+            })
+            .await;
+        let began = Instant::now();
+        let said = tried.vmm.console.runs(&write).await;
+        assert!(said.contains("wrote-2"), "{said}");
+        // The time the machine goes back over is lost to it, and a sleep that
+        // ends a second late is one it holds for broken (try/unbroken.c).
+        if began.elapsed() > Duration::from_millis(650) {
+            slow += 1;
+            continue;
+        }
+        tried.hits_what_is_written(round * 997).await;
+        let healing = tried
+            .vmm
+            .healing_until("it goes back", |healing| {
+                healing.stepped_back > before.stepped_back && healing.back_us_last > 0
+            })
+            .await;
+        assert_eq!(healing.state(), State::On, "{healing:?}");
+        // It went on to the next step, and that is safe.
+        let after = tried
+            .vmm
+            .healing_until("steps are taken again", |after| {
+                after.steps_safe > healing.steps_safe + 1
+            })
+            .await;
+        told = asking.sound(Some(told), &tried.vmm.console);
+        // The write was made in a step the machine went back on: it never was.
+        // The disk is looked at before the word is typed again, and what is
+        // typed then is not all of it: the machine's shell keeps what it is
+        // told in a file, which reaches the disk as any other.
+        assert!(
+            !tried.stored.has(word.as_bytes()),
+            "{word}, of a step the machine went back on, is on the disk"
+        );
+        let said = tried
+            .vmm
+            .console
+            .runs(&format!(
+                "test -e /never-was-{round}-* && echo it-$((1+1)) || echo no-$((1+1))"
+            ))
+            .await;
+        assert!(said.contains("no-2"), "{word} is there: {said} {after:?}");
+        lost += 1;
+        // What it writes now lands as ever.
+        let word = format!("lands-{round}-{}", std::process::id());
+        tried
+            .vmm
+            .console
+            .runs(&format!("echo {word} >/{word}; sync"))
+            .await;
+        let started = Instant::now();
+        while !tried.stored.has(word.as_bytes()) {
+            assert!(started.elapsed() < common::PATIENCE, "{word} never lands");
+        }
+    }
     let heard = numbered.number();
-    tried.hit("own", 0);
-    let why = tried.vmm.ended().await;
-    println!("\nvirtax-try: {why}");
-    assert!(
-        why.contains("a page the machine wrote since its last safe step was lost")
-            && why.contains(&format!("go back to step {safe}")),
-        "{why:?}"
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(numbered.number(), heard, "what it did since got out");
-    // The vmm may run a machine over the same disks again.
-    let from = tried.vmm.console.seen().len();
+    numbered.beyond(heard + 100).await;
     tried
         .vmm
-        .client
-        .start(StartRequest::default())
+        .heal_no_more()
         .await
-        .expect("the machine starts again");
+        .expect("healing is turned off");
+    asking.sound(Some(told), &tried.vmm.console);
+    numbered.number();
+    println!(
+        "\nvirtax-try: {lost} writes made in a step the machine went back on never were, in {round} rounds, {slow} of them too slow to try"
+    );
+    tried.end().await;
+}
+
+/// Lost while one step is being made safe and the machine writes the next, of
+/// either: both never were.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_hit_while_a_step_is_made_safe_takes_the_machine_back_past_both() {
+    let mut tried = Try::boot().await;
+    let numbered = Numbered::new();
+    let mut asking = tried.works(Some(&numbered)).await;
+    tried.vmm.heal(SHORT).await.expect("healing is turned on");
+    let mut told = asking.sound(None, &tried.vmm.console);
+    for place in ["frozen", "own", "frozen", "own"] {
+        let waiting = Waiting::at("hold_heal_safe_read");
+        waiting.reached().await;
+        let before = tried.vmm.healing().await;
+        let heard = settled(&numbered).await;
+        // The next step has begun, and is at work.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tried.hit_last(place);
+        drop(waiting);
+        let back = tried
+            .vmm
+            .healing_until("it goes back", |healing| {
+                healing.stepped_back > before.stepped_back
+            })
+            .await;
+        // A page of the open step may be found lost only once the frozen step
+        // is safe: that one is not lost then, and the machine goes back to it.
+        let most = before.steps_safe + u64::from(place == "own");
+        assert!(
+            (before.steps_safe..=most).contains(&back.steps_safe),
+            "{place}: a step that was lost is safe: {back:?}"
+        );
+        tried
+            .vmm
+            .healing_until("steps are taken again", |healing| {
+                healing.steps_safe > before.steps_safe + 1
+            })
+            .await;
+        numbered.beyond(heard + 10).await;
+        told = asking.sound(Some(told), &tried.vmm.console);
+    }
+    tried.end().await;
+}
+
+/// A machine at work goes back a thousand times, from anywhere in a step, and
+/// at times again before another step was safe. It finds nothing broken, no
+/// clock it reads ever went back or stood still, each of its frames is heard
+/// once and in order, and its disk has what it was told is there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn guest_time_never_goes_back_across_a_thousand_step_backs() {
+    let rounds = number("VIRTAX_TRY_BACKS", 1000);
+    let mut tried = Try::boot().await;
+    let numbered = Numbered::new();
+    let mut asking = tried.works(Some(&numbered)).await;
+    let wrong_before = kernel_wrongs(&tried).await;
+    tried.vmm.heal(100).await.expect("healing is turned on");
+    let first = asking.sound(None, &tried.vmm.console);
+    let (began, first_heard) = (Instant::now(), numbered.number());
+    let (mut told, mut took) = (first, Vec::new());
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut again = 0;
+    for round in 1..=rounds {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(round);
+        let safe = tried.vmm.healing().await.steps_safe;
+        // Anywhere in the step, and one time in eight at once after the last.
+        if (seed >> 40).is_multiple_of(8) {
+            again += 1;
+        } else {
+            tried
+                .vmm
+                .healing_until("a step is safe", |healing| healing.steps_safe > safe)
+                .await;
+            tokio::time::sleep(Duration::from_micros((seed >> 20) % 100_000)).await;
+        }
+        let before = tried.vmm.healing().await.stepped_back;
+        tried.hits_what_is_written((seed >> 8) % 65_536).await;
+        let healing = tried
+            .vmm
+            .healing_until("it goes back", |healing| healing.stepped_back > before)
+            .await;
+        assert_eq!(healing.state(), State::On, "{healing:?}");
+        let wrong = numbered.wrong();
+        assert!(wrong.is_empty(), "round {round}: {wrong:?}: {healing:?}");
+        if round % 10 == 0 {
+            told = asking.sound(Some(told), &tried.vmm.console);
+        }
+        // Counted once it is back.
+        took.push(tried.vmm.healing().await.back_us_last);
+    }
+    let last = asking.sound(Some(told), &tried.vmm.console);
+    let host = began.elapsed().as_secs_f64();
+    let guest = (last.now - first.now) as f64 / 1e9;
+    let healing = tried.vmm.healing().await;
+    println!(
+        "\nvirtax-try: went back {} times in {host:.1} s, {again} of them at once after the time before, {} frames heard, its longest sleep of 1 ms {} us: {healing:?}",
+        healing.stepped_back,
+        numbered.number() - first_heard,
+        last.late / 1000,
+    );
+    println!(
+        "virtax-try: a go-back, median/p99/largest us: {}",
+        spread(&mut took)
+    );
+    assert!(healing.stepped_back >= rounds, "{healing:?}");
+    assert_eq!((healing.stopped, healing.silent), (0, 0), "{healing:?}");
+    // The time it went back over has passed to it, all of it and no more.
+    assert!(
+        (guest - host).abs() < 1.0,
+        "{host} s passed, and to the machine {guest} s"
+    );
+    tried
+        .vmm
+        .heal_no_more()
+        .await
+        .expect("healing is turned off");
+    asking.sound(Some(last), &tried.vmm.console);
+    let heard = numbered.number();
+    numbered.beyond(heard + 100).await;
+    let wrong = kernel_wrongs(&tried).await;
+    assert!(
+        wrong <= wrong_before,
+        "the machine's kernel tells of {wrong} things gone wrong, {wrong_before} before it was healed:\n{}",
+        tried.vmm.console.seen()
+    );
+    tried.end().await;
+}
+
+/// How many lines of the machine's kernel log tell of something gone wrong. A
+/// boot that went well has some: what counts is that going back adds none.
+async fn kernel_wrongs(tried: &Try) -> u64 {
+    let said = tried
+        .vmm
+        .console
+        .runs("dmesg | grep -ciE 'error|corrupt|BUG|stall' | sed 's/^/wrong=/'")
+        .await;
+    said.split("wrong=")
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .last()
+        .unwrap_or_else(|| panic!("the kernel's log is not counted: {said}"))
+}
+
+/// The machine restarts itself, and what it did since the safe step is lost: it
+/// has not restarted, and runs on from before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_machine_that_ended_in_a_step_that_is_lost_goes_back_and_runs_on() {
+    let mut tried = Try::boot().await;
+    tried.vmm.heal(LONG).await.expect("healing is turned on");
+    tried.vmm.console.runs("echo stands >/tmp/stands").await;
+    let before = tried.vmm.healing().await.steps_safe;
+    let healing = tried
+        .vmm
+        .healing_until("a step is safe", |healing| healing.steps_safe > before + 1)
+        .await;
+    let from = tried.vmm.console.seen().len();
+    tried.vmm.console.type_line("reboot -f").await;
+    // Its last step, taken as it ends.
+    let waiting = Waiting::at("hold_heal_safe_read");
+    waiting.reached().await;
+    tried.hit_last("frozen");
+    drop(waiting);
+    tried
+        .vmm
+        .healing_until("steps are taken again", |now| {
+            now.stepped_back > healing.stepped_back && now.steps_safe > healing.steps_safe
+        })
+        .await;
+    let said = tried.vmm.console.runs("cat /tmp/stands").await;
+    assert!(said.contains("stands"), "{said}");
+    assert!(!tried.vmm.console.seen()[from..].contains("virtax-guest: up"));
+    // And restarts when it asks again.
+    let from = tried.vmm.console.seen().len();
+    tried.vmm.console.type_line("reboot -f").await;
     tried.vmm.console.wait_since("virtax-guest: up", from).await;
+    tried.end().await;
+}
+
+/// The storage server dies with writes of the step it was taking: they are of
+/// no safe step, and the machine goes back, its disks joined to the next one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_block_link_that_breaks_while_healing_steps_the_machine_back() {
+    let mut tried = Try::boot().await;
+    tried.vmm.heal(SHORT).await.expect("healing is turned on");
+    tried
+        .vmm
+        .console
+        .type_line("(i=0; while :; do i=$((i+1)); echo $i >/count; sync; done) &")
+        .await;
+    for round in 1..=3 {
+        let said = tried
+            .vmm
+            .console
+            .runs(&format!("echo before-{round} >/before-{round}; sync"))
+            .await;
+        assert!(!said.contains("rror"), "{said}");
+        let healing = tried.vmm.healing().await;
+        tried
+            .vmm
+            .healing_until("it is safe", |now| now.steps_safe > healing.steps_safe + 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(round * 70)).await;
+        tried.stored.restarts().await;
+        let back = tried
+            .vmm
+            .healing_until("it goes back", |now| {
+                now.stepped_back > healing.stepped_back && now.steps_safe > healing.steps_safe + 2
+            })
+            .await;
+        assert_eq!(back.state(), State::On, "{back:?}");
+        let word = format!("after-{round}-{}", std::process::id());
+        let said = tried
+            .vmm
+            .console
+            .runs(&format!(
+                "echo {word} >/after; sync; echo 3 >/proc/sys/vm/drop_caches; cat /before-{round} /after /count"
+            ))
+            .await;
+        assert!(
+            said.contains(&format!("\nbefore-{round}")) && said.contains(&format!("\n{word}")),
+            "{said}"
+        );
+        let started = Instant::now();
+        while !tried.stored.has(word.as_bytes()) {
+            assert!(started.elapsed() < common::PATIENCE, "{word} never lands");
+        }
+    }
+    let said = tried
+        .vmm
+        .console
+        .runs("dmesg | grep -ciE 'I/O error|corrupt|EXT4-fs error' | sed 's/^/wrong=/'")
+        .await;
+    assert!(said.contains("wrong=0"), "{said}");
+    tried.end().await;
+}
+
+/// A bus error sent to the vmm, or met outside the memory it heals, is as it is
+/// for one that heals nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_bus_error_that_is_not_ours_still_ends_the_vmm() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut ends = Vec::new();
+    for healed in [false, true] {
+        let mut tried = Try::boot().await;
+        if healed {
+            tried.vmm.heal(100).await.expect("healing is turned on");
+            // One it did heal is not taken for this one.
+            tried.hit("safe", 0);
+            tried
+                .vmm
+                .healing_until("a page is made again", |healing| healing.rebuilt > 0)
+                .await;
+        }
+        let mut sent = 0;
+        let ended = loop {
+            tried.vmm.signals(libc::SIGBUS);
+            sent += 1;
+            assert!(sent < 10, "the vmm takes any bus error");
+            if let Some(ended) = tried.vmm.exited(Duration::from_millis(500)).await {
+                break ended;
+            }
+        };
+        ends.push((sent, ended.signal()));
+        tried.end().await;
+    }
+    println!("\nvirtax-try: bus errors sent, and how it ended: {ends:?}");
+    assert_eq!(ends[0].1, Some(libc::SIGBUS));
+    assert_eq!(ends[0], ends[1]);
+}
+
+/// Killed at any point of its steps, a vmm leaves a region another one runs a
+/// machine on, over disks that have what was let out and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn the_vmm_killed_while_healing_leaves_a_region_the_worker_can_use() {
+    let mut tried = Try::boot().await;
+    for round in 0..6u64 {
+        tried.vmm.heal(50).await.expect("healing is turned on");
+        let word = format!("safe-{round}");
+        tried
+            .vmm
+            .console
+            .runs(&format!("echo {word} >/{word}; sync"))
+            .await;
+        let steps = tried.vmm.healing().await.steps_safe;
+        tried
+            .vmm
+            .healing_until("it is safe", |healing| healing.steps_safe > steps + 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(round * 9)).await;
+        // One time in two as it goes back.
+        if round % 2 == 1 {
+            tried.hits_what_is_written(0).await;
+        }
+        tried.killed_and_boots_again().await;
+        let said = tried.vmm.console.runs(&format!("cat /{word}")).await;
+        assert!(said.contains(&format!("\n{word}")), "{said}");
+    }
     tried.end().await;
 }
 

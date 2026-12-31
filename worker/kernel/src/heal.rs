@@ -1,5 +1,6 @@
 use std::ffi::c_int;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 use crate::abi::{self, Plain};
@@ -190,16 +191,54 @@ impl Memory {
     }
 }
 
+/// What [`heal_now_at_a_signal`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealedAtASignal {
+    pub answer: HealAnswer,
+    /// How many lost frames of the memory were found since healing was turned
+    /// on, whoever came upon them.
+    pub found: u64,
+}
+
+/// As [`Memory::heal_now`], of the memory whose file is `memory`, for the
+/// handler of a signal: two calls of the kernel's, which allocate nothing here
+/// and take no lock of this process. None if the memory does not heal, or the
+/// kernel does not answer.
+pub fn heal_now_at_a_signal(memory: BorrowedFd<'_>) -> Option<HealedAtASignal> {
+    let mut asked = MaybeUninit::<abi::Heal>::zeroed();
+    let mut counts = MaybeUninit::<abi::HealCounts>::zeroed();
+    // SAFETY: both structs are Plain, valid when all zeroes, are what the two
+    // ioctls take, and live through the calls.
+    let (asked, counts) = unsafe {
+        abi::heal_now(memory.as_raw_fd(), asked.as_mut_ptr()).ok()?;
+        abi::heal_counts(memory.as_raw_fd(), counts.as_mut_ptr()).ok()?;
+        (asked.assume_init(), counts.assume_init())
+    };
+    if asked.failure != abi::NONE {
+        return None;
+    }
+    Some(HealedAtASignal {
+        answer: HealAnswer::decode(asked.answer).ok()?,
+        found: counts.hits_found,
+    })
+}
+
+impl HealAnswer {
+    fn decode(encoded: u32) -> io::Result<Self> {
+        Ok(match encoded {
+            abi::HEAL_DONE => Self::Done,
+            abi::HEAL_BACK => Self::Back,
+            abi::HEAL_STOPPED => Self::Stopped,
+            abi::HEAL_CALLED_OFF => Self::CalledOff,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        })
+    }
+}
+
 impl Healed {
     fn decode(encoded: &abi::Heal) -> io::Result<Self> {
         Ok(Self {
-            answer: match encoded.answer {
-                abi::HEAL_DONE => HealAnswer::Done,
-                abi::HEAL_BACK => HealAnswer::Back,
-                abi::HEAL_STOPPED => HealAnswer::Stopped,
-                abi::HEAL_CALLED_OFF => HealAnswer::CalledOff,
-                _ => return Err(io::ErrorKind::InvalidData.into()),
-            },
+            answer: HealAnswer::decode(encoded.answer)?,
             step: encoded.step,
             pages: encoded.pages,
             next: encoded.next,

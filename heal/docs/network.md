@@ -88,8 +88,9 @@ second device to bring a tap's incoming packets to it. That was not used:
 - Moving or saving a machine with frames pending: they are in this vmm's memory and in no
   state. They must be sent or abandoned before.
 - Memory of the vmm's that goes bad under a pending frame is noticed only by its sum, as it
-  is sent. A page of the machine's that cannot be read is not handled yet: every read of a
-  frame is in one function, `copied`, which can fail.
+  is sent. A page of the machine's that is lost as a frame is read from it (`copied`) is dealt
+  with as [any other](steps.md#a-lost-page-that-is-touched): the frame is of a step the
+  machine goes back on, and is forgotten.
 - Who decides that a step stands, and when to cut one, is not here.
 
 ## Trying it

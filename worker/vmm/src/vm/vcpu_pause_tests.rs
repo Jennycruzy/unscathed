@@ -112,3 +112,40 @@ fn a_paused_machine_s_processors_are_not_woken_by_a_throttle() {
         "not woken by the throttle while paused"
     );
 }
+
+/// One that ended, of a machine that may go back to before it did, waits for
+/// that as one that is parked, and the pause says it ended. It runs again only
+/// if the machine is set back, and not at a resume.
+#[test]
+fn a_processor_that_ended_runs_again_only_once_the_machine_is_set_back() {
+    let gate = Arc::new(Gate::new(Wanted::Run, vec![true]));
+    gate.may_go_back(true);
+    let ends = gate.clone();
+    let (told, back) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        while ends.went_back() {
+            let _ = told.send(());
+        }
+    });
+    let processors = processors(&gate, vec![thread]);
+    for _ in 0..3 {
+        assert_eq!(
+            paused_within(&processors, Duration::from_secs(5)),
+            Some(Paused::Ended)
+        );
+        assert!(processors.held(), "it is held as one that did not end");
+        processors.resume();
+        assert!(back.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(
+            paused_within(&processors, Duration::from_secs(5)),
+            Some(Paused::Ended)
+        );
+        processors.run_from_before();
+        back.recv_timeout(Duration::from_secs(5))
+            .expect("it runs again");
+    }
+    // Healed no more, it ends as any does.
+    processors.may_go_back(false);
+    back.recv_timeout(Duration::from_secs(5))
+        .expect_err("its thread ends");
+}

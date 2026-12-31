@@ -20,7 +20,7 @@ use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
-use crate::vm::heal::{self, Healable};
+use crate::vm::heal::{self, End, Healable};
 use crate::vm::{
     Backing, Beginning, Ending, NotRestored, Prepared, Room, Setup, Shape, Unresizable, Vm,
 };
@@ -171,6 +171,8 @@ fn stopped_by(held: &mut Held, ending: Ending) {
             held.why_ended = Some(reason);
             held.faulted = true;
         }
+        // Told of a machine that runs on: none ends by it.
+        Ending::WentBack => return,
     }
     held.phase = Phase::Stopped;
 }
@@ -342,6 +344,8 @@ fn healing_answer(stands: Option<heal::Stands>) -> proto::HealingAnswer {
         pending_frames: stands.pending_frames,
         frames_not_sent: stands.frames_not_sent,
         ring_waits: stands.ring_waits,
+        back_us_last: stands.back_us_last,
+        back_us_max: stands.back_us_max,
         interval_ms: u64::try_from(stands.interval.as_millis()).unwrap_or(u64::MAX),
         ..Default::default()
     };
@@ -1046,8 +1050,18 @@ impl Shared {
         });
         let shared = self.clone();
         runtime.spawn(async move {
-            if let Some(ending) = ended.recv().await {
-                let _ = tokio::task::spawn_blocking(move || shared.end(run, ending)).await;
+            let mut backs = 0;
+            while let Some(ending) = ended.recv().await {
+                if ending == Ending::WentBack {
+                    backs += 1;
+                    continue;
+                }
+                let shared = shared.clone();
+                let over =
+                    tokio::task::spawn_blocking(move || shared.end(run, ending, backs)).await;
+                if !matches!(over, Ok(false)) {
+                    return;
+                }
             }
         });
     }
@@ -1067,15 +1081,19 @@ impl Shared {
     /// Takes back the machine of `run`, which ended itself. Its disks are let
     /// go, which waits on the storage server, without holding what this vmm
     /// holds: an order that looks at it meanwhile waits for nothing else.
-    fn end(self: &Arc<Self>, run: u64, mut ending: Ending) {
+    ///
+    /// Whether it is over: a healed machine that lost what it did last is set
+    /// back to before it ended, and runs on. `backs` is how often it was when it
+    /// said this.
+    fn end(self: &Arc<Self>, run: u64, mut ending: Ending, backs: u64) -> bool {
         tracing::debug!(run, ?ending, "the machine ended");
         let vm = {
             let mut holding = lock(&self.holding);
             let Holding::Busy(held) = &mut *holding else {
-                return;
+                return true;
             };
             if held.run != run {
-                return;
+                return true;
             }
             let vm = held.vm.take();
             held.ending = vm.is_some();
@@ -1083,8 +1101,27 @@ impl Shared {
             vm
         };
         let Some(vm) = vm else {
-            return;
+            return true;
         };
+        // What a healed machine did last is let out before its disks are let
+        // go: a machine that restarts reads it again. One whose last step is
+        // not safe ends as if it crashed, if it cannot go back.
+        match vm.ends(!matches!(ending, Ending::Crash(_)), backs) {
+            End::RunsOn => {
+                tracing::info!(run, ?ending, "the machine went back to before it ended");
+                let mut holding = lock(&self.holding);
+                if let Holding::Busy(held) = &mut *holding {
+                    held.vm = Some(vm);
+                    held.ending = false;
+                    held.leaving = None;
+                }
+                drop(holding);
+                self.ended.notify_all();
+                return false;
+            }
+            End::Over(Some(why)) => ending = Ending::Crash(why),
+            End::Over(None) => {}
+        }
         // A machine that powered itself off goes for good; one that restarts
         // itself boots again over the same memory, so its disks' storage
         // servers are waited for to let go of it first (a stop given
@@ -1093,23 +1130,17 @@ impl Shared {
         if !matches!(ending, Ending::Reset) {
             vm.going();
         }
-        // What a healed machine did last is let out before its disks are let
-        // go: a machine that restarts reads it again. One whose last step is
-        // not safe ends as if it crashed.
-        if let Some(why) = vm.over(!matches!(ending, Ending::Crash(_))) {
-            ending = Ending::Crash(why);
-        }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
             self.ended.notify_all();
-            return;
+            return true;
         };
         held.ending = false;
         held.leaving = None;
         if held.run != run || held.vm.is_some() {
             self.ended.notify_all();
-            return;
+            return true;
         }
         match ending {
             // A stop given while it waited: the machine stays stopped, as
@@ -1144,6 +1175,7 @@ impl Shared {
         }
         self.publish(&holding);
         self.ended.notify_all();
+        true
     }
 
     /// Drops what `end` took of the machine of `run` (its devices, which let

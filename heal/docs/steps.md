@@ -64,10 +64,10 @@ starts again is not healed until it is told to be.
 | Order | |
 |---|---|
 | Save, Resize, Plug, Unplug | refused: `the machine's memory is being healed: turn healing off first` |
-| Pause | waits for the step under way to be let out, at most 10 s, and then no step is taken. A lost page is healed still. Nothing but Resume lets the processor run |
+| Pause | waits for the step under way to be let out, or the machine to be back, at most 10 s, and then no step is taken. A lost page is healed still. Nothing but Resume lets the processor run |
 | Resume | the steps go on |
 | Throttle | as ever |
-| Stop, and a machine that ends or restarts by itself | one last step is made safe and let out first, so that what the machine was told is on its disk is there |
+| Stop, and a machine that ends or restarts by itself | one last step is made safe and let out first, so that what the machine was told is on its disk is there. If that step is lost: [below](#a-machine-that-is-paused-or-that-ends) |
 
 The host is given back none of the memory the machine says is free: the module keeps it
 ([healing.md](healing.md)), and the balloon takes that for an answer.
@@ -81,9 +81,9 @@ the machine then.
 | What | What becomes of the machine |
 |---|---|
 | A page of a safe step is lost | it is made again; the machine does not notice |
-| A page written since the last safe step is lost | it stops |
+| A page written since the last safe step is lost | it goes back to that step and runs on |
+| The storage server went away with writes pending, or the link of a disk broke | it goes back, once the disk is joined again |
 | Two pages of one group, or a page and its parity, are lost at once | it stops |
-| The storage server went away with writes pending, or the link of a disk broke | it stops |
 | The storage server went away in a commit | it stops |
 | The storage server does not answer, or has no room | it is asked again until it answers; the machine runs on, and its next step waits |
 
@@ -91,15 +91,84 @@ A machine that stops for this has ended by itself with a fault, and says why (`w
 What it did since its last safe step is not let out: its frames are forgotten and its writes
 abandoned.
 
-The second and the fourth row are losses a machine could be set back from
-([step-back.md](step-back.md)), and that is not done yet. `Steps::go_back` is the one place
-that is to do it. Until then it answers why the machine stops, and no machine runs on from
-memory that was lost.
+It stops too where it would go back and cannot: before its first step is safe, when a device
+cannot be quieted or a disk has requests in flight that nothing answers, when the module has
+no room for 5 seconds to take the memory back in, or when its state cannot be set.
 
-A lost page the processor comes upon first is healed in the fault, by the module. Only a
-page that cannot be made again answers the processor with a bus error, and the vmm has no
-handler of that signal yet: a machine that touches such a page before the thread has
-stopped it takes the vmm's process with it. Nothing of its step goes out then either.
+## Going back
+
+What did not become safe never was (`Steps::go_back`). It is a turn of its own, as a step
+is, and goes so from wherever in a step the machine was:
+
+| | What | |
+|---|---|---|
+| 1 | The processor is parked | `Vm::park` |
+| 2 | Every device is quieted | `Root::quiesce` |
+| 3 | What the safe step did is let out, if it was not all: its writes, then its frames | `Commit`, `Pending::send` |
+| 4 | The writes since are abandoned, then the frames | `Abandon`, `Pending::abandon` |
+| 5 | The memory goes back | `HEAL_BACK` |
+| 6 | The state read at the safe step is set | `Vm::set_in_place` ([step-back.md](step-back.md)) |
+| 7 | The devices start, each disk joined to its storage server again if its link broke | |
+| 8 | The processor runs, then the disks go on | |
+
+Why the order matters:
+
+- Output is abandoned before the memory goes back (4 before 5). The storage server answers
+  what it took before it forgets it, into the memory as it is; after, that would write
+  answers into a machine that never asked.
+- The memory goes back before the state is set (5 before 6): the state is of that memory,
+  and a device reads its rings there as it starts.
+- Nothing of the machine runs before 8.
+
+A step that was being made safe is lost with the one after it. The machine's next step has
+the number of the first one lost, for the module, the disks and the nets alike. The state of
+the safe step is kept until the next is safe, so that a machine hit again goes back to the
+same one. What is lost while it goes back has it go back again, from 1.
+
+To the machine, the time since the safe step has passed, with the time the go-back took: no
+clock it reads goes back, and a sleep that was to end meanwhile ends late. What was typed on
+its console since is gone, and what it wrote there stays written.
+
+### A machine that is paused, or that ends
+
+- An order's pause waits for a go-back as it does for a step. A machine that an order has
+  paused is not run by going back: it goes back once it is resumed.
+- Turning healing off takes one last step. If that is lost, the machine goes back, and
+  another last step is taken.
+- A machine that says it ended may have read what was lost, and it may have ended in a step
+  that is not safe. The module is asked first, then the last step is taken as it meant to
+  end; if either finds something lost, the machine goes back to before it ended and runs on.
+  It will end again if it meant to. A processor's thread waits for this instead of ending
+  with the machine, and what the machine said of its end before it went back
+  counts for nothing (`Ending::WentBack`).
+- A machine that is told to stop is not taken back, for it would have to run to come to its
+  end again. If its last step is lost its disks have what they had at the safe step, as if
+  its power had been cut then, and it ends with a fault that says so.
+
+## A lost page that is touched
+
+The module heals what it can in the fault, whoever touches the page. What cannot be made
+again answers with `SIGBUS`, on the thread that touched it: a processor's, which KVM
+signals, or one of the vmm's own that reads the machine's memory. The kernel's own reads for
+the vmm fail with `EFAULT` or `EHWPOISON`.
+
+While a machine is healed the vmm has a handler of that signal
+(`worker/vmm/src/vm/lost.rs`). It has the module heal what is lost, and:
+
+- if the machine must go back or stop, holds the processor and wakes the thread of the steps.
+  The page that was touched is by then the safe step's, so the thread goes on and is waited
+  for as ever;
+- if the machine is lost for good, lays a page of zeros where the lost one was, so that the
+  thread that touched it comes to its end. Nothing it reads there goes out;
+- if nothing was found lost that this thread did not know of, or a process sent the signal,
+  puts back what was done on `SIGBUS` before and has the signal come again. So a bus error of
+  anything else ends the vmm as it does one that heals nothing.
+
+The handler is there from before healing is turned on until it is off. It calls the kernel
+and writes atomics, and allocates nothing and takes no lock.
+
+The storage server reads the machine's memory from a process of its own, and has no such
+handler.
 
 ## What it costs
 
@@ -154,5 +223,9 @@ that kernel's headers. The tests (`worker/vmm/tests/heal.rs`) give a vmm its ord
 socket; the machine's memory is the module's, its disks a storage server's in a process of its
 own, and it runs `worker/vmm/try/unbroken.c`, which knows what its work must come to.
 
-The order of a step, and that each failure of one ends as told above, is held by
+The pages in these tests are not lost as memory loses them. A hook of the module's writes
+over a page's bytes and marks its frame as a machine check would have it marked; the trap
+itself is not there.
+
+The order of a step and of a go-back, and that each failure ends as told above, is held by
 `worker/vmm/src/vm/heal_tests.rs` with nothing but the step's parts named.

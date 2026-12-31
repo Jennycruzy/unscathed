@@ -23,7 +23,7 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::bus::lock;
 use super::virtio::net_pending::Pending;
-use super::{Ending, Vm, memory, saved, vcpu};
+use super::{Ending, Vm, lost, memory, saved, vcpu};
 use crate::storage::{Storage, Undone};
 
 /// How long a step is unless the order says otherwise.
@@ -42,6 +42,9 @@ const ASK_FIRST: Duration = Duration::from_millis(5);
 const ASK_MOST: Duration = Duration::from_secs(1);
 /// How long the storage server is asked again once the machine is ending.
 const ASK_AT_END: Duration = Duration::from_secs(5);
+/// How long the module is asked again to take the memory back while the host
+/// has no memory for it.
+const ROOM_WITHIN: Duration = Duration::from_secs(5);
 /// The queues of a net of one pair: it, and the control queue.
 const ONE_PAIR: usize = 3;
 /// How long an order that pauses the machine waits for the step under way.
@@ -91,6 +94,20 @@ trait Parts {
     fn commit(&self, step: u64) -> Result<(), Halt>;
     fn send(&self, step: u64) -> Result<(), Halt>;
     fn patrol(&self) -> Result<(), Halt>;
+    /// Quiets every device of the parked machine: none touches its memory from
+    /// here on, nor has a frame of it in its hands.
+    fn quiet(&self) -> Result<(), Halt>;
+    /// Forgets all output since `safe`, which the machine goes back to.
+    fn forget(&self, safe: u64) -> Result<(), Halt>;
+    /// Takes the machine's memory back to what it was at `safe`.
+    fn back(&self, safe: u64) -> Result<(), Halt>;
+    /// Sets the machine but its memory back to `state`.
+    fn set_back(&self, state: &Self::State) -> Result<(), Halt>;
+    /// Starts the devices of a machine set back, each disk joined to its
+    /// storage server.
+    fn start(&self) -> Result<(), Halt>;
+    /// Lets the processors of a machine set back run, one that ended since too.
+    fn run_from_before(&self);
     /// Turns the module's healing off, and lets the output straight out again:
     /// only once nothing is pending.
     fn turn_off(&self) -> Result<(), Halt>;
@@ -109,6 +126,8 @@ struct Steps<P: Parts> {
     kept: VecDeque<(u64, P::State)>,
     /// The last safe step.
     safe: u64,
+    /// How often the machine went back.
+    backs: u64,
 }
 
 /// Whether the machine runs on once its step is frozen.
@@ -126,6 +145,7 @@ impl<P: Parts> Steps<P> {
             counted,
             kept: VecDeque::new(),
             safe: 0,
+            backs: 0,
         }
     }
 
@@ -186,33 +206,121 @@ impl<P: Parts> Steps<P> {
         self.parts.turn_off()
     }
 
+    /// Ends the steps as `over` says; false if the machine that said it ended
+    /// said so before it went back, and runs on.
+    fn over(&mut self, over: Over) -> Result<bool, Halt> {
+        let whole = match over {
+            Over::Off | Over::Machine { whole: true } => true,
+            Over::Machine { whole: false } => false,
+            Over::Itself { backs, .. } if backs != self.backs => return Ok(false),
+            Over::Itself { whole, .. } => {
+                // It may have crashed for what was lost under it.
+                self.parts.look()?;
+                whole
+            }
+        };
+        if !whole {
+            let _parked = self.parts.park();
+            self.parts.abandon(self.safe);
+            return Ok(true);
+        }
+        self.end()?;
+        if over == Over::Off {
+            self.parts.run();
+            self.parts.go()?;
+        }
+        Ok(true)
+    }
+
     /// The steps cannot go on: the machine is held where it is, so that
-    /// nothing runs on from what was lost, and goes back or stops.
+    /// nothing runs on from what was lost, and stops.
     fn halted(&mut self, halt: Halt) -> String {
         let _parked = self.parts.park();
         let reason = match halt {
             Halt::Refused(reason) | Halt::Stop(reason) => reason,
-            Halt::Back(why) => self.go_back(&why),
+            Halt::Back(why) => format!(
+                "{why}, and the machine is not taken back to {}",
+                match self.safe {
+                    0 => String::from("a safe step: it has none yet"),
+                    safe => format!("step {safe}, its last safe one: what it did since is lost"),
+                }
+            ),
         };
         self.parts.abandon(self.safe);
         self.parts.stop(reason.clone());
         reason
     }
 
-    /// The one place a machine is to go back to its safe step from: parked, it
-    /// needs every device quiet, its output since [`Steps::safe`] abandoned,
-    /// its memory taken back by `Memory::heal_back`, and the state kept of that
-    /// step set by [`Vm::set_in_place`], before it runs again. Until that is
-    /// here no machine runs on from a step that was lost: this answers why it
-    /// stops.
-    fn go_back(&mut self, why: &str) -> String {
-        let safe = self.safe;
-        match self.kept.iter().any(|(step, _)| *step == safe) {
-            true => format!(
-                "{why}: the machine would have to go back to step {safe}, its last safe one, which this vmm cannot do yet"
-            ),
-            false => format!("{why}, and the state the machine had at step {safe} is not kept"),
+    /// Goes on from `halt`: a machine that is to go back does, again and again
+    /// if what it goes back on is lost meanwhile, and any other stops, as one
+    /// does that is ending or whose safe state there is none of. Why it
+    /// stopped, if it did.
+    fn recover(&mut self, mut halt: Halt, shared: &Shared) -> Result<(), String> {
+        let mut wait = ASK_FIRST;
+        loop {
+            tracing::debug!(
+                ?halt,
+                safe = self.safe,
+                "the steps do not go on as they were"
+            );
+            let Halt::Back(why) = &halt else {
+                return Err(self.halted(halt));
+            };
+            if self.safe == 0 || shared.is_ending() {
+                return Err(self.halted(halt));
+            }
+            let why = why.clone();
+            match self.go_back(&why) {
+                Ok(()) => return Ok(()),
+                Err(again @ Halt::Back(_)) => {
+                    shared.ask_again_after(wait);
+                    wait = (wait * 2).min(ASK_MOST);
+                    halt = again;
+                }
+                Err(other) => halt = other,
+            }
         }
+    }
+
+    /// Takes the machine back to its last safe step, from wherever in a step it
+    /// is, and lets it run on from there.
+    ///
+    /// What that step did is let out first, if it was not all: it is what the
+    /// machine did. All output since is forgotten before the memory goes back:
+    /// the storage server answers what it took into the memory as it is before
+    /// it forgets it, and an answer that came later would be of a request the
+    /// machine never made. The state goes on top of the memory it was read
+    /// with. Only then does anything of the machine run.
+    ///
+    /// Done again, it is as done once: the state of the safe step is kept until
+    /// the next one is safe.
+    fn go_back(&mut self, why: &str) -> Result<(), Halt> {
+        let (began, safe) = (Instant::now(), self.safe);
+        let _parked = self.parts.park();
+        self.parts.quiet()?;
+        self.parts.commit(safe)?;
+        self.parts.send(safe)?;
+        self.parts.forget(safe)?;
+        self.parts.back(safe)?;
+        // That of the step that was being made safe is of a time that never was.
+        self.kept.retain(|(step, _)| *step == safe);
+        let Some((_, state)) = self.kept.front() else {
+            return Err(Halt::Stop(format!(
+                "{why}, and the state the machine had at step {safe} is not kept"
+            )));
+        };
+        self.parts.set_back(state)?;
+        self.parts.start()?;
+        self.parts.run_from_before();
+        self.backs += 1;
+        self.counted.back(began.elapsed());
+        tracing::warn!(
+            %why,
+            safe,
+            back_us = self.counted.back_us_last.load(Ordering::Relaxed),
+            "the machine went back to its last safe step"
+        );
+        self.parts.go()
     }
 }
 
@@ -222,6 +330,8 @@ struct Counted {
     pause_us_last: AtomicU64,
     pause_us_max: AtomicU64,
     safe_us_last: AtomicU64,
+    back_us_last: AtomicU64,
+    back_us_max: AtomicU64,
     /// What was pending of each disk at its last cut, in bytes, and how often
     /// its rings were left alone for want of room.
     disks: Mutex<BTreeMap<VolumeName, (u64, u64)>>,
@@ -239,6 +349,11 @@ impl Counted {
 
     fn safe(&self, took: Duration) {
         self.safe_us_last.store(micros(took), Ordering::Relaxed);
+    }
+
+    fn back(&self, took: Duration) {
+        self.back_us_last.store(micros(took), Ordering::Relaxed);
+        self.back_us_max.fetch_max(micros(took), Ordering::Relaxed);
     }
 }
 
@@ -258,9 +373,13 @@ enum Stage {
 enum Over {
     /// Healing is turned off; the machine runs on.
     Off,
-    /// The machine is over. `whole` says that it ended as it meant to or was
-    /// told to, so that what it did last still counts.
+    /// The machine is ended by who has it. `whole` says that what it did last
+    /// still counts.
     Machine { whole: bool },
+    /// The machine says that it ended, having gone back `backs` times by then:
+    /// `whole` if as it meant to, and not by a fault. If that was since a step
+    /// that is lost, it goes back instead, and runs on.
+    Itself { whole: bool, backs: u64 },
 }
 
 #[derive(Debug)]
@@ -268,7 +387,7 @@ struct Turn {
     /// An order has the machine paused: no step is taken, and nothing here
     /// lets its processors run.
     paused: bool,
-    /// A step is being taken: no order pauses the machine meanwhile.
+    /// A step is being taken, or the machine goes back: no order pauses the machine meanwhile.
     under_way: bool,
     over: Option<Over>,
     stage: Stage,
@@ -277,8 +396,11 @@ struct Turn {
 /// What the thread of the steps does next.
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
-    /// The module found something, or an order changed what is wanted.
+    /// The module found something, or an order changed what is wanted. The
+    /// machine may go back for it.
     Look,
+    /// As [`Next::Look`], of a machine that an order has paused.
+    Glance,
     Step,
     Over(Over),
 }
@@ -359,14 +481,14 @@ impl Shared {
     }
 
     /// What is to be done next, waiting for it: a step once `due` has come,
-    /// never with `due` none. A step, and the end, is under way from here
-    /// until [`Self::done`].
+    /// never with `due` none. All but a glance is under way from here until
+    /// [`Self::done`].
     fn next(&self, due: Option<Instant>) -> Next {
         loop {
             {
                 let mut turn = lock(&self.turn);
                 match turn.over {
-                    Some(over @ Over::Machine { .. }) => {
+                    Some(over @ (Over::Machine { .. } | Over::Itself { .. })) => {
                         turn.under_way = true;
                         return Next::Over(over);
                     }
@@ -394,6 +516,11 @@ impl Shared {
                 _ => -1,
             };
             if self.woken(within) {
+                let mut turn = lock(&self.turn);
+                if turn.paused {
+                    return Next::Glance;
+                }
+                turn.under_way = true;
                 return Next::Look;
             }
         }
@@ -423,6 +550,32 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// The machine went back: if it had ended, it has not.
+    fn went_back(&self) {
+        let mut turn = lock(&self.turn);
+        if matches!(turn.over, Some(Over::Itself { .. })) {
+            turn.over = None;
+        }
+    }
+
+    /// The machine that said it ended runs on.
+    fn runs_on(&self) {
+        self.went_back();
+        self.done();
+    }
+
+    /// Whether the machine is ending and does not go back any more: who has it
+    /// ends it, or it ended itself and an order had it paused, which going back
+    /// would let run.
+    fn is_ending(&self) -> bool {
+        let turn = lock(&self.turn);
+        match turn.over {
+            Some(Over::Machine { .. }) => true,
+            Some(Over::Itself { .. }) => turn.paused,
+            Some(Over::Off) | None => false,
+        }
+    }
+
     fn stage(&self) -> Stage {
         lock(&self.turn).stage.clone()
     }
@@ -438,7 +591,8 @@ impl Shared {
     /// Waits up to `within` before something is asked for again: false once
     /// the machine is ending, which nothing holds up for long.
     fn ask_again_after(&self, within: Duration) -> bool {
-        let ending = |turn: &Turn| matches!(turn.over, Some(Over::Machine { .. }));
+        let ending =
+            |turn: &Turn| matches!(turn.over, Some(Over::Machine { .. } | Over::Itself { .. }));
         if ending(&lock(&self.turn)) {
             std::thread::sleep(within);
             return false;
@@ -458,11 +612,13 @@ fn serve<P: Parts>(steps: &mut Steps<P>, shared: &Shared) {
             shared.set_stage(Stage::Off(Some(reason)));
             return;
         }
-        Err(halt) => {
-            let reason = steps.halted(halt);
-            shared.set_stage(Stage::Stopped(reason));
-            return;
-        }
+        Err(halt) => match steps.recover(halt, shared) {
+            Ok(()) => vcpu::Paused::Whole,
+            Err(reason) => {
+                shared.set_stage(Stage::Stopped(reason));
+                return;
+            }
+        },
     };
     tracing::info!(
         interval_ms = shared.interval.as_millis(),
@@ -475,43 +631,41 @@ fn serve<P: Parts>(steps: &mut Steps<P>, shared: &Shared) {
         // order, and with it its last step.
         let wanted = (parked == vcpu::Paused::Whole).then_some(due);
         let done = match shared.next(wanted) {
+            Next::Glance => match steps.parts.look() {
+                // The machine stands still for an order. It goes back once that
+                // lets it run: the resume has the thread look again.
+                Err(Halt::Back(_)) | Ok(()) => continue,
+                Err(halt) => Err(halt),
+            },
             Next::Look => steps.parts.look(),
             Next::Step => {
                 due = Instant::now() + shared.interval;
-                let taken = steps.take(Then::Runs).map(|how| parked = how);
-                if taken.is_ok() {
-                    shared.done();
-                }
-                taken
+                steps.take(Then::Runs).map(|how| parked = how)
             }
-            Next::Over(Over::Machine { whole: false }) => {
-                let _parked = steps.parts.park();
-                steps.parts.abandon(steps.safe);
-                shared.set_stage(Stage::Off(None));
-                return;
-            }
-            Next::Over(over) => match steps.end() {
-                Ok(()) => {
-                    if over == Over::Off {
-                        steps.parts.run();
-                        if let Err(halt) = steps.parts.go() {
-                            let reason = steps.halted(halt);
-                            shared.set_stage(Stage::Stopped(reason));
-                            return;
-                        }
-                    }
+            Next::Over(over) => match steps.over(over) {
+                Ok(true) => {
                     tracing::info!(steps = steps.safe, "the machine's memory is healed no more");
                     shared.set_stage(Stage::Off(None));
                     return;
+                }
+                Ok(false) => {
+                    shared.runs_on();
+                    continue;
                 }
                 Err(halt) => Err(halt),
             },
         };
         if let Err(halt) = done {
-            let reason = steps.halted(halt);
-            shared.set_stage(Stage::Stopped(reason));
-            return;
+            if let Err(reason) = steps.recover(halt, shared) {
+                shared.set_stage(Stage::Stopped(reason));
+                return;
+            }
+            // As it was at the safe step, it had not ended.
+            parked = vcpu::Paused::Whole;
+            due = Instant::now() + shared.interval;
+            shared.went_back();
         }
+        shared.done();
     }
 }
 
@@ -581,6 +735,9 @@ struct Whole {
     blocks: Vec<(BlockName, VolumeName)>,
     nets: Vec<virtax_machine::NetName>,
     patrolled: AtomicU64,
+    /// There from before healing is on until it is off again, or the machine is
+    /// no more.
+    watch: Arc<Mutex<Option<lost::Watch>>>,
 }
 
 impl Whole {
@@ -601,6 +758,14 @@ impl Whole {
             Ok(Err(refused)) => Err(Halt::Stop(format!("{what} is refused: {refused}"))),
             Err(error) => Err(Halt::Stop(format!("{what} failed: {error}"))),
         }
+    }
+
+    /// Healing is off, and nothing was lost: a processor that ends, and a bus
+    /// error, are what they are of any machine.
+    fn unwatched(&self) {
+        self.vm.processors.may_go_back(false);
+        *lock(&self.watch) = None;
+        self.vm.processors.look_again();
     }
 
     /// Where the rings of `block` stand for the cut of `step`, told to the
@@ -635,8 +800,16 @@ impl Parts for Whole {
         // the disks' writes are not kept pending yet, so the storage server
         // knows of no step to stand still for.
         let parked = self.vm.park();
+        let watched =
+            self.shared.wake.try_clone().and_then(|wake| {
+                lost::Watch::over(self.memory.clone(), &self.vm.maker.guest, wake)
+            });
         let on = if parked == vcpu::Paused::Ended {
             Err(Halt::Refused(String::from("the machine is ending")))
+        } else if let Err(error) = &watched {
+            Err(Halt::Refused(format!(
+                "the vmm cannot be kept from ending by a lost page: {error}"
+            )))
         } else {
             let quiet = lock(&self.vm.root).quiesce();
             match quiet {
@@ -652,6 +825,10 @@ impl Parts for Whole {
                 },
             }
         };
+        if on.is_ok() {
+            *lock(&self.watch) = watched.ok();
+            self.vm.processors.may_go_back(true);
+        }
         lock(&self.vm.root).thaw();
         self.vm.unpark();
         on
@@ -673,6 +850,7 @@ impl Parts for Whole {
         if let Err(error) = self.memory.heal_off() {
             tracing::error!(%error, "healing that could not begin is not turned off");
         }
+        self.unwatched();
         Err(Halt::Refused(format!(
             "the parity of the machine's memory cannot be built: {why}"
         )))
@@ -696,6 +874,9 @@ impl Parts for Whole {
     }
 
     fn look(&self) -> Result<(), Halt> {
+        // Before the module is asked: what is found lost from here on holds the
+        // processors again.
+        lost::clear();
         let healed = self.module("healing the lost pages", self.memory.heal_now())?;
         if healed.found > 0 {
             tracing::warn!(
@@ -706,6 +887,7 @@ impl Parts for Whole {
                 "pages of the host's memory were lost; those of this machine's are healed"
             );
         }
+        self.vm.processors.look_again();
         Ok(())
     }
 
@@ -800,8 +982,91 @@ impl Parts for Whole {
         Ok(())
     }
 
+    fn quiet(&self) -> Result<(), Halt> {
+        lock(&self.vm.root).quiesce().map_err(|error| {
+            Halt::Stop(format!(
+                "a device of the machine cannot be quieted for it to go back: {error:#}"
+            ))
+        })
+    }
+
+    fn forget(&self, safe: u64) -> Result<(), Halt> {
+        for (_, volume) in &self.blocks {
+            asked_until_answered(&self.shared, || self.storage.abandon(volume, safe))?;
+        }
+        lock(&self.shared.nets).iter().try_for_each(|pending| {
+            pending.abandon(safe).map_err(|refused| {
+                Halt::Stop(format!("the frames of a net are not forgotten: {refused}"))
+            })
+        })
+    }
+
+    fn back(&self, safe: u64) -> Result<(), Halt> {
+        let began = Instant::now();
+        let went = loop {
+            // Refused for want of memory, it changed nothing.
+            match self.memory.heal_back(safe) {
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENOMEM)
+                        && began.elapsed() < ROOM_WITHIN =>
+                {
+                    std::thread::sleep(ASK_FIRST);
+                }
+                went => break went,
+            }
+        };
+        self.module("taking the memory back to its safe step", went)
+            .map(drop)
+    }
+
+    fn set_back(&self, state: &saved::State) -> Result<(), Halt> {
+        let steps = self
+            .vm
+            .set_in_place(state)
+            .map_err(|error| Halt::Stop(error.to_string()))?;
+        tracing::debug!(?steps, "the machine is set back");
+        Ok(())
+    }
+
+    fn start(&self) -> Result<(), Halt> {
+        let (began, mut wait) = (Instant::now(), ASK_FIRST);
+        loop {
+            self.vm.maker.joins.let_go();
+            let lost = {
+                let mut root = lock(&self.vm.root);
+                root.thaw();
+                root.repair_lost();
+                root.lost()
+            };
+            if lost.is_empty() {
+                return Ok(());
+            }
+            self.vm.maker.joins.hold();
+            let ending = !self.shared.ask_again_after(wait);
+            wait = (wait * 2).min(ASK_MOST);
+            if ending && began.elapsed() >= ASK_AT_END {
+                return Err(Halt::Stop(format!(
+                    "the machine ends as it goes back, out of reach of its disks: {}",
+                    lost.join(", ")
+                )));
+            }
+        }
+    }
+
+    fn run_from_before(&self) {
+        // What was found lost was of what the machine left. In the order of the
+        // channel, all it said until here is of that too.
+        lost::clear();
+        let _gone = self.vm.endings.send(Ending::WentBack);
+        self.vm.processors.run_from_before();
+        if let Some(refill) = &self.vm.refill {
+            refill.run();
+        }
+    }
+
     fn turn_off(&self) -> Result<(), Halt> {
         self.module("turning healing off", self.memory.heal_off())?;
+        self.unwatched();
         for (_, volume) in &self.blocks {
             asked_until_answered(&self.shared, || self.storage.pend_no_more(volume))?;
         }
@@ -817,6 +1082,10 @@ impl Parts for Whole {
     }
 
     fn abandon(&self, safe: u64) {
+        // The watch stays for as long as the machine is there: a thread of its
+        // devices may yet come upon what was lost.
+        lost::stopped();
+        self.vm.processors.may_go_back(false);
         for (_, volume) in &self.blocks {
             // The safe step is committed first: it is what the machine did, and
             // a stop may have come between its being safe and its commit.
@@ -912,6 +1181,8 @@ pub struct Stands {
     pub pause_us_last: u64,
     pub pause_us_max: u64,
     pub safe_us_last: u64,
+    pub back_us_last: u64,
+    pub back_us_max: u64,
     pub pending_write_bytes: u64,
     pub pending_frames: u64,
     pub frames_not_sent: u64,
@@ -948,6 +1219,17 @@ impl Healing {
 pub struct Healable {
     vm: Arc<Vm>,
     healing: Mutex<Option<Healing>>,
+    /// Let go after the machine, whose memory it watches over.
+    watch: Arc<Mutex<Option<lost::Watch>>>,
+}
+
+/// What became of a machine that said it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// It is over; why it did not end as it meant to, if it did not.
+    Over(Option<String>),
+    /// What it did last was lost: it went back to before it ended, and runs on.
+    RunsOn,
 }
 
 impl std::ops::Deref for Healable {
@@ -963,6 +1245,7 @@ impl From<Vm> for Healable {
         Self {
             vm: Arc::new(vm),
             healing: Mutex::new(None),
+            watch: Arc::default(),
         }
     }
 }
@@ -1012,7 +1295,10 @@ impl Healable {
                 .collect(),
             nets: machine.nets.iter().map(|net| net.name.clone()).collect(),
             patrolled: AtomicU64::new(0),
+            watch: self.watch.clone(),
         };
+        // That of a machine that stopped and is there still.
+        *lock(&self.watch) = None;
         let its = shared.clone();
         let thread = std::thread::Builder::new()
             .name("virtax-heal".into())
@@ -1076,6 +1362,8 @@ impl Healable {
             pause_us_last: counted.pause_us_last.load(Ordering::Relaxed),
             pause_us_max: counted.pause_us_max.load(Ordering::Relaxed),
             safe_us_last: counted.safe_us_last.load(Ordering::Relaxed),
+            back_us_last: counted.back_us_last.load(Ordering::Relaxed),
+            back_us_max: counted.back_us_max.load(Ordering::Relaxed),
             pending_write_bytes: disks.iter().map(|(bytes, _)| bytes).sum(),
             pending_frames: nets.iter().map(|net| net.frames as u64).sum(),
             frames_not_sent: nets.iter().map(|net| net.damaged + net.refused).sum(),
@@ -1109,6 +1397,27 @@ impl Healable {
             healing.shared.resume();
         }
         Ok(())
+    }
+
+    /// The machine says it ended, having told of `backs` times that it went
+    /// back: `whole` if as it meant to. What it did last is let out once it is
+    /// safe. If that is lost the machine goes back, and has not ended.
+    pub fn ends(&self, whole: bool, backs: u64) -> End {
+        let Some(shared) = lock(&self.healing)
+            .as_ref()
+            .map(|healing| healing.shared.clone())
+        else {
+            return End::Over(None);
+        };
+        shared.change(|turn| {
+            turn.over.get_or_insert(Over::Itself { whole, backs });
+        });
+        let goes_on = |turn: &Turn| matches!(turn.stage, Stage::Starting | Stage::On);
+        shared.wait_while(None, |turn| turn.over.is_some() && goes_on(turn));
+        if goes_on(&lock(&shared.turn)) {
+            return End::RunsOn;
+        }
+        End::Over(self.over(whole))
     }
 
     /// The machine is over: `whole` if it ended as it meant to, and what it

@@ -75,7 +75,11 @@ pub struct Stored {
     process: std::process::Child,
     pub directory: tempfile::TempDir,
     worker: tokio::task::JoinHandle<()>,
+    segments: Segments,
 }
+
+/// The segments of the pool the worker gave out, and to which layer.
+type Segments = Arc<Mutex<Vec<(Option<AnyLayer>, Segment)>>>;
 
 impl Drop for Stored {
     fn drop(&mut self) {
@@ -105,6 +109,20 @@ impl Stored {
             ),
         )
         .expect("the configuration is written");
+        let segments = Segments::default();
+        let (process, worker) = Self::serves(at, &segments).await;
+        Self {
+            process,
+            directory,
+            worker,
+            segments,
+        }
+    }
+
+    async fn serves(
+        at: &Path,
+        segments: &Segments,
+    ) -> (std::process::Child, tokio::task::JoinHandle<()>) {
         let process = std::process::Command::new(std::env::current_exe().expect("this program"))
             .args(["--ignored", "--exact", "common::helper_storage_server"])
             .env(SERVES, at)
@@ -117,12 +135,19 @@ impl Stored {
             assert!(started.elapsed() < PATIENCE, "the storage server listens");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let worker = tokio::spawn(answering(link));
-        Self {
-            process,
-            directory,
-            worker,
+        (process, tokio::spawn(answering(link, segments.clone())))
+    }
+
+    /// The storage server dies where it is, and another starts in its place.
+    pub async fn restarts(&mut self) {
+        self.worker.abort();
+        self.process.kill().expect("the storage server is killed");
+        self.process.wait().expect("the storage server ends");
+        let at = self.directory.path();
+        for socket in ["blocks.sock", "link.sock"] {
+            std::fs::remove_file(at.join(socket)).expect("its socket is left");
         }
+        (self.process, self.worker) = Self::serves(at, &self.segments).await;
     }
 
     /// Whether `bytes` are anywhere in what the storage server wrote: to its
@@ -171,7 +196,7 @@ impl Stored {
 
 /// Answers what the storage server at `link` asks of its worker: any volume is
 /// 256 MiB and written here, and its layers get the pool's segments in turn.
-async fn answering(link: PathBuf) {
+async fn answering(link: PathBuf, segments: Segments) {
     let mut client = StorageLinkClient::new(virtax_program::unix_channel(&link));
     let (send, receive) = mpsc::unbounded_channel();
     let mut said = client
@@ -179,7 +204,6 @@ async fn answering(link: PathBuf) {
         .await
         .expect("the storage server talks")
         .into_inner();
-    let mut held: Vec<(Option<AnyLayer>, Segment)> = Vec::new();
     while let Ok(Some(said)) = said.message().await {
         let Some(talk_answer::Said::Asked(Asked {
             question,
@@ -188,6 +212,7 @@ async fn answering(link: PathBuf) {
         else {
             continue;
         };
+        let mut held = segments.lock().expect("the lock is not poisoned");
         let to = match ask {
             asked::Ask::Volume(asked) => {
                 let live = format!("{}-live", asked.volume);
@@ -230,6 +255,7 @@ async fn answering(link: PathBuf) {
             }
             _ => answered::To::None(virtax_storage::PoolFull {}),
         };
+        drop(held);
         let _gone = send.send(TalkRequest {
             from_worker: Some(talk_request::FromWorker::Answered(
                 virtax_storage::Answered {
@@ -330,7 +356,7 @@ impl Console {
 pub struct Vmm {
     pub client: VmmClient<Channel>,
     pub console: Console,
-    _running: Running,
+    running: Running,
 }
 
 impl Vmm {
@@ -352,7 +378,7 @@ impl Vmm {
         Self {
             client,
             console,
-            _running: running,
+            running,
         }
     }
 
@@ -398,6 +424,27 @@ impl Vmm {
             }
             assert!(started.elapsed() < PATIENCE, "{what}: {healing:?}");
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Sends the vmm's process `signal`.
+    pub fn signals(&self, signal: libc::c_int) {
+        let id = self.running.id().expect("the vmm runs");
+        // SAFETY: kill takes two numbers.
+        let sent = unsafe { libc::kill(id.cast_signed(), signal) };
+        assert_eq!(sent, 0, "the vmm takes a signal");
+    }
+
+    /// How the vmm's process ended, if it did within `within`.
+    pub async fn exited(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let started = Instant::now();
+        loop {
+            match self.running.exited() {
+                None if started.elapsed() < within => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                exited => return exited,
+            }
         }
     }
 
@@ -459,7 +506,9 @@ impl Try {
     }
 
     pub async fn shaped(shape: Shape) -> Self {
-        virtax_program::logs();
+        // Once: a test may boot more than one machine.
+        static LOGS: std::sync::Once = std::sync::Once::new();
+        LOGS.call_once(virtax_program::logs);
         let stored = Stored::start().await;
         let directory = stored.directory.path().to_owned();
         let blocks = directory.join("blocks.sock");
@@ -548,16 +597,67 @@ impl Try {
     /// Has the module destroy the bytes of a page that is in `place`, the first
     /// there from `index` on, and answers which.
     pub fn hit(&self, place: &str, index: u64) -> u64 {
-        for page in index..MEMORY / 4096 {
+        self.hits(place, index..MEMORY / 4096)
+            .unwrap_or_else(|| panic!("no {place} page from {index} on"))
+    }
+
+    /// As [`Self::hit`], the last page there is at `place`. Of a step being made
+    /// safe, whose pages are gone through group by group from the first: one
+    /// that is not gone through yet when the first group is, unless the step
+    /// wrote in one group only. A page gone through already is in the parity
+    /// the step is made safe with, and is made again from it without a step
+    /// back.
+    pub fn hit_last(&self, place: &str) -> u64 {
+        self.hits(place, (0..MEMORY / 4096).rev())
+            .unwrap_or_else(|| panic!("no {place} page"))
+    }
+
+    /// As [`Self::hit`], of the pages `among`: none if none of them is there.
+    pub fn hits(&self, place: &str, among: impl IntoIterator<Item = u64>) -> Option<u64> {
+        for page in among {
             let asked = format!("{} 0 {place} {page}\n", self.memory);
             match std::fs::write(hook("heal_hit"), asked) {
-                Ok(()) => return page,
+                Ok(()) => return Some(page),
                 // No page of it lies there.
                 Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
                 Err(error) => panic!("the module's test hook: {error}"),
             }
         }
-        panic!("no {place} page from {index} on");
+        None
+    }
+
+    /// Has a page the machine wrote since its last step destroyed, the first
+    /// from `index` on or, with none there, from the first of all.
+    pub async fn hits_what_is_written(&self, index: u64) -> u64 {
+        let started = Instant::now();
+        loop {
+            let end = MEMORY / 4096;
+            if let Some(page) = self
+                .hits("own", index..end)
+                .or_else(|| self.hits("own", 0..index))
+            {
+                return page;
+            }
+            assert!(started.elapsed() < PATIENCE, "the machine writes nothing");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The vmm's process is killed where it is, and another one boots the
+    /// machine again over the same memory and disks.
+    pub async fn killed_and_boots_again(&mut self) {
+        self.vmm.signals(libc::SIGKILL);
+        let ended = self.vmm.exited(PATIENCE).await;
+        assert!(ended.is_some(), "a killed vmm ends");
+        self.vmm = Vmm::start(&self.stored.directory.path().join("blocks.sock")).await;
+        self.vmm
+            .boots(
+                1,
+                Some(&self.memory),
+                "rw",
+                &[("first", None), ("second", None)],
+            )
+            .await;
     }
 
     /// Has the module destroy the bytes of that very page, as `hook` does.
@@ -883,6 +983,12 @@ impl Numbered {
             }
         });
         Self { port, heard, stop }
+    }
+
+    /// What was heard otherwise than each number once, whole and in order.
+    pub fn wrong(&self) -> Vec<String> {
+        let heard = self.heard.lock().expect("the lock is not poisoned");
+        heard.wrong.iter().take(8).cloned().collect()
     }
 
     /// The last number heard, each having come once, whole and in order.

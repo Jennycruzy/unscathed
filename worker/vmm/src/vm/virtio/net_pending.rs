@@ -240,6 +240,7 @@ impl Pending {
         }
         frames.cuts.push_back(Cut { step, last });
         frames.cut = step;
+        tracing::debug!(step, last, "the frames of a step are cut");
         Ok(())
     }
 
@@ -287,6 +288,14 @@ impl Pending {
         frames.sent = step;
         frames.cuts.retain(|cut| cut.step > step);
         self.wake(&mut frames);
+        tracing::debug!(
+            step,
+            last,
+            damaged,
+            refused,
+            kept = frames.kept.len(),
+            "the frames of a step are sent"
+        );
         Ok(())
     }
 
@@ -328,7 +337,13 @@ impl Pending {
         frames.cuts.retain(|cut| cut.step <= after);
         frames.cut = after;
         self.wake(&mut frames);
-        tracing::info!(after, frames = gone.len(), "pending frames are forgotten");
+        tracing::info!(
+            after,
+            frames = gone.len(),
+            kept = frames.kept.len(),
+            last = frames.last,
+            "pending frames are forgotten"
+        );
         Ok(())
     }
 

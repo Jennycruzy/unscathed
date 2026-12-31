@@ -4,6 +4,7 @@ pub mod comeback;
 pub mod heal;
 pub mod hotplug;
 pub mod interrupts;
+mod lost;
 pub mod memory;
 pub mod pci;
 pub mod processors;
@@ -41,6 +42,9 @@ pub enum Ending {
     PowerOff,
     Reset,
     Crash(String),
+    /// None: the machine was set back to before all that was told until here,
+    /// and runs on from there.
+    WentBack,
 }
 
 /// How a machine's vmm ended by a fault, in words a person can act on.

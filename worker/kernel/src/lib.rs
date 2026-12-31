@@ -22,7 +22,9 @@ pub use failures::{
     NotTogether, OutgoingFailure, PutAwayFailure, RegionHealing, RegionInUse, RemoveFailure,
     Unencodable, WriteFailure,
 };
-pub use heal::{HealAnswer, HealCounts, HealState, HealStop, Healed};
+pub use heal::{
+    HealAnswer, HealCounts, HealState, HealStop, Healed, HealedAtASignal, heal_now_at_a_signal,
+};
 pub use memory::{Memory, Sealed};
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};
 pub use pages::Pages;

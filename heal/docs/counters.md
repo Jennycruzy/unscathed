@@ -26,6 +26,7 @@ time.
 | `fold_us_max`, `folds_given_up` | module | the longest merge of safe steps, and those put off |
 | `pause_us_last`, `pause_us_max` | vmm | how long a cut held the processor: from asking it to park to letting it run |
 | `safe_us_last` | vmm | how long the last step took to be made safe |
+| `back_us_last`, `back_us_max` | vmm | how long the machine was held to go back: from asking its processor to park to letting it run |
 | `pending_write_bytes` | storage server | bytes of writes pending as the last step was cut |
 | `pending_frames` | vmm | frames pending now |
 | `frames_not_sent` | vmm | frames a tap refused, or that were not whole |

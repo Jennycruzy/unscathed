@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::Ending;
 use super::bus::{Bus, lock};
+use super::lost;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wanted {
@@ -30,6 +31,12 @@ struct GateState {
     /// has taken its new randomness, and since when the machine is wanted
     /// running: [`ALONE`] after that, they run all the same.
     alone: Alone,
+    /// Whether a processor that ended waits, parked, for the machine to go back
+    /// to before it did: so it is while the machine's memory is healed.
+    may_go_back: bool,
+    /// How many wait so, and how often the machine went back.
+    ended: usize,
+    gone_back: u64,
     /// How often a parked processor was woken.
     #[cfg(test)]
     woken: usize,
@@ -46,6 +53,15 @@ enum Alone {
 pub const ALONE: Duration = Duration::from_millis(20);
 
 impl GateState {
+    /// Whether processor `id` is held back, of a machine that is wanted
+    /// running.
+    fn held_back(&mut self, id: usize) -> bool {
+        self.throttled
+            || !self.present.get(id).copied().unwrap_or(false)
+            || self.held_alone(id)
+            || lost::holds()
+    }
+
     /// Whether processor `id` is held back for the first alone, now; and
     /// lets the others go once [`ALONE`] has passed since it ran.
     fn held_alone(&mut self, id: usize) -> bool {
@@ -86,6 +102,9 @@ impl Gate {
                 present,
                 throttled: false,
                 alone: Alone::No,
+                may_go_back: false,
+                ended: 0,
+                gone_back: 0,
                 #[cfg(test)]
                 woken: 0,
             }),
@@ -160,13 +179,7 @@ impl Gate {
         let mut state = lock(&self.state);
         let wanted = state.wanted;
         match wanted {
-            Wanted::Run
-                if state.throttled
-                    || !state.present.get(id).copied().unwrap_or(false)
-                    || state.held_alone(id) =>
-            {
-                Wanted::Pause
-            }
+            Wanted::Run if state.held_back(id) => Wanted::Pause,
             wanted => wanted,
         }
     }
@@ -175,11 +188,7 @@ impl Gate {
         let mut state = lock(&self.state);
         state.parked += 1;
         self.changed.notify_all();
-        while state.wanted == Wanted::Pause
-            || (state.wanted == Wanted::Run
-                && (state.throttled
-                    || !state.present.get(id).copied().unwrap_or(false)
-                    || state.held_alone(id)))
+        while state.wanted == Wanted::Pause || (state.wanted == Wanted::Run && state.held_back(id))
         {
             state = match state.alone_left() {
                 Some(left) => {
@@ -201,6 +210,53 @@ impl Gate {
         state.parked -= 1;
         self.changed.notify_all();
         state.wanted
+    }
+
+    /// Whether a processor that ends from here on waits to be gone back with;
+    /// one that waits already ends once it is not so.
+    fn may_go_back(&self, may: bool) {
+        lock(&self.state).may_go_back = may;
+        self.changed.notify_all();
+    }
+
+    /// The processor that calls this has ended. Whether the machine went back
+    /// to before it did, once it has: false at once if it cannot.
+    fn went_back(&self) -> bool {
+        let mut state = lock(&self.state);
+        let before = state.gone_back;
+        state.ended += 1;
+        state.parked += 1;
+        self.changed.notify_all();
+        let mut state = self
+            .changed
+            .wait_while(state, |state| {
+                state.may_go_back && state.wanted != Wanted::Stop && state.gone_back == before
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.ended -= 1;
+        state.parked -= 1;
+        self.changed.notify_all();
+        state.gone_back != before
+    }
+
+    /// The machine runs from an earlier state of it: what a processor came to
+    /// since is as if it never was.
+    fn run_from_before(&self) {
+        let mut state = lock(&self.state);
+        state.gone_back += 1;
+        state.wanted = Wanted::Run;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Has the processors look again whether something lost holds them.
+    fn look_again(&self) {
+        drop(lock(&self.state));
+        self.changed.notify_all();
+    }
+
+    fn some_ended(&self) -> bool {
+        lock(&self.state).ended > 0
     }
 
     fn all_parked(&self, count: usize, patience: Duration) -> bool {
@@ -422,7 +478,7 @@ impl Processors {
             }
             self.kick();
         }
-        match self.still_running() < self.running.len() {
+        match self.still_running() < self.running.len() || self.gate.some_ended() {
             true => Paused::Ended,
             false => Paused::Whole,
         }
@@ -430,6 +486,24 @@ impl Processors {
 
     pub fn resume(&self) {
         self.gate.set(Wanted::Run);
+    }
+
+    /// As [`Self::resume`], the machine having been set back to a state from
+    /// before: a processor that ended since runs again.
+    pub fn run_from_before(&self) {
+        self.gate.run_from_before();
+    }
+
+    /// Whether a processor that ends waits from here on for the machine to be
+    /// set back, instead of its thread ending too.
+    pub fn may_go_back(&self, may: bool) {
+        self.gate.may_go_back(may);
+    }
+
+    /// Nothing that was lost may hold the processors any more
+    /// ([`lost::holds`]): each looks.
+    pub fn look_again(&self) {
+        self.gate.look_again();
     }
 
     /// Whether the machine is held still now: a pause was asked for, and every
@@ -545,6 +619,14 @@ fn step(id: usize, vcpu: &mut VcpuFd, buses: &Buses) -> Step {
         Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => {
             return Step::Interrupted;
         }
+        // KVM came upon a page of the machine's that is lost. Mostly it signals
+        // this thread, whose handler does the same.
+        Err(error)
+            if matches!(error.errno(), libc::EFAULT | libc::EHWPOISON)
+                && lost::dealt_with(None) =>
+        {
+            return Step::Interrupted;
+        }
         Err(error) => {
             let fault = super::Fault::of_run(&std::io::Error::from_raw_os_error(error.errno()));
             return Step::Ended(Ending::Crash(
@@ -577,37 +659,48 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     // SAFETY: pthread_self has no preconditions.
     buses.psci.here(id, unsafe { libc::pthread_self() });
-    let ending = loop {
+    loop {
+        let ending = run_until_it_ends(id, &cell, gate, buses);
+        tracing::debug!(?ending, "a processor stops");
+        let Some(ending) = ending else {
+            break;
+        };
+        let _ = endings.send(ending);
+        if !gate.went_back() {
+            break;
+        }
+    }
+    RUN.with(|run| run.set(null_mut()));
+}
+
+/// Runs processor `id` until the machine ends in it, or is wanted stopped.
+fn run_until_it_ends(id: usize, cell: &Vcpu, gate: &Gate, buses: &Buses) -> Option<Ending> {
+    loop {
         match gate.wanted_by(id) {
             Wanted::Run => {}
             Wanted::Pause => {
-                let mut vcpu = lock(&cell);
+                let mut vcpu = lock(cell);
                 // A start the machine was answered SUCCESS for is applied
                 // before the pause, so that a state taken now has it.
                 buses.psci.before_run(id, &vcpu);
                 if let Some(ending) = settle(id, &mut vcpu, buses) {
-                    break Some(ending);
+                    return Some(ending);
                 }
                 drop(vcpu);
                 match gate.park(id) {
-                    Wanted::Stop => break None,
+                    Wanted::Stop => return None,
                     _ => continue,
                 }
             }
-            Wanted::Stop => break None,
+            Wanted::Stop => return None,
         }
-        let mut vcpu = lock(&cell);
+        let mut vcpu = lock(cell);
         buses.psci.before_run(id, &vcpu);
         match step(id, &mut vcpu, buses) {
             Step::Went => {}
             Step::Interrupted => vcpu.set_kvm_immediate_exit(0),
-            Step::Ended(ending) => break Some(ending),
+            Step::Ended(ending) => return Some(ending),
         }
-    };
-    RUN.with(|run| run.set(null_mut()));
-    tracing::debug!(?ending, "a processor stops");
-    if let Some(ending) = ending {
-        let _ = endings.send(ending);
     }
 }
 
