@@ -1,0 +1,27 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s
+   Compiling virtax-program v0.0.0 (/home/boxd/unscathed-vmm/program)
+   Compiling virtax-storage v0.0.0 (/home/boxd/unscathed-vmm/worker/storage)
+   Compiling virtax-vmm v0.0.0 (/home/boxd/unscathed-vmm/worker/vmm)
+    Finished `release` profile [optimized] target(s) in 1m 32s
+   Compiling virtax-program v0.0.0 (/home/boxd/unscathed-vmm/program)
+   Compiling virtax-storage v0.0.0 (/home/boxd/unscathed-vmm/worker/storage)
+   Compiling virtax-vmm v0.0.0 (/home/boxd/unscathed-vmm/worker/vmm)
+    Finished `release` profile [optimized] target(s) in 2m 05s
+in-stock-vm: running 6.17.0-42-generic
+
+running 1 test
+[2m2026-12-31T13:45:40.124604Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-first [3mlayer[0m[2m=[0mvolume-first-live
+[2m2026-12-31T13:45:40.162988Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-second [3mlayer[0m[2m=[0mvolume-second-live
+[2m2026-12-31T13:46:11.739473Z[0m [33m WARN[0m [2mvirtax_vmm::vm::heal[0m[2m:[0m the machine went back to its last safe step [3mwhy[0m[2m=[0ma page the machine wrote since its last safe step was lost [3msafe[0m[2m=[0m3 [3mback_us[0m[2m=[0m13206
+test a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on has been running for over 60 seconds
+[2m2026-12-31T13:46:27.970337Z[0m [33m WARN[0m [2mvirtax_vmm::vm::heal[0m[2m:[0m the machine went back to its last safe step [3mwhy[0m[2m=[0ma page the machine wrote since its last safe step was lost [3msafe[0m[2m=[0m10 [3mback_us[0m[2m=[0m7032
+[2m2026-12-31T13:46:42.518380Z[0m [33m WARN[0m [2mvirtax_vmm::vm::heal[0m[2m:[0m the machine went back to its last safe step [3mwhy[0m[2m=[0ma page the machine wrote since its last safe step was lost [3msafe[0m[2m=[0m17 [3mback_us[0m[2m=[0m8364
+[2m2026-12-31T13:46:59.076895Z[0m [33m WARN[0m [2mvirtax_vmm::vm::heal[0m[2m:[0m the machine went back to its last safe step [3mwhy[0m[2m=[0ma page the machine wrote since its last safe step was lost [3msafe[0m[2m=[0m25 [3mback_us[0m[2m=[0m8508
+[2m2026-12-31T13:47:19.532631Z[0m [33m WARN[0m [2mvirtax_vmm::vm::heal[0m[2m:[0m the machine went back to its last safe step [3mwhy[0m[2m=[0ma page the machine wrote since its last safe step was lost [3msafe[0m[2m=[0m35 [3mback_us[0m[2m=[0m9659
+
+virtax-try: 5 writes made in a step the machine went back on never were, in 5 rounds, 0 of them too slow to try
+test a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 135.91s
+
+virtax-try: every test passed

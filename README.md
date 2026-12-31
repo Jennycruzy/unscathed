@@ -3,7 +3,7 @@
 **Destroy a piece of a server's memory under a running [virtax](VIRTAX.md) machine. The machine runs on, and nothing it has told the outside is lost or wrong.**
 
 <!-- heal/verify: lead -->
-We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 6.1 ms at the median, and ran on: 60,920 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 3.9 ms, and the machine never noticed.
+We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 5.8 ms at the median, and ran on: 62,895 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 8.9 ms, and the machine never noticed.
 <!-- heal/verify: end -->
 
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
@@ -24,10 +24,11 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 <!-- heal/verify: result -->
 | What was done to a running machine | What happened |
 |---|---|
-| A page the machine was writing destroyed, 1,000 times in a row under load (128 of them straight after the one before) | **went back 1,000 times and ran on every time**, in 290 s. Held for 6.1 ms at the median, 10.2 ms at p99, 14.7 ms at most. **60,920 numbered frames** reached the host, each once and in order. No clock went back, and all it wrote to its disk read back right |
-| 50 pages at rest destroyed, all over the memory | **50 of 50 rebuilt from parity**, each within 3.9 ms. The machine was taken back 0 times for them: it never noticed |
-| 1,001 steps under load, nothing destroyed | all made safe in 101 s; the machine was never held longer than 5.7 ms |
-| Every real-machine test | **21 of 23 passed** |
+| A page the machine was writing destroyed, 1,000 times in a row under load (128 of them straight after the one before) | **went back 1,000 times and ran on every time**, in 282 s. Held for 5.8 ms at the median, 11.3 ms at p99, 15.0 ms at most. **62,895 numbered frames** reached the host, each once and in order. No clock went back, and all it wrote to its disk read back right |
+| 50 pages at rest destroyed, all over the memory | **50 of 50 rebuilt from parity**, each within 8.9 ms. The machine was taken back 0 times for them: it never noticed |
+| A page destroyed in a step in which the machine wrote a file and synced it | **5 of 5 such writes never reached the disk**, and the machine has no such file: the step never was |
+| 1,000 steps under load, nothing destroyed | all made safe in 101 s; the machine was never held longer than 8.5 ms |
+| Every real-machine test | **23 of 23 passed** |
 | The unit tests | 453 of 453 passed |
 <!-- heal/verify: end -->
 
@@ -159,12 +160,12 @@ Parity takes one page for every eight of the machine's memory, and the checksums
 <!-- heal/verify: cost -->
 | | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
 |---|---|---|---|
-| healing off | 334 to 493 MB/s | 11.6 to 17.4 MB/s | 1,657 to 2,068 a second |
-| a step every 1000 ms | 0.1 MB/s | 9.9 to 10.4 MB/s | 1,306 to 1,511 a second |
-| a step every 300 ms | 0.3 MB/s | 8.2 to 9.1 MB/s | 1,062 to 1,191 a second |
-| a step every 100 ms | 1.2 to 1.4 MB/s | 3.2 to 3.8 MB/s | 275 to 446 a second |
+| healing off | 194 to 240 MB/s | 14.1 to 19.4 MB/s | 1,866 to 2,678 a second |
+| a step every 1000 ms | 0.1 MB/s | 9.9 to 12.8 MB/s | 1,643 to 1,691 a second |
+| a step every 300 ms | 0.3 MB/s | 9.8 to 10.5 MB/s | 1,374 to 1,429 a second |
+| a step every 100 ms | 1.8 to 2.2 MB/s | 5.1 to 6.1 MB/s | 597 to 654 a second |
 
-A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 376 ms.
+A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 352 ms.
 <!-- heal/verify: end -->
 
 These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.

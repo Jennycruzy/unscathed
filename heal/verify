@@ -59,14 +59,16 @@ def spread(values, digits=1):
 
 
 def counted(directory):
-    guests = lines(directory, "real-guests.log")
+    # A test run again is in a log of its own, read after the whole run.
+    runs = sorted(directory.glob("real-guests*.log"), key=lambda run: (run.name != "real-guests.log", run.name))
+    guests = [line for run in runs for line in lines(directory, run.name)]
     if not guests:
         sys.exit(f"heal/verify: no real-guests.log in {directory}")
     rows, costs, lead, notes = [], [], [], []
 
     outcome = tests(guests)
     passed = sum(1 for result in outcome.values() if result == "ok")
-    whole = any(line.strip() == "virtax-try: every test passed" for line in guests)
+    whole = len(runs) == 1 and any(line.strip() == "virtax-try: every test passed" for line in guests)
 
     back = first(
         guests,
