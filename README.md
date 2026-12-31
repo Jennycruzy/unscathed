@@ -14,7 +14,7 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 
 | Path | What you get | Needs | Time |
 |---|---|---|---|
-| Read the result | [The result](#the-result): what was destroyed and what the machine did | nothing | 1 minute |
+| Read the result | [The result](#the-result): what was destroyed and what the machine did, and right under it [what healing costs](#what-it-costs) | nothing | 1 minute |
 | Check our numbers | `heal/verify --readme` recounts the numbers of the result and the cost on this page from the raw logs in [`heal/evidence`](heal/evidence), and fails if the page says anything else | Python 3 | 1 minute |
 | Run it | `heal/run` heals real machines on your server, destroys their memory, and prints the same table from your run | x86-64 Linux with KVM, see [Run it](#run-it) | about an hour |
 | Read the code | [What was built](#what-was-built-during-the-hackathon) lists every part by file, and [Properties](#properties-and-the-tests-that-hold-them) names the test behind each claim | nothing | as long as you like |
@@ -42,6 +42,25 @@ What the same damage does, by where it lands:
 | a page the machine is writing | the same | the machine goes back to its last safe step and runs on |
 | a parity page | there is none | made again from its group while the machine runs |
 | two pages of one group at once | the same as one | the machine stops and says why; nothing it did since its safe step gets out |
+
+## What it costs
+
+Parity takes one page for every eight of the machine's memory, and the checksums 8 bytes a page. A step's frames wait for the end of their step, so an answer takes up to one step longer, and a TCP connection carries one window a step. After each freeze every page the machine touches faults once.
+
+<!-- heal/verify: cost -->
+| | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
+|---|---|---|---|
+| healing off | 194 to 240 MB/s | 14.1 to 19.4 MB/s | 1,866 to 2,678 a second |
+| a step every 1000 ms | 0.1 MB/s | 9.9 to 12.8 MB/s | 1,643 to 1,691 a second |
+| a step every 300 ms | 0.3 MB/s | 9.8 to 10.5 MB/s | 1,374 to 1,429 a second |
+| a step every 100 ms | 1.8 to 2.2 MB/s | 5.1 to 6.1 MB/s | 597 to 654 a second |
+
+A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 352 ms.
+<!-- heal/verify: end -->
+
+These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.
+
+Healing takes a machine of one processor on x86-64, whose disks are served by virtax's storage server and whose nets have one pair of queues. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back. The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
 
 ## Why it only works on virtax
 
@@ -152,25 +171,6 @@ All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them writt
 | Orders | [`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto), [`orders.rs`](worker/vmm/src/orders.rs) | `Heal` turns it on and off, `Healing` answers how it stands, with every counter |
 | Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 23 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
 | Test rigs | [`worker/vmm/try/heal`](worker/vmm/try/heal), [`step-back-here`](worker/vmm/try/step-back-here), [`unbroken.c`](worker/vmm/try/unbroken.c), [`heal/run`](heal/run), [`heal/verify`](heal/verify) | Real machines healed in a kernel that can mark a lost page; the recount of this page's numbers |
-
-## What it costs
-
-Parity takes one page for every eight of the machine's memory, and the checksums 8 bytes a page. A step's frames wait for the end of their step, so an answer takes up to one step longer, and a TCP connection carries one window a step. After each freeze every page the machine touches faults once.
-
-<!-- heal/verify: cost -->
-| | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
-|---|---|---|---|
-| healing off | 194 to 240 MB/s | 14.1 to 19.4 MB/s | 1,866 to 2,678 a second |
-| a step every 1000 ms | 0.1 MB/s | 9.9 to 12.8 MB/s | 1,643 to 1,691 a second |
-| a step every 300 ms | 0.3 MB/s | 9.8 to 10.5 MB/s | 1,374 to 1,429 a second |
-| a step every 100 ms | 1.8 to 2.2 MB/s | 5.1 to 6.1 MB/s | 597 to 654 a second |
-
-A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 352 ms.
-<!-- heal/verify: end -->
-
-These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.
-
-Healing takes a machine of one processor on x86-64, whose disks are served by virtax's storage server and whose nets have one pair of queues. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back. The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
 
 ## Earlier work
 
