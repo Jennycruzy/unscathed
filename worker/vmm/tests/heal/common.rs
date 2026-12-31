@@ -1209,20 +1209,71 @@ impl Checks {
         String::from_utf8_lossy(&answer).trim().to_owned()
     }
 
-    /// Destroys the frame, under the processor the machine is kept on, and
-    /// answers for how many microseconds the server was stopped for it: none,
-    /// and nothing destroyed, where the machine was not running just then.
-    pub fn hit(&mut self, frame: u64) -> Option<u64> {
+    /// Destroys the frame, under the processor the machine is kept on. The
+    /// server's own kernel counts the machine checks it takes: one that it does
+    /// not count within two seconds never came to it.
+    pub fn hit(&mut self, frame: u64) -> Hit {
+        let before = Self::counted();
         let said = self.asks(&format!("hit {frame} {}", Self::PROCESSOR));
         if said == "late" {
-            return None;
+            return Hit::Late;
         }
         let mut words = said.split(' ');
-        match (words.next(), words.next(), words.next()) {
-            (Some("hit"), Some(_), Some(stopped)) => {
-                Some(stopped.parse().expect("a number of microseconds"))
+        let (Some("hit"), Some(_), Some(stopped)) = (words.next(), words.next(), words.next())
+        else {
+            panic!("frame {frame:#x}: {said}");
+        };
+        let stopped = stopped.parse().expect("a number of microseconds");
+        let started = Instant::now();
+        while Self::counted() == before {
+            if started.elapsed() > Duration::from_secs(2) {
+                Self::forgotten();
+                return Hit::Lost;
             }
-            _ => panic!("frame {frame:#x}: {said}"),
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Hit::Taken(stopped)
+    }
+
+    /// How many machine checks the kernel of this server has taken.
+    fn counted() -> u64 {
+        std::fs::read_to_string("/proc/interrupts")
+            .expect("the kernel tells what interrupted it")
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("MCE:"))
+            .expect("this kernel counts machine checks")
+            .split_whitespace()
+            .map_while(|count| count.parse::<u64>().ok())
+            .sum()
+    }
+
+    /// Clears what a check that never came left in the processor: that one is in
+    /// progress (IA32_MCG_STATUS), with which the next would end the server, and
+    /// what was wrong (the status of bank 9), which the kernel would read later.
+    fn forgotten() {
+        use std::os::unix::fs::FileExt;
+        let registers = std::fs::File::options()
+            .write(true)
+            .open(format!("/dev/cpu/{}/msr", Self::PROCESSOR))
+            .expect("try/heal loads the module that writes a processor's registers");
+        for register in [0x425, 0x17a] {
+            registers
+                .write_all_at(&0u64.to_le_bytes(), register)
+                .expect("the register is cleared");
         }
     }
+}
+
+/// What became of a machine check that was asked for.
+pub enum Hit {
+    /// The machine was not running just then, and nothing was done.
+    Late,
+    /// The frame was destroyed and the check never came to this server, so that
+    /// whoever reads the frame reads what is no longer its bytes, untold. No
+    /// processor does that: the server's own host lost the check. The machine
+    /// proves nothing from here on.
+    Lost,
+    /// The kernel of this server took it, which was stopped for so many
+    /// microseconds.
+    Taken(u64),
 }

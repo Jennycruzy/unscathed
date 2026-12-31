@@ -13,7 +13,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Checks, Elsewhere, Numbered, Shape, Try, Waiting, hook, wanted};
+use common::{Checks, Elsewhere, Hit, Numbered, Shape, Try, Waiting, hook, wanted};
 use tonic::{Code, Status};
 use virtax_vmm::healing_answer::State;
 use virtax_vmm::*;
@@ -525,34 +525,104 @@ fn uncorrected() -> Vec<u64> {
         .collect()
 }
 
+/// What came of the machine checks given to one machine after another.
+#[derive(Default)]
+struct Given {
+    /// Taken for a page the machine was writing, and those that took it back.
+    written: u64,
+    back: u64,
+    /// Taken for a page at rest, and those that were made again.
+    at_rest: u64,
+    rebuilt: u64,
+    /// Never taken: [`Hit::Lost`].
+    lost: u64,
+    late: u64,
+    /// The addresses of those taken.
+    at: Vec<u64>,
+    took: Vec<u64>,
+    stopped: Vec<u64>,
+    heard: u64,
+    longest: u64,
+}
+
+impl Given {
+    fn taken(&self) -> u64 {
+        self.written + self.at_rest
+    }
+}
+
 /// Nothing here has a part in the damage: from outside this server a page's
 /// bytes are destroyed and the processor that runs the machine takes a machine
 /// check for it. The kernel's own handler takes that, marks the frame and signals
 /// the vmm. A page the machine was writing takes it back to its safe step, one at
 /// rest is made again, and it runs on, its work unbroken.
+///
+/// A check that the server's host loses on its way ends that machine's part, and
+/// another machine takes its place: they are told apart by the kernel's own count
+/// and by nothing the healing says, and how many there were is printed.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal with VIRTAX_TRY_MACHINE_CHECKS=1: needs what the others need, and try/machine-check outside this server"]
 async fn machine_check_after_machine_check_the_machine_runs_on() {
-    // Long enough that a page seen written at a step's start is hit within it.
-    const STEP: u32 = 500;
     let rounds = number("VIRTAX_TRY_CHECKS", 100);
     let mut checks = Checks::new();
+    let (mut given, mut machines, began) = (Given::default(), 0, Instant::now());
+    while given.taken() < rounds {
+        assert!(given.lost <= 10 + rounds / 2, "{} are lost", given.lost);
+        machines += 1;
+        machine_checks_on_one(&mut checks, &mut given, rounds).await;
+    }
+    let kernel = uncorrected();
+    let logged = given.at.iter().filter(|at| kernel.contains(at)).count();
+    println!(
+        "\nvirtax-try: {} machine checks in {:.1} s, {logged} of them in the kernel's log at their address: of {} pages being written {} took the machine back, of {} at rest {} were made again, {} frames heard, its longest sleep of 1 ms {} us, {} tries too late, {} checks the server never took and as many machines given up for them, of {machines}",
+        given.taken(),
+        began.elapsed().as_secs_f64(),
+        given.written,
+        given.back,
+        given.at_rest,
+        given.rebuilt,
+        given.heard,
+        given.longest,
+        given.late,
+        given.lost,
+    );
+    println!(
+        "virtax-try: back from a machine check, median/p99/largest us: {}; the server stopped for one: {}",
+        spread(&mut given.took),
+        spread(&mut given.stopped)
+    );
+    assert_eq!(
+        logged,
+        given.at.len(),
+        "the kernel took other traps: {kernel:x?}"
+    );
+    // One of a step that ended as it was hit may have been safe already.
+    assert!(given.back * 10 >= given.written * 9);
+    assert_eq!(given.rebuilt, given.at_rest);
+}
+
+/// Boots a machine and gives it machine checks until `rounds` are taken in all or
+/// one is lost.
+async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u64) {
+    // Long enough that a page seen written at a step's start is hit within it.
+    const STEP: u32 = 500;
     let mut tried = Try::boot().await;
     let numbered = Numbered::new();
     let most = Duration::from_millis(u64::from(3 * STEP));
     tried.vmm.stays();
     let mut asking = tried.works_losing(Some(&numbered), most).await;
     tried.vmm.heal(STEP).await.expect("healing is turned on");
-    let first = asking.sound(None, &tried.vmm.console);
-    let (began, first_heard) = (Instant::now(), numbered.number());
+    let mut told = asking.sound(None, &tried.vmm.console);
+    let first_heard = numbered.number();
     let frames = tried.vmm.frames();
     // The frame each page was last seen in, and for how many steps since.
     let mut known: Vec<(u64, u32)> = frames.now().into_iter().map(|frame| (frame, 0)).collect();
-    let (mut told, mut took, mut stopped, mut hit) = (first, Vec::new(), Vec::new(), Vec::new());
-    let (mut written, mut back, mut at_rest, mut rebuilt, mut late) = (0, 0, 0, 0, 0);
-    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-    while written + at_rest < rounds {
-        assert!(late < 10 * rounds, "the machine is never found running");
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_add(given.taken() + given.lost);
+    while given.taken() < rounds {
+        assert!(
+            given.late < 20 * rounds + 100,
+            "the machine is never found running"
+        );
         seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
         let made = tried.vmm.healing().await.steps_made;
         let before = tried
@@ -564,10 +634,10 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
         // copied them. Its freeze took every page out of the mappings, so that
         // one seen for the first time may be of a step before. The others have
         // long been where they are.
-        let resting = (written + at_rest) % 3 == 2;
+        let resting = given.taken() % 3 == 2;
         let (step, within) = (
             Instant::now(),
-            Duration::from_millis(5 + (seed >> 20) % 200),
+            Duration::from_millis(50 + (seed >> 20) % 200),
         );
         let mut now = frames.now();
         let mut pages = Vec::new();
@@ -597,16 +667,24 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
                 .collect();
         }
         if pages.is_empty() {
-            late += 1;
+            given.late += 1;
             continue;
         }
         let page = pages[(seed >> 33) as usize % pages.len()];
-        let Some(for_it) = checks.hit(now[page]) else {
-            late += 1;
-            continue;
-        };
-        stopped.push(for_it);
-        hit.push(now[page] * 4096);
+        match checks.hit(now[page]) {
+            Hit::Late => {
+                given.late += 1;
+                continue;
+            }
+            Hit::Lost => {
+                given.lost += 1;
+                given.heard += numbered.number() - first_heard;
+                tried.end().await;
+                return;
+            }
+            Hit::Taken(stopped) => given.stopped.push(stopped),
+        }
+        given.at.push(now[page] * 4096);
         let healing = tried
             .vmm
             .healing_until("the loss is found", |healing| {
@@ -616,11 +694,11 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
         assert_eq!(healing.state(), State::On, "{healing:?}");
         let went = healing.stepped_back > before.stepped_back;
         if resting {
-            at_rest += 1;
-            rebuilt += u64::from(!went);
+            given.at_rest += 1;
+            given.rebuilt += u64::from(!went);
         } else {
-            written += 1;
-            back += u64::from(went);
+            given.written += 1;
+            given.back += u64::from(went);
         }
         // A step is safe again before the next.
         let healing = tried
@@ -629,43 +707,24 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
                 after.steps_safe > healing.steps_safe + 1
             })
             .await;
+        assert_eq!(healing.stopped, 0, "{healing:?}");
         if went {
-            took.push(healing.back_us_last);
+            given.took.push(healing.back_us_last);
         }
         let wrong = numbered.wrong();
         assert!(wrong.is_empty(), "{wrong:?}: {healing:?}");
-        if hit.len() % 10 == 0 {
-            told = asking.sound(Some(told), &tried.vmm.console);
-        }
+        // Whatever becomes of the next check, this one left its work unbroken.
+        told = asking.sound(Some(told), &tried.vmm.console);
+        given.longest = given.longest.max(told.late / 1000);
     }
-    let last = asking.sound(Some(told), &tried.vmm.console);
-    let healing = tried.vmm.healing().await;
-    let kernel = uncorrected();
-    let taken = hit.iter().filter(|at| kernel.contains(at)).count();
-    println!(
-        "\nvirtax-try: {} machine checks in {:.1} s, {taken} of them in the kernel's log at their address: of {written} pages being written {back} took the machine back, of {at_rest} at rest {rebuilt} were made again, {} frames heard, its longest sleep of 1 ms {} us, {late} tries too late: {healing:?}",
-        hit.len(),
-        began.elapsed().as_secs_f64(),
-        numbered.number() - first_heard,
-        last.late / 1000,
-    );
-    println!(
-        "virtax-try: back from a machine check, median/p99/largest us: {}; the server stopped for one: {}",
-        spread(&mut took),
-        spread(&mut stopped)
-    );
-    assert_eq!(taken, hit.len(), "the kernel took other traps: {kernel:x?}");
-    assert_eq!(healing.stopped, 0, "{healing:?}");
-    // One of a step that ended as it was hit may have been safe already.
-    assert!(back * 10 >= written * 9, "{healing:?}");
-    assert_eq!(rebuilt, at_rest, "{healing:?}");
     tried
         .vmm
         .heal_no_more()
         .await
         .expect("healing is turned off");
-    asking.sound(Some(last), &tried.vmm.console);
+    asking.sound(Some(told), &tried.vmm.console);
     let heard = numbered.number();
+    given.heard += heard - first_heard;
     numbered.beyond(heard + 100).await;
     tried.end().await;
 }
@@ -689,12 +748,15 @@ async fn machine_check_of_memory_elsewhere_is_nothing_to_the_machine() {
         while taken < 5 {
             assert!(started.elapsed() < common::PATIENCE, "{taken} are taken");
             let elsewhere = Elsewhere::new();
-            if checks.hit(elsewhere.frame()).is_some() {
+            // One lost is of no harm here: nobody reads the frame.
+            if let Hit::Taken(_) = checks.hit(elsewhere.frame()) {
                 taken += 1;
                 told = asking.sound(Some(told), &tried.vmm.console);
             }
         }
-        println!("\nvirtax-try: {taken} machine checks of memory elsewhere, healing on: {on}: the machine works on");
+        println!(
+            "\nvirtax-try: {taken} machine checks of memory elsewhere, healing on: {on}: the machine works on"
+        );
     }
     let healing = tried.vmm.healing().await;
     assert_eq!(healing.state(), State::On, "{healing:?}");
@@ -729,11 +791,10 @@ async fn machine_check_with_healing_off_ends_the_machine() {
         let frame = now[0x1000..]
             .iter()
             .find(|frame| **frame != 0 && now.iter().filter(|other| other == frame).count() == 1);
-        if checks
-            .hit(*frame.expect("a page of the machine's"))
-            .is_some()
-        {
-            break;
+        match checks.hit(*frame.expect("a page of the machine's")) {
+            Hit::Late => {}
+            Hit::Lost => panic!("the server's host lost the machine check: run it again"),
+            Hit::Taken(_) => break,
         }
     }
     let ended = tried

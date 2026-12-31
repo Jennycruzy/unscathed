@@ -6,12 +6,18 @@
 QMP is the socket of the QEMU that runs the server whose memory is lost, PORT
 that of the port the tests in it (worker/vmm/tests/heal.rs) ask over. Nothing in
 the server has a part in it. For each frame asked for, the server is stopped; when the
-processor the machine is kept on is running it at that instant, the frame's 4096 bytes are written over with random ones in the server's memory, and
-that processor takes a machine check: the report QEMU gives a server whose
-host's memory failed under it (target/i386/kvm/kvm.c, kvm_mce_inject), an
-uncorrected error at that address, met by what the processor was running. Then
-the server goes on. Its own kernel takes the trap, marks the frame, and signals
-who was running.
+processor the machine is kept on is running it at that instant, the frame's 4096
+bytes are written over with random ones in the server's memory, and that
+processor is given a machine check: the report QEMU gives a server whose host's
+memory failed under it (target/i386/kvm/kvm.c, kvm_mce_inject), an uncorrected
+error at that address, met by what the processor was running. Then the server
+goes on. Its own kernel takes the trap, marks the frame, and signals who was
+running.
+
+Not every check arrives. The tests see that by the count the server's kernel
+keeps, and give up the machine it was meant for. Linux 6.18 seems to drop one when
+the machine in the server leaves for another reason as it is entered
+(nested_svm_vmexit clears the exceptions that wait).
 
 What it is asked, a line each:
     look            how the processors stand while no machine runs in the server
@@ -94,9 +100,7 @@ class Server:
         self.idle = {each: self.stands(each) for each in self.processors}
 
     def hit(self, frame, processor):
-        """Looks once, and at that processor alone: to stop a server that runs
-        machines of its own, and read its processors, is not without danger to
-        it (QEMU 10.2 on Linux 6.18 at times ends it)."""
+        """Looks once, and at that processor alone."""
         began = time.monotonic()
         self.orders("stop")
         try:

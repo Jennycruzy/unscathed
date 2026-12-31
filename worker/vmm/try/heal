@@ -43,7 +43,7 @@ which=-v
 inside=$bin/inside
 cat >"$inside" <<INSIDE
 #!/bin/sh
-modprobe -a kvm_amd kvm_intel vhost_net tun virtio_blk ext4 2>/dev/null
+modprobe -a kvm_amd kvm_intel vhost_net tun virtio_blk ext4 msr 2>/dev/null
 # The machines' disks are written to for as long as the tests run: they are on a
 # disk of this machine's own, and not in its memory.
 mkfs.ext4 -q /dev/vda && mount /dev/vda /tmp && cd /tmp || exit 1
