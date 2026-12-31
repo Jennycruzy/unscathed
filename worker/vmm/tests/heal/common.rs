@@ -427,6 +427,22 @@ impl Vmm {
         }
     }
 
+    /// The frames the machine's memory lies in, as they are mapped in the vmm.
+    pub fn frames(&self) -> Frames {
+        let id = self.running.id().expect("the vmm runs");
+        let maps = std::fs::read_to_string(format!("/proc/{id}/maps")).expect("the vmm's maps");
+        let first = maps
+            .lines()
+            .find_map(|line| {
+                let (from, to) = line.split_whitespace().next()?.split_once('-')?;
+                let from = u64::from_str_radix(from, 16).ok()?;
+                (u64::from_str_radix(to, 16).ok()? - from == MEMORY).then_some(from / 4096)
+            })
+            .unwrap_or_else(|| panic!("the machine's memory is not one mapping:\n{maps}"));
+        let pages = std::fs::File::open(format!("/proc/{id}/pagemap")).expect("the vmm's pages");
+        Frames { pages, first }
+    }
+
     /// Sends the vmm's process `signal`.
     pub fn signals(&self, signal: libc::c_int) {
         let id = self.running.id().expect("the vmm runs");
@@ -1054,5 +1070,89 @@ impl Heard {
         }
         self.number = number;
         self.now = now;
+    }
+}
+
+/// Which frame each page of a machine's memory lies in.
+pub struct Frames {
+    pages: std::fs::File,
+    first: u64,
+}
+
+impl Frames {
+    /// The frame of each page as it is mapped now, 0 of one that is not.
+    pub fn now(&self) -> Vec<u64> {
+        use std::os::unix::fs::FileExt;
+        let mut entries = vec![0; MEMORY as usize / 4096 * 8];
+        self.pages
+            .read_exact_at(&mut entries, self.first * 8)
+            .expect("the vmm's pages are read");
+        entries
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|entry| u64::from_le_bytes(*entry))
+            .map(|entry| (entry >> 63) * (entry & ((1 << 55) - 1)))
+            .collect()
+    }
+}
+
+/// What gives this server a machine check, from outside it (try/machine-check).
+pub struct Checks(std::fs::File);
+
+impl Checks {
+    /// Before any machine runs: it learns how the processors stand without one.
+    pub fn new() -> Self {
+        let port = std::fs::read_dir("/sys/class/virtio-ports")
+            .expect("the ports of this server")
+            .flatten()
+            .find(|port| {
+                std::fs::read_to_string(port.path().join("name"))
+                    .is_ok_and(|name| name.trim() == "virtax.checks")
+            })
+            .expect("try/heal gives this server the port, with VIRTAX_TRY_MACHINE_CHECKS=1");
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(Path::new("/dev").join(port.file_name()))
+            .expect("the port opens");
+        let mut checks = Self(file);
+        assert_eq!(checks.asks("look"), "seen");
+        checks
+    }
+
+    fn asks(&mut self, what: &str) -> String {
+        use std::io::{Read, Write};
+        self.0
+            .write_all(format!("{what}\n").as_bytes())
+            .expect("the port takes it");
+        let (mut answer, started) = (Vec::new(), Instant::now());
+        while answer.last() != Some(&b'\n') {
+            assert!(started.elapsed() < PATIENCE, "{what}: nobody answers");
+            let mut some = [0; 256];
+            // Nothing is read while nobody is at the other end.
+            match self.0.read(&mut some).expect("the port is read") {
+                0 => std::thread::sleep(Duration::from_millis(1)),
+                read => answer.extend_from_slice(&some[..read]),
+            }
+        }
+        String::from_utf8_lossy(&answer).trim().to_owned()
+    }
+
+    /// Destroys the frame, under the processor that runs the machine, and
+    /// answers for how many microseconds the server was stopped for it: none,
+    /// and nothing destroyed, where none was found running it in time.
+    pub fn hit(&mut self, frame: u64) -> Option<u64> {
+        let said = self.asks(&format!("hit {frame}"));
+        if said == "late" {
+            return None;
+        }
+        let mut words = said.split(' ');
+        match (words.next(), words.next(), words.next()) {
+            (Some("hit"), Some(_), Some(stopped)) => {
+                Some(stopped.parse().expect("a number of microseconds"))
+            }
+            _ => panic!("frame {frame:#x}: {said}"),
+        }
     }
 }

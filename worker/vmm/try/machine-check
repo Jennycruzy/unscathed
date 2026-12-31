@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Destroys memory of a virtual machine from outside it, with a machine check.
+
+    machine-check QMP PORT
+
+QMP is the socket of the QEMU that runs the server whose memory is lost, PORT
+that of the port the tests in it (worker/vmm/tests/heal.rs) ask over. Nothing in
+the server has a part in it. For each frame asked for, all of the server's
+processors are stopped; when one of them is running the healed machine, the
+frame's 4096 bytes are written over with random ones in the server's memory, and
+that processor takes a machine check: the report QEMU gives a server whose
+host's memory failed under it (target/i386/kvm/kvm.c, kvm_mce_inject), an
+uncorrected error at that address, met by what the processor was running. Then
+the server goes on. Its own kernel takes the trap, marks the frame, and signals
+who was running.
+
+What it is asked, a line each:
+    look            how the processors stand while no machine runs in the server
+    hit FRAME       answered "hit PROCESSOR MICROSECONDS", how long the server
+                    was stopped, or "late" when no processor was seen running the
+                    machine in time: then nothing was done
+
+Needs root, to write another process's memory. On an AMD processor it needs QEMU
+9.1 or later, which tells the server that it can recover from such an error.
+"""
+
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import time
+
+PAGE = 4096
+# As long as a page being written is sure to be of the step it was seen in.
+PATIENCE = 0.04
+
+VALID, UNCORRECTED, ENABLED, MISC, ADDRESS = 1 << 63, 1 << 61, 1 << 60, 1 << 59, 1 << 58
+SIGNALLED, ACTION_REQUIRED, POISON = 1 << 56, 1 << 55, 1 << 43
+RESTARTS, AT_THE_INSTRUCTION, IN_PROGRESS, LOCAL = 1, 2, 4, 8
+BANK = 9
+# The address is a physical one, and good to a page.
+PHYSICAL_PAGE = 2 << 6 | 0xC
+
+
+def connected(path):
+    started = time.monotonic()
+    while True:
+        try:
+            made = socket.socket(socket.AF_UNIX)
+            made.connect(path)
+            return made
+        except OSError:
+            made.close()
+            if time.monotonic() - started > 120:
+                sys.exit(f"machine-check: nothing listens at {path}")
+            time.sleep(0.05)
+
+
+class Server:
+    def __init__(self, path):
+        made = connected(path)
+        self.process = struct.unpack("3i", made.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        self.monitor = made.makefile("rw")
+        json.loads(self.monitor.readline())
+        self.orders("qmp_capabilities")
+        self.processors = [each["cpu-index"] for each in self.orders("query-cpus-fast")]
+        self.memory = open(f"/proc/{self.process}/mem", "r+b", buffering=0)
+        self.idle = {}
+        with open("/proc/cpuinfo") as said:
+            self.amd = "AuthenticAMD" in said.read()
+
+    def orders(self, order, **arguments):
+        self.monitor.write(json.dumps({"execute": order, "arguments": arguments}) + "\n")
+        self.monitor.flush()
+        while True:
+            said = json.loads(self.monitor.readline())
+            if "error" in said:
+                raise RuntimeError(f"{order}: {said['error']}")
+            if "return" in said:
+                return said["return"]
+
+    def tells(self, line, processor=0):
+        return self.orders("human-monitor-command", **{"command-line": line, "cpu-index": processor})
+
+    def stands(self, processor):
+        """Where the processor's descriptors lie. A machine in the server has its
+        own, and these change with the very entry into it and the exit from it:
+        not so its other registers, some of which the server's kernel changes
+        by itself, before and after."""
+        said = self.tells("info registers", processor)
+        return re.search(r"^GDT=\s*([0-9a-f]+)", said, re.M).group(1)
+
+    def look(self):
+        self.idle = {each: self.stands(each) for each in self.processors}
+
+    def hit(self, frame):
+        until = time.monotonic() + PATIENCE
+        while time.monotonic() < until:
+            began = time.monotonic()
+            self.orders("stop")
+            try:
+                for processor in self.processors:
+                    if self.stands(processor) != self.idle[processor]:
+                        self.destroy(frame, processor)
+                        break
+                else:
+                    continue
+            finally:
+                self.orders("cont")
+                stopped = time.monotonic() - began
+                time.sleep(0.0005)
+            return f"hit {processor} {stopped * 1e6:.0f}"
+        return "late"
+
+    def destroy(self, frame, processor):
+        said = self.tells(f"gpa2hva {frame * PAGE:#x}")
+        at = int(re.search(r" is (0x[0-9a-f]+)", said).group(1), 16)
+        random = os.urandom(PAGE)
+        os.pwrite(self.memory.fileno(), random, at)
+        if os.pread(self.memory.fileno(), PAGE, at) != random:
+            raise RuntimeError(f"frame {frame:#x} was not destroyed")
+        status = VALID | UNCORRECTED | ENABLED | MISC | ADDRESS
+        going = IN_PROGRESS | RESTARTS | AT_THE_INSTRUCTION
+        if self.amd:
+            status |= POISON
+        else:
+            # A read of data, and of this processor alone.
+            status |= SIGNALLED | ACTION_REQUIRED | 0x134
+            going |= LOCAL
+        said = self.tells(f"mce {processor} {BANK} {status:#x} {going:#x} {frame * PAGE:#x} {PHYSICAL_PAGE:#x}", processor)
+        if said.strip():
+            raise RuntimeError(f"the machine check: {said.strip()}")
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    server = Server(sys.argv[1])
+    asked = connected(sys.argv[2]).makefile("rw")
+    for line in asked:
+        what, *frame = line.split()
+        try:
+            if what == "look":
+                server.look()
+                answer = "seen"
+            else:
+                answer = server.hit(int(frame[0]))
+        except (RuntimeError, OSError, AttributeError) as failed:
+            answer = f"failed: {failed}".replace("\n", " ")
+        asked.write(answer + "\n")
+        asked.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError, ConnectionResetError, json.JSONDecodeError):
+        pass
