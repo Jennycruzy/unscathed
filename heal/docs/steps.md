@@ -7,7 +7,7 @@ and the pending [frames](network.md) of its nets.
 
 It is turned on and off by the order `Heal` of the vmm's service
 (`worker/vmm/proto/virtax/vmm/vmm.proto`), with the length of a step in milliseconds: 100
-if none is given, from 10 to 10,000. `Healing` answers how it stands
+if none is given, from 10 to 2,000. `Healing` answers how it stands
 ([counters.md](counters.md)).
 
 ## A step
@@ -104,7 +104,10 @@ stopped it takes the vmm's process with it. Nothing of its step goes out then ei
 ## What it costs
 
 A healed machine's frames wait for the end of their step, so an answer takes up to a step
-more, and a TCP connection carries one window a step.
+more, and a TCP connection carries one window a step. A machine asks a neighbour's address
+again now and then, and gives up when no answer came in three seconds: it drops what it had
+for that neighbour meanwhile. That is why no step may be longer than two. Steps held for 8 s
+showed it: the machine's kernel counted 230 datagrams dropped, the 230 the host missed.
 
 After each freeze every page the machine touches faults once. A step must be long enough
 for more than that.

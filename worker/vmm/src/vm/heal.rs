@@ -28,10 +28,11 @@ use crate::storage::{Storage, Undone};
 
 /// How long a step is unless the order says otherwise.
 pub const INTERVAL: Duration = Duration::from_millis(100);
-/// What a step may be asked to be: shorter, the machine would do little but be
-/// cut; longer, its frames would wait longer than those it talks to do.
+/// What a step may be asked to be. Shorter, the machine would do little but be
+/// cut. Longer, its ARP requests would wait past the three seconds in which it
+/// gives up on a neighbour that does not answer, and drops what it had for it.
 pub const SHORTEST: Duration = Duration::from_millis(10);
-pub const LONGEST: Duration = Duration::from_secs(10);
+pub const LONGEST: Duration = Duration::from_secs(2);
 /// How many safe pages are read after each step, to find one changed that no
 /// one touched.
 const PATROLLED: u64 = 256;

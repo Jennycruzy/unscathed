@@ -407,7 +407,7 @@ async fn a_machine_that_does_not_run_is_not_healed_and_no_step_is_too_short_or_t
             "{state:?}"
         );
     }
-    for interval in [0, 9, 10_001] {
+    for interval in [0, 9, 2_001] {
         let refused = heal(true, Some(interval)).await.expect_err("no such step");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{interval}");
     }

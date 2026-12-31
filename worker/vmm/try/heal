@@ -24,9 +24,11 @@ if [ -z "${VIRTAX_TRY_KEPT:-}" ]; then
     "$here/guest" "$cache" >/dev/null
     mkdir -p "$bin"
     gcc -O2 -Wall -Wextra -static -pthread -o "$bin/unbroken" "$here/unbroken.c"
-    cargo build --package virtax-host-module
-    module=$(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko | head -n 1)
+    # Where this build of it is: another, without the hooks, may lie beside it.
+    module=$(cargo build --package virtax-host-module --message-format=json |
+        grep '"build-script-executed"' | grep -o '"out_dir":"[^"]*/virtax-host-module[^"]*"' | tail -n 1 | cut -d'"' -f4)/module/virtax_host.ko
     test "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$stock"
+    modinfo -F parm "$module" | grep -q '^heal_hit:'
     cp "$module" "$bin/virtax_host.ko"
     cp "$(cargo build --release --package virtax-vmm --bin virtax-vmm --message-format=json | built)" "$bin/vmm"
     cp "$(cargo test --release --package virtax-vmm --test heal --no-run --message-format=json | built)" "$bin/tests"

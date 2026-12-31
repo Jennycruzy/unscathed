@@ -125,11 +125,29 @@ impl Stored {
         }
     }
 
-    /// Whether `bytes` are anywhere in what the storage server wrote to its
-    /// pool.
+    /// Whether `bytes` are anywhere in what the storage server wrote: to its
+    /// own directory, where a volume's writes land first, or to its pool.
     pub fn has(&self, bytes: &[u8]) -> bool {
+        let mut directories = vec![self.directory.path().join("local")];
+        let mut files = vec![self.directory.path().join("pool")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => directories.push(entry.path()),
+                    Ok(kind) if kind.is_file() => files.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        // One taken away since it was listed holds nothing any more.
+        files
+            .iter()
+            .filter_map(|file| std::fs::File::open(file).ok())
+            .any(|file| Self::holds(file, bytes))
+    }
+
+    fn holds(mut pool: std::fs::File, bytes: &[u8]) -> bool {
         use std::io::{Read, Seek, SeekFrom};
-        let mut pool = std::fs::File::open(self.directory.path().join("pool")).expect("the pool");
         let end = pool.metadata().expect("its length").len();
         let mut piece = vec![0; 4 << 20];
         let mut at = 0;
@@ -232,6 +250,15 @@ pub struct Console {
 impl Drop for Console {
     fn drop(&mut self) {
         self.reading.abort();
+        if std::thread::panicking() {
+            // What the machine itself says of it.
+            let seen = self.seen();
+            let last: Vec<_> = seen.lines().rev().take(30).collect();
+            eprintln!("the machine's console, its last lines:");
+            for line in last.iter().rev() {
+                eprintln!("    {line}");
+            }
+        }
     }
 }
 
@@ -523,8 +550,11 @@ impl Try {
     pub fn hit(&self, place: &str, index: u64) -> u64 {
         for page in index..MEMORY / 4096 {
             let asked = format!("{} 0 {place} {page}\n", self.memory);
-            if std::fs::write(hook("heal_hit"), asked).is_ok() {
-                return page;
+            match std::fs::write(hook("heal_hit"), asked) {
+                Ok(()) => return page,
+                // No page of it lies there.
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(error) => panic!("the module's test hook: {error}"),
             }
         }
         panic!("no {place} page from {index} on");

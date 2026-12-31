@@ -1,5 +1,8 @@
 use super::*;
 
+/// A step so long that none is due while a test runs.
+const NOT_DUE: Duration = Duration::from_secs(3600);
+
 /// What a fake part answers instead of doing what it is asked.
 type Answers = Box<dyn Fn(&str, u64) -> Result<(), Halt> + Send + Sync>;
 
@@ -317,7 +320,7 @@ fn served(interval: Duration, ends_at: u64) -> (Arc<Shared>, Calls, JoinHandle<(
 
 #[test]
 fn turned_off_the_last_step_is_let_out_before_the_machine_runs_again() {
-    let (shared, calls, serving) = served(LONGEST, u64::MAX);
+    let (shared, calls, serving) = served(NOT_DUE, u64::MAX);
     taken(&calls);
     shared.change(|turn| turn.over = Some(Over::Off));
     serving.join().expect("the steps end");
@@ -341,7 +344,7 @@ fn turned_off_the_last_step_is_let_out_before_the_machine_runs_again() {
 
 #[test]
 fn a_machine_that_is_over_has_its_last_step_let_out_and_runs_no_more() {
-    let (shared, calls, serving) = served(LONGEST, u64::MAX);
+    let (shared, calls, serving) = served(NOT_DUE, u64::MAX);
     taken(&calls);
     shared.change(|turn| turn.over = Some(Over::Machine { whole: true }));
     serving.join().expect("the steps end");
@@ -355,7 +358,7 @@ fn a_machine_that_is_over_has_its_last_step_let_out_and_runs_no_more() {
 
 #[test]
 fn what_a_machine_that_crashed_did_since_its_safe_step_is_forgotten() {
-    let (shared, calls, serving) = served(LONGEST, u64::MAX);
+    let (shared, calls, serving) = served(NOT_DUE, u64::MAX);
     taken(&calls);
     shared.change(|turn| turn.over = Some(Over::Machine { whole: false }));
     serving.join().expect("the steps end");

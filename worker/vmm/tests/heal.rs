@@ -19,7 +19,7 @@ use virtax_vmm::healing_answer::State;
 use virtax_vmm::*;
 
 /// A step so long that few end while a test looks at one.
-const LONG: u32 = 3_000;
+const LONG: u32 = 2_000;
 
 fn number(name: &str, otherwise: u64) -> u64 {
     std::env::var(name)
@@ -186,64 +186,90 @@ async fn a_hit_on_the_parity_is_made_again_while_the_machine_runs() {
     tried.end().await;
 }
 
-/// While a step is being made safe nothing it did is outside: no frame at the
-/// host's end of the tap, no write in the storage server's pool, though the
-/// machine was told the write is on its disk. Both are there once it is safe.
+/// While a step is being made safe nothing it did is outside, nor what the
+/// machine does meanwhile: no frame at the host's end of the tap, no write in
+/// what the storage server wrote, though the machine was told the write is on
+/// its disk. All of it is there once its step is safe.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
 async fn what_a_step_did_is_seen_outside_only_once_the_step_is_safe() {
     let mut tried = Try::boot().await;
     let numbered = Numbered::new();
     let _asking = tried.works(Some(&numbered)).await;
-    tried.vmm.heal(200).await.expect("healing is turned on");
+    // The steps held below last longer than the machine waits for a neighbour
+    // to answer, and it would drop what it has for the host.
+    let tap = format!("/sys/class/net/{}/address", wanted("VIRTAX_TRY_TAP"));
+    let host = std::fs::read_to_string(tap).expect("the tap's address");
+    let knows = format!(
+        "arp -s {} {} && echo kn-$((4+5))",
+        common::HOST,
+        host.trim()
+    );
+    let said = tried.vmm.console.runs(&knows).await;
+    assert!(said.contains("kn-9"), "{said}");
+    tried.vmm.heal(LONG).await.expect("healing is turned on");
+    let word = |round: u32, when: &str| format!("{when}-{round}-{}", std::process::id());
+    let writes =
+        |word: &str| format!("yes {word} | head -c 65536 >/{word}; sync; cat /{word} | wc -c");
     for round in 0..3 {
+        // A step has just begun, and is long enough for the write.
+        let before = tried.vmm.healing().await.steps_safe;
+        tried
+            .vmm
+            .healing_until("a step is let out", |healing| healing.steps_safe > before)
+            .await;
+        let of_the_step = word(round, "in-the-step");
+        let said = tried.vmm.console.runs(&writes(&of_the_step)).await;
+        assert!(said.contains("65536"), "{said}");
         let waiting = Waiting::at("hold_heal_safe_read");
         waiting.reached().await;
-        // The step before was let out before this one was cut, and what was
-        // heard of it may still be in the socket.
-        let settled = {
-            let mut last = numbered.number();
-            loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let now = numbered.number();
-                if now == last {
-                    break now;
-                }
-                last = now;
-            }
-        };
-        let word = format!("kept-{round}-{}", std::process::id());
-        let said = tried
-            .vmm
-            .console
-            .runs(&format!(
-                "yes {word} | head -c 65536 >/secret-{round}; sync; cat /secret-{round} | wc -c"
-            ))
-            .await;
+        // The step before was let out before this one was cut.
+        let settled = settled(&numbered).await;
+
+        let since = word(round, "meanwhile");
+        let said = tried.vmm.console.runs(&writes(&since)).await;
         assert!(said.contains("65536"), "{said}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let healing = tried.vmm.healing().await;
-        assert!(healing.pending_frames > 0, "{healing:?}");
-        assert!(healing.safe_step < healing.steps_made, "{healing:?}");
+        assert_eq!(healing.steps_safe + 1, healing.steps_made, "{healing:?}");
+        assert!(
+            healing.pending_frames > 0 && healing.pending_write_bytes > 0,
+            "{healing:?}"
+        );
         assert_eq!(
             numbered.number(),
             settled,
             "a frame of a step not safe is out"
         );
-        assert!(
-            !tried.stored.has(word.as_bytes()),
-            "a write of a step not safe is on the disk"
-        );
+        for word in [&of_the_step, &since] {
+            assert!(
+                !tried.stored.has(word.as_bytes()),
+                "{word}, written in a step not safe, is on the disk"
+            );
+        }
         drop(waiting);
         numbered.beyond(settled + 100).await;
-        let started = Instant::now();
-        while !tried.stored.has(word.as_bytes()) {
-            assert!(
-                started.elapsed() < common::PATIENCE,
-                "the write never lands"
-            );
+        for word in [&of_the_step, &since] {
+            let started = Instant::now();
+            while !tried.stored.has(word.as_bytes()) {
+                assert!(started.elapsed() < common::PATIENCE, "{word} never lands");
+            }
         }
     }
     tried.end().await;
+}
+
+/// The last number heard, once what was let out has all come.
+async fn settled(numbered: &Numbered) -> u64 {
+    let mut last = numbered.number();
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = numbered.number();
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
 }
 
 /// A page written since the safe step is lost: the machine must not go on from
@@ -497,7 +523,7 @@ async fn healing_is_refused_for_memory_that_is_not_the_host_modules() {
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
 async fn an_order_to_heal_that_makes_no_sense_as_the_machine_stands_is_refused() {
     let mut tried = Try::boot().await;
-    for interval in [0, 9, 10_001] {
+    for interval in [0, 9, 2_001] {
         let status = tried.vmm.heal(interval).await.expect_err("no such step");
         assert_eq!(status.code(), Code::InvalidArgument, "{status}");
     }
@@ -546,6 +572,8 @@ async fn a_pause_order_stops_stepping_and_quiet_resume_never_runs_a_paused_machi
             paused.steps_made, paused.steps_safe,
             "a step is left halfway: {paused:?}"
         );
+        // The next step is long due by now, and is not taken.
+        tokio::time::sleep(Duration::from_millis(250)).await;
         // A page lost meanwhile is healed, and wakes the steps' thread.
         if round % 10 == 0 {
             tried.hit("safe", 5000 + round);
@@ -556,7 +584,6 @@ async fn a_pause_order_stops_stepping_and_quiet_resume_never_runs_a_paused_machi
                 })
                 .await;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(!asking.answers(), "a paused machine answers");
         let still = tried.vmm.healing().await;
         assert_eq!(still.steps_made, paused.steps_made, "{still:?}");
