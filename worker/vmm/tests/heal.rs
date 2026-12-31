@@ -618,7 +618,7 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
     let mut asking = tried.works_losing(Some(&numbered), common::PATIENCE).await;
     tried.vmm.heal(STEP).await.expect("healing is turned on");
     let mut told = asking.sound(None, &tried.vmm.console);
-    let first_heard = numbered.number();
+    let mut heard = numbered.number();
     let frames = tried.vmm.frames();
     // The frame each page was last seen in, and for how many steps since.
     let mut known: Vec<(u64, u32)> = frames.now().into_iter().map(|frame| (frame, 0)).collect();
@@ -681,9 +681,10 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
                 given.late += 1;
                 continue;
             }
+            // The machine may have read what is no longer its bytes by now: what
+            // it has said since the check before is not asked for.
             Hit::Lost => {
                 given.lost += 1;
-                given.heard += numbered.number() - first_heard;
                 tried.end().await;
                 return;
             }
@@ -720,6 +721,9 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
         assert!(wrong.is_empty(), "{wrong:?}: {healing:?}");
         // Whatever becomes of the next check, this one left its work unbroken.
         told = asking.sound(Some(told), &tried.vmm.console);
+        let now = numbered.number();
+        given.heard += now - heard;
+        heard = now;
         given.longest = given.longest.max(told.late / 1000);
         given.server = given.server.max(witness.longest() / 1000);
         let may = u64::try_from(most.as_nanos()).expect("a while") + witness.longest();
@@ -737,7 +741,6 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
         .expect("healing is turned off");
     asking.sound(Some(told), &tried.vmm.console);
     let heard = numbered.number();
-    given.heard += heard - first_heard;
     numbered.beyond(heard + 100).await;
     tried.end().await;
 }
