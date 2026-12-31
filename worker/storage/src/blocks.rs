@@ -758,7 +758,13 @@ impl Blocks {
             return Ok(0);
         };
         let stopping = kept.clone();
-        blocking(move || stopping.stop_keeping()).await?;
+        // The rings are taken from again at once: once the writes are kept no
+        // longer nothing names them, and no Go could be asked for.
+        blocking(move || {
+            stopping.stop_keeping()?;
+            stopping.go()
+        })
+        .await?;
         let _attached = locked(&self.inner.attached);
         let mut pending = locked(&self.inner.pending);
         if pending

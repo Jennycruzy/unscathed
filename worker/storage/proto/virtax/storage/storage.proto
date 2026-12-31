@@ -17,8 +17,9 @@ service Storage {
   // order they came, until their step is committed to the disk or given up.
   // Each may be sent again when its answer was lost.
   //
-  // Has the volume's writes kept pending from here on, or no longer. After
-  // it nothing is taken from the volume's rings until a Go.
+  // Has the volume's writes kept pending from here on, or no longer. Once
+  // they are kept, nothing is taken from the volume's rings until a Go; once
+  // they are kept no longer, the rings are taken from again at once.
   rpc Pend(PendRequest) returns (PendAnswer);
   // Ends a step: what was taken is answered, and nothing is taken until a Go.
   rpc Cut(CutRequest) returns (CutAnswer);

@@ -195,6 +195,34 @@ async fn on_a_server(run: impl FnOnce(StorageClient<Channel>, PathBuf) + Send + 
     server.stop().await;
 }
 
+/// Kept no longer, the writes are taken and answered at once, without a Go,
+/// which nothing pending could name; and what a machine writes then is on the
+/// disk when it is answered.
+#[tokio::test]
+async fn writes_kept_no_longer_are_taken_again_without_a_go() {
+    on_a_server(|storage, blocks| {
+        let orders = Orders::begin(&storage, 0);
+        let mut machine = Machine::new();
+        let vmm = Vmm::connect(&socket(&blocks), &mut machine, 0);
+        orders.go().expect("gone on");
+        machine.write(&vmm, 2);
+        orders.cut(1).expect("cut");
+        orders.commit(1).expect("committed");
+        orders
+            .runtime
+            .block_on(orders.storage.clone().pend(PendRequest {
+                volume: VOLUME.to_owned(),
+                on: false,
+                step: 0,
+            }))
+            .expect("the writes are kept no longer");
+        assert!(is_not_pending(orders.go()), "nothing is left to go on");
+        machine.write(&vmm, 4);
+        assert_eq!(machine.not_as_written(&vmm), Vec::<u64>::new());
+    })
+    .await;
+}
+
 /// The link breaks and the storage server lives: attached again by the same
 /// vmm, the volume is served with every write kept, under the same number,
 /// and a step cut before is committed after.
