@@ -580,6 +580,13 @@ impl Try {
     /// Starts try/unbroken.c in the machine, which sends numbered datagrams to
     /// `numbered` if there is one.
     pub async fn works(&self, numbered: Option<&Numbered>) -> Asking {
+        self.works_losing(numbered, Duration::from_secs(1)).await
+    }
+
+    /// As [`Try::works`], in a machine that may lose `most` of its time at once.
+    /// One that goes back loses the time since its safe step, and try/unbroken.c
+    /// holds a sleep that ends later than this for broken.
+    pub async fn works_losing(&self, numbered: Option<&Numbered>, most: Duration) -> Asking {
         let to = numbered.map_or(String::new(), |numbered| {
             format!("{HOST} {}", numbered.port)
         });
@@ -587,7 +594,8 @@ impl Try {
         self.vmm
             .console
             .type_line(&format!(
-                "dd if=/dev/vdb of=/unbroken bs=1M count=1 2>/dev/null; chmod 755 /unbroken; /unbroken / {to} &"
+                "dd if=/dev/vdb of=/unbroken bs=1M count=1 2>/dev/null; chmod 755 /unbroken; UNBROKEN_LATE_MS={} /unbroken / {to} &",
+                most.as_millis()
             ))
             .await;
         self.vmm.console.wait_since("unbroken: running", from).await;

@@ -4,6 +4,8 @@
 // the disk read back past the page cache, and answers to the host by UDP. Given
 // an address and a port, a seventh sends the host numbered datagrams there.
 // Usage: unbroken DIRECTORY [ADDRESS PORT], the directory on the disk to write to.
+// UNBROKEN_LATE_MS is how late a sleep may end, 1000 unless given: a machine set
+// back loses the time since the state it is set back to.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -33,6 +35,7 @@ struct told {
 };
 
 static _Atomic uint64_t marked, broken, sums, clocks, sleeps, disk, late, gap;
+static uint64_t latest = SECOND;
 
 static void wrong(const char *format, ...)
 {
@@ -145,8 +148,8 @@ static void *watching(void *unused)
 	return NULL;
 }
 
-/* A sleep ends no sooner than asked, and within a second of it: a timer that
- * was lost ends it never. */
+/* A sleep ends no sooner than asked, and within a second of it, or what the
+ * machine may lose at once: a timer that was lost ends it never. */
 static void *sleeping(void *unused)
 {
 	(void)unused;
@@ -159,7 +162,7 @@ static void *sleeping(void *unused)
 		took = at(CLOCK_MONOTONIC) - from;
 		if (took < 1000000)
 			wrong("a sleep of 1 ms ended after %llu ns", (unsigned long long)took);
-		if (took > SECOND)
+		if (took > latest)
 			wrong("a sleep of 1 ms ended after %llu ms", (unsigned long long)took / 1000000);
 		if (took > late)
 			late = took;
@@ -288,6 +291,8 @@ int main(int count, char **arguments)
 	}
 	if (count == 4)
 		to.sin_port = htons(atoi(arguments[3]));
+	if (getenv("UNBROKEN_LATE_MS"))
+		latest = strtoull(getenv("UNBROKEN_LATE_MS"), NULL, 10) * 1000000ULL;
 	if (pthread_create(&thread, NULL, summing, NULL) || pthread_create(&thread, NULL, watching, NULL) ||
 	    pthread_create(&thread, NULL, sleeping, NULL) ||
 	    pthread_create(&thread, NULL, writing, arguments[1]) ||

@@ -284,7 +284,10 @@ const SHORT: u32 = 300;
 async fn a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on() {
     let mut tried = Try::boot().await;
     let numbered = Numbered::new();
-    let mut asking = tried.works(Some(&numbered)).await;
+    // The machine goes back over a step that long, and one before it that may
+    // not be safe yet.
+    let most = Duration::from_millis(u64::from(3 * LONG));
+    let mut asking = tried.works_losing(Some(&numbered), most).await;
     // Steps long enough for a write to be made, and lost, within one.
     tried.vmm.heal(LONG).await.expect("healing is turned on");
     let mut told = asking.sound(None, &tried.vmm.console);
