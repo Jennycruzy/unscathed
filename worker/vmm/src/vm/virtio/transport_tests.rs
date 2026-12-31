@@ -1905,3 +1905,86 @@ fn a_block_whose_link_is_down_is_set_back_and_joined_as_it_starts() {
         "with what its driver took"
     );
 }
+
+fn rings(rings: &[(u32, u32)]) -> Vec<virtax_storage::RingStands> {
+    rings
+        .iter()
+        .map(|&(ring, next)| virtax_storage::RingStands { ring, next })
+        .collect()
+}
+
+/// A block stands for the cut of a step where its storage server says its
+/// rings do, and it is not started anew for it; its state is refused while it
+/// runs, before the cut and after.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_stands_where_its_storage_server_says_and_its_state_is_refused_while_it_runs() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = transport(&activated);
+    started(&mut device, 0x1000);
+    let refused = device.save_standing().expect_err("it runs");
+    assert!(refused.to_string().contains("root runs on"), "{refused}");
+    device
+        .stand()
+        .expect("a block is left to its storage server");
+    assert!(!device.stands());
+
+    device.stands_at(&rings(&[(0, 7)]));
+    assert!(device.stands());
+    let saved = device.save_standing().expect("it stands");
+    let queue = &saved.transport.expect("a transport").queues[0];
+    let position = queue.position.expect("it stands somewhere");
+    assert_eq!((position.next_avail, position.next_used), (7, 7));
+    device.go_on().expect("it goes on");
+    assert!(!device.stands());
+    device.save_standing().expect_err("it runs on");
+    assert_eq!(activated.load(Ordering::SeqCst), 1, "it was never stopped");
+}
+
+/// A ring its storage server says nothing of, or that the device does not have,
+/// is one that may go on: the block does not stand.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_with_a_ring_its_storage_server_did_not_stop_does_not_stand() {
+    let mut device = transport(&Arc::default());
+    started(&mut device, 0x1000);
+    for said in [&[][..], &[(1, 7)], &[(0, 1 << 16)]] {
+        device.stands_at(&rings(said));
+        assert!(!device.stands(), "{said:?}");
+    }
+}
+
+/// What a storage server said of the rings of a device its driver reset and
+/// started since is not where the new ones stand.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_block_its_driver_starts_again_stands_no_more() {
+    let mut device = transport(&Arc::default());
+    started(&mut device, 0x1000);
+    device.stands_at(&rings(&[(0, 7)]));
+    let before = device.started();
+    device.write_common(0x14, 0);
+    assert!(device.stands(), "a device reset does nothing");
+    started(&mut device, 0x1000);
+    assert!(!device.stands());
+    assert_eq!(device.started(), before + 1);
+}
+
+/// Any other device is quieted for the cut, and goes on after it.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_device_that_is_no_block_is_quiet_for_the_cut_and_goes_on() {
+    let activated = Arc::new(AtomicUsize::new(0));
+    let label = Label {
+        kind: saved::Kind::Balloon,
+        name: String::from("balloon"),
+    };
+    let mut device = transport_of(label, &activated, &Arc::default(), memory());
+    started(&mut device, 0x1000);
+    device.stand().expect("it is quiet");
+    assert!(device.stands());
+    device.save_standing().expect("its state is taken");
+    device.go_on().expect("it goes on");
+    assert!(!device.stands() && device.running());
+    assert_eq!(activated.load(Ordering::SeqCst), 2, "started once more");
+}

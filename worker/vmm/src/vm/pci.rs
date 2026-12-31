@@ -595,6 +595,57 @@ impl Root {
         Ok(saved)
     }
 
+    /// The block `name`.
+    pub fn block(&mut self, name: &str) -> Option<&mut super::virtio::Transport> {
+        self.functions()
+            .find(|function| {
+                function.label().kind == saved::Kind::Block && function.label().name == name
+            })
+            .and_then(|function| function.transport())
+    }
+
+    /// Has every device but the blocks stand still for the cut of a step
+    /// ([`super::virtio::Transport::stand`]).
+    pub fn stand(&mut self) -> anyhow::Result<()> {
+        self.functions()
+            .try_for_each(|function| match function.transport() {
+                Some(transport) => transport.stand(),
+                None => function.quiesce(),
+            })
+    }
+
+    /// Saves every device where it stands, quieting none: refused if one runs
+    /// on.
+    pub fn save_standing(&mut self) -> anyhow::Result<Vec<saved::Device>> {
+        self.functions
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(slot, function)| Some((slot, function.as_mut()?)))
+            .map(|(slot, function)| {
+                let mut saved = match function.transport() {
+                    Some(transport) => transport.save_standing()?,
+                    None => function.save()?,
+                };
+                saved.slot = u32::try_from(slot)?;
+                Ok(saved)
+            })
+            .collect()
+    }
+
+    /// Lets every device that stands still for a cut go on, whatever one of
+    /// them fails: the first failure.
+    pub fn go_on(&mut self) -> anyhow::Result<()> {
+        self.functions()
+            .map(|function| match function.transport() {
+                Some(transport) => transport.go_on(),
+                None => {
+                    function.thaw();
+                    Ok(())
+                }
+            })
+            .fold(Ok(()), Result::and)
+    }
+
     /// Quiets every device, all of them at once, and adds what each took to
     /// `steps`, under the device's name.
     pub fn quiesce_timed(&mut self, steps: &mut Vec<(String, u128)>) -> anyhow::Result<()> {

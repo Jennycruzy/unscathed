@@ -388,6 +388,11 @@ pub struct Transport {
     /// Whether the device was set back to a state it had before, and has not
     /// started since: its next start is told so.
     stepped_back: bool,
+    /// Where its queues stand while the running device stands still for the
+    /// cut of a step, served by what serves it still ([`Transport::stand`]).
+    standing: Option<Positions>,
+    /// How many times the device was started.
+    started: u64,
 }
 
 /// Whether a driver's `queue` can be handed to its device: inside the
@@ -527,6 +532,8 @@ impl Transport {
             begun: false,
             started_again: false,
             stepped_back: false,
+            standing: None,
+            started: 0,
         })
     }
 
@@ -693,6 +700,7 @@ impl Transport {
             self.started_again = true;
             self.unjoined = false;
             self.held = None;
+            self.standing = None;
             let ended = self.backend.reset();
             self.ending = std::mem::take(&mut self.ending).and(ended);
             self.config_changed();
@@ -714,6 +722,7 @@ impl Transport {
             tracing::warn!(device = %self.label.name, "a driver starts a device it did not reset since it last started it: the device needs a reset");
             self.status |= NEEDS_RESET;
             self.started_again = true;
+            self.standing = None;
             let ended = self.backend.reset();
             self.ending = std::mem::take(&mut self.ending).and(ended);
             self.config_changed();
@@ -759,6 +768,8 @@ impl Transport {
         positions: &[Option<Position>],
     ) -> Result<(), Unstarted> {
         self.begun = true;
+        self.standing = None;
+        self.started += 1;
         let queues = self
             .queues_from(activated, positions)
             .map_err(Unstarted::Queues)?;
@@ -852,6 +863,7 @@ impl Transport {
         let ended = self.backend.reset();
         self.ending = std::mem::take(&mut self.ending).and(ended);
         self.held = None;
+        self.standing = None;
         self.lost = false;
         self.unjoined = false;
         self.unusable = false;
@@ -887,6 +899,7 @@ impl Transport {
 
     pub fn quiesce(&mut self) -> anyhow::Result<()> {
         if self.held.is_none() && self.running() {
+            self.standing = None;
             match self.backend.quiesce() {
                 Ok(positions) => self.held = Some(positions),
                 Err(error) if error.downcast_ref::<vhost_user::InFlight>().is_some() => {
@@ -1007,12 +1020,78 @@ impl Transport {
     /// quiet, until the machine's resume.
     pub fn cut(&mut self, step: u64) -> anyhow::Result<Positions> {
         let cut = self.net()?.cut(step)?;
-        Ok(self.held.clone().unwrap_or(cut))
+        if let Some(held) = &self.held {
+            return Ok(held.clone());
+        }
+        self.standing = self.running().then(|| cut.clone());
+        Ok(cut)
     }
 
     /// Lets a net that stands still for a cut go on.
     pub fn go(&mut self) -> anyhow::Result<()> {
+        self.standing = None;
         self.net()?.go()
+    }
+
+    /// Has the device stand still for the cut of a step, the machine running or
+    /// not: nothing it does changes the machine's memory until
+    /// [`Self::go_on`]. A net that keeps its frames pending is left as it is
+    /// set up, and any other device quieted. A block does not stand by this: its
+    /// storage server stops it, and says where ([`Self::stands_at`]).
+    pub fn stand(&mut self) -> anyhow::Result<()> {
+        if self.stands() || self.label.kind == saved::Kind::Block {
+            return Ok(());
+        }
+        match self.backend.net().filter(|net| net.pends()) {
+            Some(net) => self.standing = Some(net.stand()?),
+            None => self.quiesce()?,
+        }
+        Ok(())
+    }
+
+    /// Takes what the storage server answered of where this block's rings
+    /// stand. The block stands only if each ring its driver set is among them:
+    /// one whose link broke has none.
+    pub fn stands_at(&mut self, rings: &[virtax_storage::RingStands]) {
+        let mut positions: Positions = vec![None; self.settings.len()];
+        for stands in rings {
+            let (Ok(ring), Ok(next)) = (usize::try_from(stands.ring), u16::try_from(stands.next))
+            else {
+                continue;
+            };
+            if let Some(position) = positions.get_mut(ring) {
+                *position = Some(Position::settled(next));
+            }
+        }
+        let whole = self
+            .settings
+            .iter()
+            .zip(&positions)
+            .all(|(setting, position)| !setting.enabled || position.is_some());
+        self.standing = (whole && self.running() && !self.lost).then_some(positions);
+    }
+
+    /// Whether nothing the device does can change the machine's memory: it
+    /// stands still, or is quiet, or does not run.
+    pub fn stands(&self) -> bool {
+        !self.running() || self.held.is_some() || self.standing.is_some()
+    }
+
+    /// How many times the device was started, for what is asked about its rings
+    /// to be known to be of these ones.
+    pub fn started(&self) -> u64 {
+        self.started
+    }
+
+    /// Lets a device that stands still for a cut go on.
+    pub fn go_on(&mut self) -> anyhow::Result<()> {
+        if self.standing.take().is_some()
+            && let Some(net) = self.backend.net()
+        {
+            net.go()?;
+        }
+        self.thaw();
+        Ok(())
     }
 
     /// Starts a block whose driver's start found its storage server out of
@@ -1087,7 +1166,22 @@ impl Transport {
 
     pub fn save(&mut self) -> anyhow::Result<saved::Device> {
         self.quiesce()?;
-        let held = self.held.as_deref().unwrap_or_default();
+        self.save_standing()
+    }
+
+    /// The device's state while it stands: a device that runs on is refused,
+    /// since where its queues are is not known, nor what it writes next.
+    pub fn save_standing(&self) -> anyhow::Result<saved::Device> {
+        anyhow::ensure!(
+            self.stands(),
+            "{} runs on while its state is taken",
+            self.label.name
+        );
+        let held = self
+            .held
+            .as_deref()
+            .or(self.standing.as_deref())
+            .unwrap_or_default();
         let queues = self
             .settings
             .iter()

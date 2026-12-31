@@ -266,6 +266,11 @@ impl Net {
         Ok(())
     }
 
+    /// Whether the machine's frames are kept pending.
+    pub fn pends(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn quiet(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.pairs.is_empty() && self.serving.is_none(),
@@ -274,18 +279,18 @@ impl Net {
         Ok(())
     }
 
-    /// Ends step `step` of the frames kept pending, and has the net stand still
-    /// until [`Self::go`]: nothing here or in vhost-net reads or writes the
-    /// machine's memory meanwhile. Answers where each ring stands. What serves
-    /// the rings is left as it is set up; a net already quiet only has its
-    /// frames cut.
+    /// Has the net stand still until [`Self::go`]: nothing here or in vhost-net
+    /// reads or writes the machine's memory meanwhile. Answers where each ring
+    /// stands; asked again before the net goes on, the same. What serves the
+    /// rings is left as it is set up.
     ///
-    /// Refused, the net goes on. If vhost-net fails, it stands still until it is
-    /// quieted and started again.
-    pub fn cut(&mut self, step: u64) -> anyhow::Result<Positions> {
-        let Some(pending) = self.pending.clone() else {
-            anyhow::bail!("the net's frames are not kept pending");
-        };
+    /// If vhost-net fails, the net stands still until it is quieted and started
+    /// again.
+    pub fn stand(&mut self) -> anyhow::Result<Positions> {
+        anyhow::ensure!(
+            self.pending.is_some(),
+            "the net's frames are not kept pending"
+        );
         let mut positions = vec![None; usize::from(self.queues())];
         if let Some(serving) = &self.serving {
             let [transmit, control] = serving.stand();
@@ -293,11 +298,27 @@ impl Net {
             positions[usize::from(self.pairs()) * 2] = control;
         }
         if let Some(pair) = self.pairs.first() {
-            pair.vhost.set_backend(RECEIVE, None)?;
-            let next = u16::try_from(pair.vhost.get_vring_base(RECEIVE)?)?;
+            let next = match self.standing {
+                Some(next) => next,
+                None => {
+                    pair.vhost.set_backend(RECEIVE, None)?;
+                    u16::try_from(pair.vhost.get_vring_base(RECEIVE)?)?
+                }
+            };
             self.standing = Some(next);
             positions[RECEIVE] = Some(Position::settled(next));
         }
+        Ok(positions)
+    }
+
+    /// Ends step `step` of the frames kept pending, and has the net stand still
+    /// as [`Self::stand`] does; a net already quiet only has its frames cut.
+    /// Refused, the net goes on.
+    pub fn cut(&mut self, step: u64) -> anyhow::Result<Positions> {
+        let positions = self.stand()?;
+        let Some(pending) = self.pending.clone() else {
+            anyhow::bail!("the net's frames are not kept pending");
+        };
         if let Err(refused) = pending.cut(step) {
             self.go()?;
             return Err(refused.into());
