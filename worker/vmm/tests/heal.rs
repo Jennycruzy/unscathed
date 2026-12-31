@@ -13,7 +13,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Checks, Numbered, Shape, Try, Waiting, hook, wanted};
+use common::{Checks, Elsewhere, Numbered, Shape, Try, Waiting, hook, wanted};
 use tonic::{Code, Status};
 use virtax_vmm::healing_answer::State;
 use virtax_vmm::*;
@@ -666,6 +666,41 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
     asking.sound(Some(last), &tried.vmm.console);
     let heard = numbered.number();
     numbered.beyond(heard + 100).await;
+    tried.end().await;
+}
+
+/// A machine check the machine's processor takes for memory that is not the
+/// machine's is nothing to it: with healing off and with it on it works on, and
+/// goes back for none.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal with VIRTAX_TRY_MACHINE_CHECKS=1: needs what the others need, and try/machine-check outside this server"]
+async fn machine_check_of_memory_elsewhere_is_nothing_to_the_machine() {
+    let mut checks = Checks::new();
+    let mut tried = Try::boot().await;
+    let mut asking = tried.works(None).await;
+    let mut told = asking.sound(None, &tried.vmm.console);
+    for on in [false, true] {
+        if on {
+            tried.vmm.heal(SHORT).await.expect("healing is turned on");
+        }
+        let (mut taken, started) = (0, Instant::now());
+        while taken < 5 {
+            assert!(started.elapsed() < common::PATIENCE, "{taken} are taken");
+            let elsewhere = Elsewhere::new();
+            if checks.hit(elsewhere.frame()).is_some() {
+                taken += 1;
+                told = asking.sound(Some(told), &tried.vmm.console);
+            }
+        }
+        println!("\nvirtax-try: {taken} machine checks of memory elsewhere, healing on: {on}: the machine works on");
+    }
+    let healing = tried.vmm.healing().await;
+    assert_eq!(healing.state(), State::On, "{healing:?}");
+    assert_eq!(
+        (healing.hits_found, healing.stepped_back),
+        (0, 0),
+        "{healing:?}"
+    );
     tried.end().await;
 }
 

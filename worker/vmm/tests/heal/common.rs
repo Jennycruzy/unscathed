@@ -279,7 +279,9 @@ impl Drop for Console {
         if std::thread::panicking() {
             // What the machine itself says of it.
             let seen = self.seen();
-            let last: Vec<_> = seen.lines().rev().take(30).collect();
+            let lines = std::env::var("VIRTAX_TRY_LINES").ok();
+            let lines = lines.and_then(|lines| lines.parse().ok()).unwrap_or(30);
+            let last: Vec<_> = seen.lines().rev().take(lines).collect();
             eprintln!("the machine's console, its last lines:");
             for line in last.iter().rev() {
                 eprintln!("    {line}");
@@ -1094,6 +1096,48 @@ impl Frames {
             .map(|entry| u64::from_le_bytes(*entry))
             .map(|entry| (entry >> 63) * (entry & ((1 << 55) - 1)))
             .collect()
+    }
+}
+
+/// A page of this process's own, whose frame no machine has a part in.
+pub struct Elsewhere(*mut libc::c_void);
+
+impl Elsewhere {
+    pub fn new() -> Self {
+        // SAFETY: a mapping of its own, one page long, written once while it is
+        // there; nothing reads it after.
+        let page = unsafe {
+            let page = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(page, libc::MAP_FAILED, "a page");
+            page.cast::<u8>().write_volatile(1);
+            page
+        };
+        Self(page)
+    }
+
+    pub fn frame(&self) -> u64 {
+        use std::os::unix::fs::FileExt;
+        let mut entry = [0; 8];
+        std::fs::File::open("/proc/self/pagemap")
+            .and_then(|pages| pages.read_exact_at(&mut entry, self.0.addr() as u64 / 4096 * 8))
+            .expect("this process's pages are read");
+        let frame = u64::from_le_bytes(entry) & ((1 << 55) - 1);
+        assert_ne!(frame, 0, "its frame is told to root");
+        frame
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `new` made, which nothing uses any more.
+        unsafe { libc::munmap(self.0, 4096) };
     }
 }
 
