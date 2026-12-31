@@ -1,0 +1,914 @@
+//! What the tests of a healed machine share: a storage server in a process of
+//! its own over a pool in a file, a vmm in another, given its orders, a machine
+//! whose memory is the host module's and whose disks are that storage
+//! server's, and the host's end of its net.
+
+use std::net::UdpSocket;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+use tokio_util::sync::CancellationToken;
+use tonic::transport::Channel;
+use virtax_host_module::{Control, MemoryLayerName, MemoryName, Region};
+use virtax_machine::proto as machine;
+use virtax_program::testing::{Running, unix};
+use virtax_storage::storage_link_client::StorageLinkClient;
+use virtax_storage::{
+    AnyLayer, Asked, Layer, Segment, SegmentAnswer, Sockets, TalkRequest, Volume, VolumeAnswer,
+    answered, any_layer, asked, layer, segment, talk_answer, talk_request,
+};
+use virtax_vmm::vmm_client::VmmClient;
+use virtax_vmm::*;
+
+pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const MEMORY: u64 = 256 << 20;
+/// The machine's address, and the host's on its tap.
+const ADDRESS: &str = "10.99.0.2";
+pub const HOST: &str = "10.99.0.1";
+const POOL: u64 = 4 << 30;
+const UP: &str = "virtax-guest: up";
+const MIB: u64 = 1 << 20;
+
+pub fn wanted(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+/// Set, this program serves the storage of the directory it names.
+const SERVES: &str = "VIRTAX_TRY_SERVES";
+
+/// The storage server's process: what the worker's `storage` runs, with the
+/// configuration and the sockets of a test.
+#[test]
+#[ignore = "the storage server of the other tests, which they start"]
+fn helper_storage_server() {
+    let Some(directory) = std::env::var_os(SERVES).map(PathBuf::from) else {
+        return;
+    };
+    virtax_program::logs();
+    // Its pool is a sparse file: what the host has free besides is not its own
+    // to keep.
+    virtax_storage::reserve_for_tests(64 * MIB);
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let config =
+        virtax_storage::Config::load(&directory.join("storage.toml")).expect("its configuration");
+    let sockets = Sockets {
+        blocks: directory.join("blocks.sock"),
+        link: directory.join("link.sock"),
+    };
+    runtime
+        .block_on(virtax_storage::serve(
+            config,
+            virtax_storage::memory::module(),
+            &sockets,
+            CancellationToken::new(),
+        ))
+        .expect("the storage server serves");
+}
+
+/// A storage server's process, and the worker it asks about its volumes.
+pub struct Stored {
+    process: std::process::Child,
+    pub directory: tempfile::TempDir,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        self.worker.abort();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Stored {
+    async fn start() -> Self {
+        let directory = tempfile::tempdir().expect("a directory");
+        let at = directory.path();
+        let local = at.join("local");
+        std::fs::create_dir(&local).expect("a directory");
+        std::fs::write(
+            local.join("store"),
+            "id = \"a-store-the-worker-knows\"\nfresh = false\n\n[behind]\n",
+        )
+        .expect("the store is known");
+        std::fs::write(
+            at.join("storage.toml"),
+            format!(
+                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+                local.display(),
+                at.join("pool").display()
+            ),
+        )
+        .expect("the configuration is written");
+        let process = std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["--ignored", "--exact", "common::helper_storage_server"])
+            .env(SERVES, at)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the storage server starts");
+        let link = at.join("link.sock");
+        let started = Instant::now();
+        while !link.exists() || !at.join("blocks.sock").exists() {
+            assert!(started.elapsed() < PATIENCE, "the storage server listens");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let worker = tokio::spawn(answering(link));
+        Self {
+            process,
+            directory,
+            worker,
+        }
+    }
+
+    /// Whether `bytes` are anywhere in what the storage server wrote to its
+    /// pool.
+    pub fn has(&self, bytes: &[u8]) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut pool = std::fs::File::open(self.directory.path().join("pool")).expect("the pool");
+        let end = pool.metadata().expect("its length").len();
+        let mut piece = vec![0; 4 << 20];
+        let mut at = 0;
+        while at < end {
+            // SAFETY: lseek takes an open descriptor and plain numbers.
+            let data = unsafe { libc::lseek(pool.as_raw_fd(), at.cast_signed(), libc::SEEK_DATA) };
+            let Ok(data) = u64::try_from(data) else {
+                return false;
+            };
+            pool.seek(SeekFrom::Start(data)).expect("the pool");
+            let read = pool.read(&mut piece).expect("the pool is read");
+            if piece[..read].windows(bytes.len()).any(|here| here == bytes) {
+                return true;
+            }
+            // Pieces overlap by what is looked for.
+            at = data + (read.max(bytes.len()) - bytes.len() + 1) as u64;
+        }
+        false
+    }
+}
+
+/// Answers what the storage server at `link` asks of its worker: any volume is
+/// 256 MiB and written here, and its layers get the pool's segments in turn.
+async fn answering(link: PathBuf) {
+    let mut client = StorageLinkClient::new(virtax_program::unix_channel(&link));
+    let (send, receive) = mpsc::unbounded_channel();
+    let mut said = client
+        .talk(UnboundedReceiverStream::new(receive))
+        .await
+        .expect("the storage server talks")
+        .into_inner();
+    let mut held: Vec<(Option<AnyLayer>, Segment)> = Vec::new();
+    while let Ok(Some(said)) = said.message().await {
+        let Some(talk_answer::Said::Asked(Asked {
+            question,
+            ask: Some(ask),
+        })) = said.said
+        else {
+            continue;
+        };
+        let to = match ask {
+            asked::Ask::Volume(asked) => {
+                let live = format!("{}-live", asked.volume);
+                let of = Some(AnyLayer {
+                    kind: Some(any_layer::Kind::Disk(live.clone())),
+                });
+                answered::To::Volume(VolumeAnswer {
+                    volume: Some(Volume {
+                        name: asked.volume,
+                        size: 256 * MIB,
+                        chain: vec![Layer {
+                            layer: live,
+                            is: layer::Is::Live.into(),
+                        }],
+                        open: Some("worker-test".to_owned()),
+                        left: None,
+                    }),
+                    segments: held
+                        .iter()
+                        .filter(|(layer, _)| *layer == of)
+                        .map(|(_, segment)| segment.clone())
+                        .collect(),
+                })
+            }
+            asked::Ask::Segment(asked)
+                if (held.len() as u64 + 1) * virtax_storage::engine::SEGMENT <= POOL =>
+            {
+                let segment = Segment {
+                    on: "scratch".to_owned(),
+                    at: held.len() as u64 * virtax_storage::engine::SEGMENT,
+                    r#use: Some(segment::Use::Held(virtax_storage::Held {
+                        by: "worker-test".to_owned(),
+                        layer: asked.layer.clone(),
+                    })),
+                };
+                held.push((asked.layer, segment.clone()));
+                answered::To::Segment(SegmentAnswer {
+                    segment: Some(segment),
+                })
+            }
+            _ => answered::To::None(virtax_storage::PoolFull {}),
+        };
+        let _gone = send.send(TalkRequest {
+            from_worker: Some(talk_request::FromWorker::Answered(
+                virtax_storage::Answered {
+                    question,
+                    to: Some(to),
+                },
+            )),
+        });
+    }
+}
+
+pub struct Console {
+    seen: Arc<Mutex<String>>,
+    typing: mpsc::Sender<ConsoleRequest>,
+    reading: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.reading.abort();
+    }
+}
+
+impl Console {
+    async fn open(vmm: &mut VmmClient<Channel>) -> Self {
+        let (typing, typed) = mpsc::channel(16);
+        let mut written = vmm
+            .console(ReceiverStream::new(typed))
+            .await
+            .expect("the vmm opens its console")
+            .into_inner();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let filling = seen.clone();
+        let reading = tokio::spawn(async move {
+            while let Ok(Some(characters)) = written.message().await {
+                filling
+                    .lock()
+                    .expect("the lock is not poisoned")
+                    .push_str(&String::from_utf8_lossy(&characters.bytes));
+            }
+        });
+        Self {
+            seen,
+            typing,
+            reading,
+        }
+    }
+
+    pub fn seen(&self) -> String {
+        self.seen.lock().expect("the lock is not poisoned").clone()
+    }
+
+    /// Waits for `wanted` in what the machine writes after `from`.
+    pub async fn wait_since(&self, wanted: &str, from: usize) {
+        let started = Instant::now();
+        while !self.seen()[from..].contains(wanted) {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the machine never wrote {wanted:?}:\n{}",
+                &self.seen()[from..]
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub async fn type_line(&self, line: &str) {
+        self.typing
+            .send(ConsoleRequest {
+                typed: Some(Characters {
+                    bytes: format!("{line}\n").into_bytes(),
+                }),
+            })
+            .await
+            .expect("the console takes what is typed");
+    }
+
+    /// Types `command`, and answers what the machine writes until it is done.
+    pub async fn runs(&self, command: &str) -> String {
+        let from = self.seen().len();
+        // What is typed is echoed: the word waited for is not in it.
+        self.type_line(&format!("{command}; echo done-$((40+2))"))
+            .await;
+        self.wait_since("done-42", from).await;
+        self.seen()[from..].to_owned()
+    }
+}
+
+/// A vmm's process, given its orders, and the machine it runs.
+pub struct Vmm {
+    pub client: VmmClient<Channel>,
+    pub console: Console,
+    _running: Running,
+}
+
+impl Vmm {
+    async fn start(blocks: &Path) -> Self {
+        static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = NAMED.fetch_add(1, Ordering::Relaxed);
+        let orders = blocks.with_file_name(format!("orders-{number}.sock"));
+        let mut running = Running::start(
+            &wanted("VIRTAX_TRY_VMM"),
+            &[
+                "--orders",
+                orders.to_str().expect("a path in UTF-8"),
+                "--storage",
+                blocks.to_str().expect("a path in UTF-8"),
+            ],
+        );
+        let mut client = VmmClient::new(unix(&mut running, &orders).await);
+        let console = Console::open(&mut client).await;
+        Self {
+            client,
+            console,
+            _running: running,
+        }
+    }
+
+    pub async fn heal(&mut self, interval_ms: u32) -> Result<(), tonic::Status> {
+        self.client
+            .heal(HealRequest {
+                on: true,
+                interval_ms: Some(interval_ms),
+            })
+            .await
+            .map(drop)
+    }
+
+    pub async fn heal_no_more(&mut self) -> Result<(), tonic::Status> {
+        self.client
+            .heal(HealRequest {
+                on: false,
+                interval_ms: None,
+            })
+            .await
+            .map(drop)
+    }
+
+    pub async fn healing(&mut self) -> HealingAnswer {
+        self.client
+            .healing(HealingRequest {})
+            .await
+            .expect("the vmm says how healing stands")
+            .into_inner()
+    }
+
+    /// Waits until `there` of how healing stands.
+    pub async fn healing_until(
+        &mut self,
+        what: &str,
+        there: impl Fn(&HealingAnswer) -> bool,
+    ) -> HealingAnswer {
+        let started = Instant::now();
+        loop {
+            let healing = self.healing().await;
+            if there(&healing) {
+                return healing;
+            }
+            assert!(started.elapsed() < PATIENCE, "{what}: {healing:?}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Waits until the machine has ended by itself, and answers why.
+    pub async fn ended(&mut self) -> String {
+        let started = Instant::now();
+        loop {
+            let holding = self
+                .client
+                .holding(HoldingRequest::default())
+                .await
+                .expect("the vmm says what it holds")
+                .into_inner();
+            let Some(holding_answer::Holding::Busy(busy)) = holding.holding else {
+                panic!("the vmm holds no machine");
+            };
+            if busy.phase() == machine::Phase::Stopped {
+                return busy.why_ended.unwrap_or_default();
+            }
+            assert!(started.elapsed() < PATIENCE, "the machine does not end");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// How a machine of these tests differs from the usual one: one processor,
+/// memory of the host module's, its disks the storage server's.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub cpus: u32,
+    pub plain_memory: bool,
+    pub host_disks: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            cpus: 1,
+            plain_memory: false,
+            host_disks: false,
+        }
+    }
+}
+
+/// A machine that runs, and all it stands on.
+pub struct Try {
+    pub vmm: Vmm,
+    pub memory: MemoryName,
+    pub stored: Stored,
+    control: Control,
+    region: Region,
+}
+
+impl Try {
+    /// Boots the usual machine from the storage server's disks: its root, and
+    /// one with the program of try/unbroken.c.
+    pub async fn boot() -> Self {
+        Self::shaped(Shape::default()).await
+    }
+
+    pub async fn shaped(shape: Shape) -> Self {
+        virtax_program::logs();
+        let stored = Stored::start().await;
+        let directory = stored.directory.path().to_owned();
+        let blocks = directory.join("blocks.sock");
+        let root = directory.join("root.ext4");
+        std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &root).expect("the root is copied");
+        let program = directory.join("program");
+        let mut bytes = std::fs::read(wanted("VIRTAX_TRY_PROGRAM")).expect("the program");
+        assert!(bytes.len() as u64 <= MIB, "the machine copies a MiB");
+        bytes.resize(MIB as usize, 0);
+        std::fs::write(&program, bytes).expect("the program is copied");
+        if !shape.host_disks {
+            // A machine of its own writes the disks into the storage server's
+            // volumes, as any machine writes its disks.
+            let mut writer = Vmm::start(&blocks).await;
+            let files = [("root", Some(&root)), ("program", Some(&program))];
+            writer
+                .boots(
+                    1,
+                    None,
+                    "ro",
+                    &[files[0], files[1], ("first", None), ("second", None)],
+                )
+                .await;
+            let said = writer
+                .console
+                .runs("dd if=/dev/vda of=/dev/vdc bs=1M conv=fsync && dd if=/dev/vdb of=/dev/vdd bs=1M conv=fsync && echo writ-$((4+5))")
+                .await;
+            assert!(said.contains("writ-9"), "{said}");
+            writer
+                .client
+                .stop(StopRequest::default())
+                .await
+                .expect("the writer stops");
+        }
+
+        let control = Control::open().expect("the host module is loaded");
+        let name = format!("virtax-heal-{}", std::process::id());
+        let own = MemoryLayerName::try_from(format!("{name}-own")).expect("a layer's name");
+        let region = control
+            .create(virtax_machine::Bytes(MEMORY), &[], &own)
+            .expect("the module answers")
+            .expect("a region is made");
+        let memory = MemoryName::try_from(name).expect("a memory's name");
+        control
+            .map(&region.name, &memory, virtax_machine::Bytes(0))
+            .expect("the module answers")
+            .expect("the region is mapped");
+        let mut vmm = Vmm::start(&blocks).await;
+        let disks = match shape.host_disks {
+            true => [("root", Some(&root)), ("program", Some(&program))],
+            false => [("first", None), ("second", None)],
+        };
+        vmm.boots(
+            shape.cpus,
+            (!shape.plain_memory).then_some(&memory),
+            "rw",
+            &disks,
+        )
+        .await;
+        Self {
+            vmm,
+            memory,
+            stored,
+            control,
+            region,
+        }
+    }
+
+    /// Starts try/unbroken.c in the machine, which sends numbered datagrams to
+    /// `numbered` if there is one.
+    pub async fn works(&self, numbered: Option<&Numbered>) -> Asking {
+        let to = numbered.map_or(String::new(), |numbered| {
+            format!("{HOST} {}", numbered.port)
+        });
+        let from = self.vmm.console.seen().len();
+        self.vmm
+            .console
+            .type_line(&format!(
+                "dd if=/dev/vdb of=/unbroken bs=1M count=1 2>/dev/null; chmod 755 /unbroken; /unbroken / {to} &"
+            ))
+            .await;
+        self.vmm.console.wait_since("unbroken: running", from).await;
+        Asking::new()
+    }
+
+    /// Has the module destroy the bytes of a page that is in `place`, the first
+    /// there from `index` on, and answers which.
+    pub fn hit(&self, place: &str, index: u64) -> u64 {
+        for page in index..MEMORY / 4096 {
+            let asked = format!("{} 0 {place} {page}\n", self.memory);
+            if std::fs::write(hook("heal_hit"), asked).is_ok() {
+                return page;
+            }
+        }
+        panic!("no {place} page from {index} on");
+    }
+
+    /// Has the module destroy the bytes of that very page, as `hook` does.
+    pub fn destroys(&self, by: &str, place: &str, page: u64) {
+        std::fs::write(hook(by), format!("{} 0 {place} {page}\n", self.memory))
+            .unwrap_or_else(|error| panic!("{place} {page}: {error}"));
+    }
+
+    /// The bytes the host holds for the machine's memory.
+    pub fn held(&self) -> u64 {
+        self.control
+            .regions()
+            .expect("the module answers")
+            .expect("the module tells its regions")
+            .into_iter()
+            .find(|listed| listed.region == self.region.name)
+            .map(|listed| listed.held.0)
+            .expect("the machine's region")
+    }
+
+    pub async fn held_below(&self, most: u64) {
+        let started = Instant::now();
+        while self.held() > most {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the host holds {} bytes for the machine still",
+                self.held()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub async fn end(self) {
+        let Self {
+            vmm,
+            memory,
+            stored,
+            control,
+            region,
+        } = self;
+        drop(vmm);
+        drop(stored);
+        let started = Instant::now();
+        // The vmm's memory goes with its process, a moment after it is reaped,
+        // and the region's own layers with the region.
+        while !matches!(control.remove(&region.name), Ok(Ok(_))) {
+            assert!(started.elapsed() < PATIENCE, "{memory} is not let go of");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A parameter of the host module's, built with its test hooks.
+pub fn hook(name: &str) -> PathBuf {
+    Path::new("/sys/module/virtax_host/parameters").join(name)
+}
+
+/// Sets a hook that has the module wait, and unsets it when dropped, so that a
+/// test that fails leaves nothing waiting.
+pub struct Waiting(PathBuf);
+
+impl Waiting {
+    pub fn at(name: &str) -> Self {
+        let hook = hook(name);
+        std::fs::write(&hook, "1").expect("the module has its test hooks");
+        Self(hook)
+    }
+
+    /// Waits until the module waits there.
+    pub async fn reached(&self) {
+        let started = Instant::now();
+        while std::fs::read_to_string(&self.0).expect("the hook").trim() != "2" {
+            assert!(started.elapsed() < PATIENCE, "nothing came to the hook");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "0");
+    }
+}
+
+impl Vmm {
+    /// Takes and starts a machine whose disks are `disks`, each a file or a
+    /// volume of its name, with its net if its memory is the module's or its
+    /// disks are to be written.
+    async fn boots(
+        &mut self,
+        cpus: u32,
+        memory: Option<&MemoryName>,
+        root: &str,
+        disks: &[(&str, Option<&PathBuf>)],
+    ) {
+        let from = self.console.seen().len();
+        self.client
+            .take(TakeRequest {
+                machine: Some(machine::Machine {
+                    id: "virtax-heal".into(),
+                    cpus,
+                    memory: MEMORY,
+                    most: Some(machine::Most {
+                        cpus,
+                        memory: MEMORY,
+                    }),
+                    blocks: disks
+                        .iter()
+                        .map(|(name, _)| machine::Block {
+                            name: (*name).into(),
+                            volume: format!("volume-{name}"),
+                        })
+                        .collect(),
+                    boot: Some(machine::Boot {
+                        by: machine::boot::By::Kernel.into(),
+                        block: disks[0].0.into(),
+                    }),
+                    nets: vec![machine::Net {
+                        name: "eth0".into(),
+                        address: ADDRESS.into(),
+                    }],
+                }),
+                fittings: Some(Fittings {
+                    interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
+                    seen: None,
+                    boot: Some(fittings::Boot::Kernel(KernelBoot {
+                        kernel: wanted("VIRTAX_TRY_KERNEL"),
+                        command_line: format!(
+                            "console=ttyS0 root=/dev/vda {root} init=/init panic=-1 virtax_address={ADDRESS}"
+                        ),
+                        initramfs: None,
+                    })),
+                    taps: vec![Tap {
+                        net: "eth0".into(),
+                        tap: wanted("VIRTAX_TRY_TAP"),
+                        largest: None,
+                    }],
+                    memory: memory.map(ToString::to_string),
+                    assets: None,
+                    files: disks
+                        .iter()
+                        .filter_map(|(name, file)| {
+                            Some(File {
+                                block: (*name).into(),
+                                file: file.as_ref()?.display().to_string(),
+                            })
+                        })
+                        .collect(),
+                    state: None,
+                }),
+            })
+            .await
+            .expect("the vmm takes the machine");
+        self.client
+            .start(StartRequest::default())
+            .await
+            .expect("the machine starts");
+        self.console.wait_since(UP, from).await;
+    }
+}
+
+/// What unbroken.c answers the host, but the question and the mark it was sent.
+#[derive(Debug, Clone, Copy)]
+pub struct Told {
+    pub broken: u64,
+    pub sums: u64,
+    pub clocks: u64,
+    pub sleeps: u64,
+    pub disk: u64,
+    pub now: u64,
+    pub late: u64,
+    pub gap: u64,
+}
+
+/// The host's end of the machine's net, over which it asks unbroken.
+pub struct Asking {
+    socket: UdpSocket,
+    asked: u64,
+}
+
+impl Asking {
+    fn new() -> Self {
+        let socket = UdpSocket::bind((HOST, 0)).expect("the tap has the host's address");
+        socket.connect((ADDRESS, 7)).expect("the machine's address");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("a time to wait");
+        Self { socket, asked: 0 }
+    }
+
+    /// Asks the machine once: none if it answers nothing asked from the
+    /// question `since` on within half a second. A healed machine's answer
+    /// comes once its step is safe, which may be some questions later.
+    fn once(&mut self, since: u64) -> Option<Told> {
+        self.asked += 1;
+        let mut words = Vec::from(self.asked.to_le_bytes());
+        words.extend(0u64.to_le_bytes());
+        let _ = self.socket.send(&words);
+        let mut answer = [0u8; 80];
+        while let Ok(80) = self.socket.recv(&mut answer) {
+            let at = |word: usize| {
+                answer
+                    .as_chunks::<8>()
+                    .0
+                    .get(word)
+                    .map_or(0, |word| u64::from_le_bytes(*word))
+            };
+            if at(0) >= since {
+                return Some(Told {
+                    broken: at(2),
+                    sums: at(3),
+                    clocks: at(4),
+                    sleeps: at(5),
+                    disk: at(6),
+                    now: at(7),
+                    late: at(8),
+                    gap: at(9),
+                });
+            }
+        }
+        None
+    }
+
+    /// Whether the machine answers a question asked now, within half a second.
+    pub fn answers(&mut self) -> bool {
+        self.once(self.asked + 1).is_some()
+    }
+
+    /// Asks the machine, again where a datagram is lost, and holds it to having
+    /// done its work right and to each part of it having gone on since
+    /// `before`.
+    pub fn sound(&mut self, before: Option<Told>, console: &Console) -> Told {
+        let started = Instant::now();
+        loop {
+            let since = self.asked + 1;
+            let told = loop {
+                if let Some(told) = self.once(since) {
+                    break told;
+                }
+                assert!(
+                    started.elapsed() < PATIENCE,
+                    "the machine answers no more:\n{}",
+                    console.seen()
+                );
+            };
+            if told.broken > 0 {
+                // What it writes of it on its console may be under way still.
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            assert_eq!(
+                told.broken,
+                0,
+                "the machine found its work broken: {told:?}\n{}",
+                console.seen()
+            );
+            let Some(before) = before else {
+                return told;
+            };
+            assert!(
+                told.now > before.now,
+                "its clock went back: {before:?} {told:?}"
+            );
+            if told.sums > before.sums
+                && told.clocks > before.clocks
+                && told.sleeps > before.sleeps
+                && told.disk > before.disk
+            {
+                return told;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "a part of the machine's work stands still: {before:?} then {told:?}"
+            );
+        }
+    }
+}
+
+/// What the host has of the numbered datagrams the machine sends it.
+#[derive(Default)]
+struct Heard {
+    number: u64,
+    now: u64,
+    wrong: Vec<String>,
+}
+
+/// The host's end of the numbered datagrams of try/unbroken.c.
+pub struct Numbered {
+    pub port: u16,
+    heard: Arc<Mutex<Heard>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Numbered {
+    pub fn new() -> Self {
+        let socket = UdpSocket::bind((HOST, 0)).expect("the tap has the host's address");
+        let room: libc::c_int = 64 << 20;
+        // SAFETY: SO_RCVBUFFORCE reads one int through the pointer, which outlives the call.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                (&raw const room).cast(),
+                size_of_val(&room) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "room for a step's datagrams at once");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("a time to wait");
+        let port = socket.local_addr().expect("its address").port();
+        let (heard, stop) = (Arc::<Mutex<Heard>>::default(), Arc::<AtomicBool>::default());
+        let (hearing, stopped) = (heard.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut datagram = [0; 2048];
+            while !stopped.load(Ordering::Acquire) {
+                if let Ok(length) = socket.recv(&mut datagram) {
+                    hearing
+                        .lock()
+                        .expect("the lock is not poisoned")
+                        .hear(&datagram[..length]);
+                }
+            }
+        });
+        Self { port, heard, stop }
+    }
+
+    /// The last number heard, each having come once, whole and in order.
+    pub fn number(&self) -> u64 {
+        let heard = self.heard.lock().expect("the lock is not poisoned");
+        assert!(
+            heard.wrong.is_empty(),
+            "{:?}",
+            &heard.wrong[..heard.wrong.len().min(8)]
+        );
+        heard.number
+    }
+
+    pub async fn beyond(&self, number: u64) -> u64 {
+        let started = Instant::now();
+        loop {
+            let now = self.number();
+            if now > number {
+                return now;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "nothing is heard after {number}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+impl Drop for Numbered {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Heard {
+    fn hear(&mut self, datagram: &[u8]) {
+        let words = datagram.as_chunks::<8>().0;
+        let [number, _marked, broken, now] =
+            std::array::from_fn(|at| words.get(at).map_or(0, |word| u64::from_le_bytes(*word)));
+        let rest = datagram.get(32..).unwrap_or_default();
+        if self.number != 0 && number != self.number + 1 {
+            self.wrong
+                .push(format!("number {number} after {}", self.number));
+        }
+        if now <= self.now {
+            self.wrong
+                .push(format!("number {number}, sent at {now} after {}", self.now));
+        }
+        let whole = rest.len() as u64 == number * 37 % 1200
+            && (number..).zip(rest).all(|(from, byte)| from as u8 == *byte);
+        if broken != 0 || !whole {
+            self.wrong
+                .push(format!("number {number}: whole: {whole}, broken: {broken}"));
+        }
+        self.number = number;
+        self.now = now;
+    }
+}

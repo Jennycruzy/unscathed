@@ -1,0 +1,69 @@
+#!/bin/bash
+# Boots a stock 6.17 kernel in a virtual machine of its own, which can mark a
+# lost page as this host's kernel may not, loads the host module with its test
+# hooks there, and heals machines in it (tests/heal.rs). Given part of a test's
+# name, runs only the tests it is in. VIRTAX_TRY_KEPT=1 runs what is built
+# already.
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+stock=6.17.0-42-generic
+export VIRTAX_KERNEL_HEADERS=${VIRTAX_KERNEL_HEADERS:-$cache/stock/$stock/linux} VIRTAX_MODULE_TEST_HOOKS=1
+bin=$cache/heal
+
+cd "$repository"
+if [ -z "${VIRTAX_TRY_KEPT:-}" ]; then
+    test -f "$VIRTAX_KERNEL_HEADERS/include/config/kernel.release" || {
+        echo "try/heal: no headers of $stock in $VIRTAX_KERNEL_HEADERS (worker/kernel/try/stock makes them; or set VIRTAX_KERNEL_HEADERS)" >&2
+        exit 1
+    }
+    built() { grep -o '"executable":"[^"]*"' | tail -n 1 | cut -d'"' -f4; }
+    "$here/guest" "$cache" >/dev/null
+    mkdir -p "$bin"
+    gcc -O2 -Wall -Wextra -static -pthread -o "$bin/unbroken" "$here/unbroken.c"
+    cargo build --package virtax-host-module
+    module=$(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko | head -n 1)
+    test "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$stock"
+    cp "$module" "$bin/virtax_host.ko"
+    cp "$(cargo build --release --package virtax-vmm --bin virtax-vmm --message-format=json | built)" "$bin/vmm"
+    cp "$(cargo test --release --package virtax-vmm --test heal --no-run --message-format=json | built)" "$bin/tests"
+fi
+
+inside=$bin/inside
+cat >"$inside" <<INSIDE
+#!/bin/sh
+modprobe -a kvm_amd kvm_intel vhost_net tun virtio_blk ext4 2>/dev/null
+# The machines' disks are written to for as long as the tests run: they are on a
+# disk of this machine's own, and not in its memory.
+mkfs.ext4 -q /dev/vda && mount /dev/vda /tmp && cd /tmp || exit 1
+insmod $bin/virtax_host.ko || exit 1
+mountpoint -q /sys/kernel/debug || mount -t debugfs debug /sys/kernel/debug
+ip link set lo up
+ip tuntap add dev vheal0 mode tap multi_queue vnet_hdr
+ip addr add 10.99.0.1/24 dev vheal0
+ip link set vheal0 up
+export VIRTAX_LOG="${VIRTAX_LOG:-warn}" VIRTAX_TRY_KERNEL=$cache/vmlinuz VIRTAX_TRY_ROOT=$cache/root.ext4
+export VIRTAX_TRY_PROGRAM=$bin/unbroken VIRTAX_TRY_VMM=$bin/vmm VIRTAX_TRY_TAP=vheal0
+$(export -p | grep '^declare -x VIRTAX_TRY_\(STEPS\|HITS\|SECONDS\)=' | sed 's/^declare -x/export/' || true)
+failed=0
+# Each in a process of its own: what one leaves behind is not the next one's.
+for test in \$($bin/tests --ignored --list --format terse $* | sed -n 's/: test\$//p' | grep -v helper_); do
+    $bin/tests --ignored --nocapture --exact "\$test" || failed=1
+done
+rmmod virtax_host || failed=1
+dmesg | grep -iE "virtax.*(wrong|bug)|BUG:|WARNING:|Oops|KASAN|bad page" && failed=1
+[ \$failed = 0 ] && echo "virtax-try: every test passed"
+exit \$failed
+INSIDE
+chmod 755 "$inside"
+export VIRTAX_TRY_CPUS=${VIRTAX_TRY_CPUS:-4} VIRTAX_TRY_MEMORY=${VIRTAX_TRY_MEMORY:-4096}
+export VIRTAX_TRY_DISK=$bin/disk
+rm -f "$VIRTAX_TRY_DISK"
+truncate -s 16G "$VIRTAX_TRY_DISK"
+trap 'rm -f "$VIRTAX_TRY_DISK"' EXIT
+as_root=()
+[ -w /dev/kvm ] || as_root=(sudo -E env "PATH=$PATH" "HOME=$HOME")
+"${as_root[@]}" "$repository/worker/kernel/try/in-stock-vm" --kernel 6.17 "$inside"

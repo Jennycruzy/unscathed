@@ -18,7 +18,7 @@
 # The kernel is 6.8 unless given. The lines the tests print are passed on as they are; it exits as the program in the
 # machine exits (programs: fails when any kernel refuses any program). The installer's root tests take about two and
 # a half minutes on 4 processors, the boot a few seconds. ./setup installs virtme-ng and qemu. VIRTAX_TRY_CPUS and
-# VIRTAX_TRY_MEMORY (MiB) size the machine; 4 and 4096 unless given.
+# VIRTAX_TRY_MEMORY (MiB) size the machine; 4 and 4096 unless given. A file VIRTAX_TRY_DISK names is its /dev/vda.
 set -euo pipefail
 # ./setup installs virtme-ng in a venv of its own and links only vng into ~/.local/bin; vng starts virtme-run and its
 # sister programs by name, which are in the venv's bin alone. That bin comes first, so that setup's pinned virtme-ng
@@ -143,8 +143,9 @@ run() {
     local errexit=${-//[^e]/}
     set +e
     vng --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
-        --memory "${VIRTAX_TRY_MEMORY:-4096}M" -- "$inside" 2>&1 </dev/null |
-        grep -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
+        --memory "${VIRTAX_TRY_MEMORY:-4096}M" \
+        ${VIRTAX_TRY_DISK:+--qemu-opts="-drive file=$VIRTAX_TRY_DISK,format=raw,if=virtio"} -- "$inside" 2>&1 </dev/null |
+        grep --line-buffered -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
             -e "^script -q -c 'vng" -e '^(or use tmux/screen)' | tee "$said"
     status=${PIPESTATUS[0]}
     [ -z "$errexit" ] || set -e

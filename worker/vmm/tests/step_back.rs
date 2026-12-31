@@ -31,7 +31,7 @@ use virtax_storage::vhost;
 use virtax_storage::{
     AbandonAnswer, AbandonRequest, AttachAnswer, AttachRequest, CommitAnswer, CommitRequest,
     CutAnswer, CutRequest, DetachAnswer, DetachRequest, GoAnswer, GoRequest, NotPending,
-    PendAnswer, PendRequest,
+    PendAnswer, PendRequest, RingStands,
 };
 use virtax_vmm::fitting::{self, Fittings, Largest, Tap, TapName};
 use virtax_vmm::proto::saved;
@@ -283,9 +283,19 @@ impl storage_server::Storage for Served {
     async fn cut(&self, request: Request<CutRequest>) -> Result<Response<CutAnswer>, Status> {
         let request = request.into_inner();
         let step = request.step;
-        self.order(request.volume, request.pending, move |kept| kept.cut(step))
+        let stood = self
+            .order(request.volume, request.pending, move |kept| kept.cut(step))
             .await?;
-        Ok(Response::new(CutAnswer::default()))
+        Ok(Response::new(CutAnswer {
+            rings: stood
+                .into_iter()
+                .map(|stood| RingStands {
+                    ring: u32::try_from(stood.ring).expect("a ring"),
+                    next: stood.next.into(),
+                })
+                .collect(),
+            ..Default::default()
+        }))
     }
 
     async fn go(&self, request: Request<GoRequest>) -> Result<Response<GoAnswer>, Status> {
@@ -1184,6 +1194,24 @@ impl Drop for Numbered {
     }
 }
 
+/// How a step's machine is held and its state taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Paused and saved, then its net cut.
+    Saved,
+    /// Paused, its net cut as it stands, and then saved.
+    NetFirst,
+    /// As the steps of a machine that is healed: every device stands still,
+    /// and none is quieted for the state to be read.
+    Standing,
+}
+
+impl Cut {
+    fn of(round: usize) -> Self {
+        [Self::Saved, Self::NetFirst, Self::Standing][round % 3]
+    }
+}
+
 /// Whether this vmm has a thread that takes a net's frames.
 fn takes_frames() -> bool {
     std::fs::read_dir("/proc/self/task")
@@ -1198,12 +1226,16 @@ fn takes_frames() -> bool {
 impl Running {
     /// Holds the machine and ends step `step` of its disk and its net, kept
     /// pending both, and lets it run on; its state and, with `memory`, what its
-    /// memory was then. With `light`, its net is cut as it stands, before
-    /// anything else quiets it, and is held to stand where the state says.
-    async fn cut(&self, step: u64, memory: Option<&mut Kept>, light: bool) -> saved::State {
+    /// memory was then. Its net, cut as it stands before anything else quiets
+    /// it, is held to stand where the state says.
+    async fn cut(&self, step: u64, memory: Option<&mut Kept>, how: Cut) -> saved::State {
+        if how == Cut::Standing {
+            return self.cut_standing(step, memory).await;
+        }
         let net = NetName::from(NET);
         let _ = self.vm.pause();
-        let stood = light.then(|| self.vm.cut_net(&net, step).expect("the net is cut"));
+        let stood =
+            (how == Cut::NetFirst).then(|| self.vm.cut_net(&net, step).expect("the net is cut"));
         let state = self.vm.save().expect("the state is taken");
         match stood {
             None => {
@@ -1233,6 +1265,41 @@ impl Running {
             memory.keep();
         }
         self.vm.resume().expect("the machine runs on");
+        ordered(&self.storage, |storage, root| storage.go(root))
+            .await
+            .expect("gone on");
+        state
+    }
+
+    async fn cut_standing(&self, step: u64, memory: Option<&mut Kept>) -> saved::State {
+        let cut = ordered(&self.storage, move |storage, root| storage.cut(root, step))
+            .await
+            .expect("the disk is cut");
+        let state = self
+            .vm
+            .cut_as_a_step(
+                step,
+                &[(BlockName::from("root"), cut.rings)],
+                &[NetName::from(NET)],
+            )
+            .expect("the step is cut");
+        if let Some(memory) = memory {
+            memory.keep();
+        }
+        if step.is_multiple_of(10) {
+            // Quieted after all, the machine is where it was read to be.
+            let saved = self.vm.save().expect("the state is taken");
+            let differing = differing(&saved, &state);
+            assert!(differing.is_empty(), "step {step}: {differing:?}");
+            for (saved, stood) in saved.devices.iter().zip(&state.devices) {
+                assert_eq!(
+                    saved.transport, stood.transport,
+                    "step {step}: {}",
+                    saved.name
+                );
+            }
+        }
+        self.vm.go_on_from_a_cut().expect("the machine runs on");
         ordered(&self.storage, |storage, root| storage.go(root))
             .await
             .expect("gone on");
@@ -1292,7 +1359,7 @@ async fn no_frame_of_a_step_abandoned_reaches_the_host_and_every_frame_of_one_se
         let state = loop {
             tokio::time::sleep(Duration::from_millis(10)).await;
             step += 1;
-            let state = running.cut(step, Some(&mut memory), done % 2 == 0).await;
+            let state = running.cut(step, Some(&mut memory), Cut::of(done)).await;
             sent += frames.stands().frames;
             running.let_out(&frames, step).await;
             if numbered
@@ -1309,8 +1376,14 @@ async fn no_frame_of_a_step_abandoned_reaches_the_host_and_every_frame_of_one_se
 
         running.asking.tell(since);
         tokio::time::sleep(Duration::from_millis(20)).await;
+        // What sends shares the one processor with the sums, and may not have
+        // had its turn yet.
+        let silent = Instant::now();
+        while frames.stands().frames == 0 && silent.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         if done % 3 == 0 {
-            running.cut(step + 1, None, done % 2 == 0).await;
+            running.cut(step + 1, None, Cut::of(done / 3)).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let _ = running.vm.pause();
