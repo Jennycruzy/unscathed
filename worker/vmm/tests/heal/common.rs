@@ -445,6 +445,29 @@ impl Vmm {
         Frames { pages, first }
     }
 
+    /// Keeps the thread that runs the machine on the one processor of this
+    /// server a machine check is given to ([`Checks`]).
+    pub fn stays(&self) {
+        let id = self.running.id().expect("the vmm runs");
+        let thread = std::fs::read_dir(format!("/proc/{id}/task"))
+            .expect("the vmm's threads")
+            .flatten()
+            .find(|thread| {
+                std::fs::read_to_string(thread.path().join("comm"))
+                    .is_ok_and(|name| name.trim() == "virtax-cpu-0")
+            })
+            .and_then(|thread| thread.file_name().to_str()?.parse::<libc::pid_t>().ok())
+            .expect("the thread of the machine's processor");
+        // SAFETY: a set of processors is valid when all zeroes, is the caller's
+        // own, and outlives the call that reads it.
+        let set = unsafe {
+            let mut only: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(Checks::PROCESSOR, &mut only);
+            libc::sched_setaffinity(thread, size_of_val(&only), &raw const only)
+        };
+        assert_eq!(set, 0, "the thread is kept on one processor");
+    }
+
     /// Sends the vmm's process `signal`.
     pub fn signals(&self, signal: libc::c_int) {
         let id = self.running.id().expect("the vmm runs");
@@ -1145,6 +1168,9 @@ impl Drop for Elsewhere {
 pub struct Checks(std::fs::File);
 
 impl Checks {
+    /// Where the machine is kept, so that one processor need be looked at.
+    const PROCESSOR: usize = 1;
+
     /// Before any machine runs: it learns how the processors stand without one.
     pub fn new() -> Self {
         let port = std::fs::read_dir("/sys/class/virtio-ports")
@@ -1183,11 +1209,11 @@ impl Checks {
         String::from_utf8_lossy(&answer).trim().to_owned()
     }
 
-    /// Destroys the frame, under the processor that runs the machine, and
+    /// Destroys the frame, under the processor the machine is kept on, and
     /// answers for how many microseconds the server was stopped for it: none,
-    /// and nothing destroyed, where none was found running it in time.
+    /// and nothing destroyed, where the machine was not running just then.
     pub fn hit(&mut self, frame: u64) -> Option<u64> {
-        let said = self.asks(&format!("hit {frame}"));
+        let said = self.asks(&format!("hit {frame} {}", Self::PROCESSOR));
         if said == "late" {
             return None;
         }

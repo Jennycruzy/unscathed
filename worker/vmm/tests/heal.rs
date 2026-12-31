@@ -540,6 +540,7 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
     let mut tried = Try::boot().await;
     let numbered = Numbered::new();
     let most = Duration::from_millis(u64::from(3 * STEP));
+    tried.vmm.stays();
     let mut asking = tried.works_losing(Some(&numbered), most).await;
     tried.vmm.heal(STEP).await.expect("healing is turned on");
     let first = asking.sound(None, &tried.vmm.console);
@@ -677,6 +678,7 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
 async fn machine_check_of_memory_elsewhere_is_nothing_to_the_machine() {
     let mut checks = Checks::new();
     let mut tried = Try::boot().await;
+    tried.vmm.stays();
     let mut asking = tried.works(None).await;
     let mut told = asking.sound(None, &tried.vmm.console);
     for on in [false, true] {
@@ -712,6 +714,7 @@ async fn machine_check_with_healing_off_ends_the_machine() {
     use std::os::unix::process::ExitStatusExt;
     let mut checks = Checks::new();
     let mut tried = Try::boot().await;
+    tried.vmm.stays();
     let mut asking = tried.works(None).await;
     asking.sound(None, &tried.vmm.console);
     let frames = tried.vmm.frames();

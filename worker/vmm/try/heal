@@ -77,6 +77,9 @@ as_root=()
 if [ $which = -e ]; then
     sockets=$(mktemp -d)
     export VIRTAX_TRY_QEMU_OPTIONS="-qmp unix:$sockets/monitor,server=on,wait=off -chardev socket,id=checks,path=$sockets/port,server=on,wait=off -device virtserialport,chardev=checks,name=virtax.checks"
+    # The clock KVM gives it stands still while it is stopped, and its processors'
+    # counters do not: a kernel that reads both takes the counters for broken.
+    export VIRTAX_TRY_KERNEL_OPTIONS="no-kvmclock tsc=reliable"
     "${as_root[@]}" "$here/machine-check" "$sockets/monitor" "$sockets/port" &
     # It ends with the machine, whose sockets it reads.
     trap 'rm -f "$VIRTAX_TRY_DISK"; rm -rf "$sockets"' EXIT
