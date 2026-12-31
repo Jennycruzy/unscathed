@@ -223,9 +223,25 @@ that kernel's headers. The tests (`worker/vmm/tests/heal.rs`) give a vmm its ord
 socket; the machine's memory is the module's, its disks a storage server's in a process of its
 own, and it runs `worker/vmm/try/unbroken.c`, which knows what its work must come to.
 
-The pages in these tests are not lost as memory loses them. A hook of the module's writes
-over a page's bytes and marks its frame as a machine check would have it marked; the trap
-itself is not there.
+Most of these tests lose a page by a hook of the module's, which writes over its bytes and
+marks its frame as a machine check would have it marked; the trap itself is not there.
+
+    VIRTAX_TRY_MACHINE_CHECKS=1 worker/vmm/try/heal
+
+runs the two that have the trap. `worker/vmm/try/machine-check` stands outside the server the
+machine runs on: it stops that server while its processor is running the machine, writes
+random bytes over a frame of the machine's memory, and has QEMU give the processor a machine
+check for the address, as it does when its own host's memory fails. The server's kernel takes
+the trap, marks the frame and signals the vmm, and nothing of ours has a part in it before
+that. On an AMD processor it needs QEMU 9.1 or later, named by `VIRTAX_TRY_QEMU`: an earlier
+one does not tell the server that such an error can be recovered from.
+
+A check may be lost between QEMU and the server. The frame is destroyed then and nothing says
+so, which no healing can answer. The tests know it by the kernel's own count of machine checks
+(`/proc/interrupts`), give that machine up, boot another, and print how many there were. The server may also miss
+a timer of its own as it is stopped and given a check. A thread beside the machine, on the
+same processor, says how late the server was, and the machine may be no later than that and
+the time of three steps.
 
 The order of a step and of a go-back, and that each failure ends as told above, is held by
 `worker/vmm/src/vm/heal_tests.rs` with nothing but the step's parts named.

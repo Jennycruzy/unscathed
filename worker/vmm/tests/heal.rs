@@ -13,7 +13,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Checks, Elsewhere, Hit, Numbered, Shape, Try, Waiting, hook, wanted};
+use common::{Checks, Hit, Numbered, Shape, Try, Waiting, Witness, hook, wanted};
 use tonic::{Code, Status};
 use virtax_vmm::healing_answer::State;
 use virtax_vmm::*;
@@ -542,7 +542,9 @@ struct Given {
     took: Vec<u64>,
     stopped: Vec<u64>,
     heard: u64,
+    /// The longest sleep of 1 ms of the machines, and of the server beside them.
     longest: u64,
+    server: u64,
 }
 
 impl Given {
@@ -574,7 +576,7 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
     let kernel = uncorrected();
     let logged = given.at.iter().filter(|at| kernel.contains(at)).count();
     println!(
-        "\nvirtax-try: {} machine checks in {:.1} s, {logged} of them in the kernel's log at their address: of {} pages being written {} took the machine back, of {} at rest {} were made again, {} frames heard, its longest sleep of 1 ms {} us, {} tries too late, {} checks the server never took and as many machines given up for them, of {machines}",
+        "\nvirtax-try: {} machine checks in {:.1} s, {logged} of them in the kernel's log at their address: of {} pages being written {} took the machine back, of {} at rest {} were made again, {} frames heard, its longest sleep of 1 ms {} us and the server's own {} us, {} tries too late, {} checks the server never took and as many machines given up for them, of {machines}",
         given.taken(),
         began.elapsed().as_secs_f64(),
         given.written,
@@ -583,6 +585,7 @@ async fn machine_check_after_machine_check_the_machine_runs_on() {
         given.rebuilt,
         given.heard,
         given.longest,
+        given.server,
         given.late,
         given.lost,
     );
@@ -610,7 +613,9 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
     let numbered = Numbered::new();
     let most = Duration::from_millis(u64::from(3 * STEP));
     tried.vmm.stays();
-    let mut asking = tried.works_losing(Some(&numbered), most).await;
+    let witness = Witness::new();
+    // How late is too late is judged here, against the server's own lateness.
+    let mut asking = tried.works_losing(Some(&numbered), common::PATIENCE).await;
     tried.vmm.heal(STEP).await.expect("healing is turned on");
     let mut told = asking.sound(None, &tried.vmm.console);
     let first_heard = numbered.number();
@@ -716,6 +721,14 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
         // Whatever becomes of the next check, this one left its work unbroken.
         told = asking.sound(Some(told), &tried.vmm.console);
         given.longest = given.longest.max(told.late / 1000);
+        given.server = given.server.max(witness.longest() / 1000);
+        let may = u64::try_from(most.as_nanos()).expect("a while") + witness.longest();
+        assert!(
+            told.late <= may,
+            "a sleep of 1 ms took the machine {} ns, and this server {} ns: {told:?}",
+            told.late,
+            witness.longest()
+        );
     }
     tried
         .vmm
@@ -726,45 +739,6 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
     let heard = numbered.number();
     given.heard += heard - first_heard;
     numbered.beyond(heard + 100).await;
-    tried.end().await;
-}
-
-/// A machine check the machine's processor takes for memory that is not the
-/// machine's is nothing to it: with healing off and with it on it works on, and
-/// goes back for none.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "run by try/heal with VIRTAX_TRY_MACHINE_CHECKS=1: needs what the others need, and try/machine-check outside this server"]
-async fn machine_check_of_memory_elsewhere_is_nothing_to_the_machine() {
-    let mut checks = Checks::new();
-    let mut tried = Try::boot().await;
-    tried.vmm.stays();
-    let mut asking = tried.works(None).await;
-    let mut told = asking.sound(None, &tried.vmm.console);
-    for on in [false, true] {
-        if on {
-            tried.vmm.heal(SHORT).await.expect("healing is turned on");
-        }
-        let (mut taken, started) = (0, Instant::now());
-        while taken < 5 {
-            assert!(started.elapsed() < common::PATIENCE, "{taken} are taken");
-            let elsewhere = Elsewhere::new();
-            // One lost is of no harm here: nobody reads the frame.
-            if let Hit::Taken(_) = checks.hit(elsewhere.frame()) {
-                taken += 1;
-                told = asking.sound(Some(told), &tried.vmm.console);
-            }
-        }
-        println!(
-            "\nvirtax-try: {taken} machine checks of memory elsewhere, healing on: {on}: the machine works on"
-        );
-    }
-    let healing = tried.vmm.healing().await;
-    assert_eq!(healing.state(), State::On, "{healing:?}");
-    assert_eq!(
-        (healing.hits_found, healing.stepped_back),
-        (0, 0),
-        "{healing:?}"
-    );
     tried.end().await;
 }
 

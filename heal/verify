@@ -62,13 +62,14 @@ def counted(directory):
     # A test run again is in a log of its own, read after the whole run.
     runs = sorted(directory.glob("real-guests*.log"), key=lambda run: (run.name != "real-guests.log", run.name))
     guests = [line for run in runs for line in lines(directory, run.name)]
-    if not guests:
-        sys.exit(f"heal/verify: no real-guests.log in {directory}")
+    checked = lines(directory, "machine-checks.log")
+    if not guests and not checked:
+        sys.exit(f"heal/verify: neither real-guests.log nor machine-checks.log in {directory}")
     rows, costs, lead, notes = [], [], [], []
 
-    outcome = tests(guests)
+    outcome = tests(guests + checked)
     passed = sum(1 for result in outcome.values() if result == "ok")
-    whole = len(runs) == 1 and any(line.strip() == "virtax-try: every test passed" for line in guests)
+    whole = len(runs) == 1 and not checked and any(line.strip() == "virtax-try: every test passed" for line in guests)
 
     back = first(
         guests,
@@ -141,6 +142,46 @@ def counted(directory):
                 f"{int(made):,} steps under load, nothing destroyed",
                 f"all made safe in {float(seconds):.0f} s; the machine was never held "
                 f"longer than {int(pause) / 1000:.1f} ms",
+            )
+        )
+
+    given = first(
+        checked,
+        r"(\d+) machine checks in [0-9.]+ s, (\d+) of them in the kernel's log at their address: "
+        r"of (\d+) pages being written (\d+) took the machine back, of (\d+) at rest (\d+) were made again, "
+        r"(\d+) frames heard, .* (\d+) checks the server never took and as many machines given up for them, of (\d+)",
+    )
+    held = first(checked, r"back from a machine check, median/p99/largest us: (\d+)/(\d+)/(\d+) of")
+    if given and held:
+        checks, logged, written, back, resting, rebuilt, heard, lost, machines = map(int, given.groups())
+        median = int(held.group(1))
+        rows.append(
+            (
+                f"{checks} machine checks taken by the processor that ran the machine, each for a page "
+                f"destroyed from outside the server",
+                f"**the machine ran on after all {checks}**: {back} of {written} pages it was writing took it "
+                f"back, held for {median / 1000:.1f} ms at the median, and {rebuilt} of {resting} at rest were "
+                f"rebuilt. The kernel logged {logged} of {checks} at their address, and {heard:,} numbered "
+                f"frames reached the host, each once and in order"
+                + (
+                    f". {lost} more checks never reached the server's kernel, by its own count, so "
+                    f"nothing told it of the loss: those machines were given up and others booted, "
+                    f"{machines} in all"
+                    if lost
+                    else ""
+                ),
+            )
+        )
+        lead.append(
+            f"Then the processor itself reported the loss: {checks} machine checks, given from outside the "
+            f"server and taken by its own kernel, and the machine ran on after every one."
+        )
+    ended = first(checked, r"a machine check with healing off: its vmm ended with signal: 7 \(SIGBUS\)")
+    if ended:
+        rows.append(
+            (
+                "The same machine check, healing off",
+                "the monitor ended with a bus error (SIGBUS), and the machine with it",
             )
         )
 

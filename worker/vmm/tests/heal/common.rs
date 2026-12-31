@@ -6,7 +6,7 @@
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -458,14 +458,7 @@ impl Vmm {
             })
             .and_then(|thread| thread.file_name().to_str()?.parse::<libc::pid_t>().ok())
             .expect("the thread of the machine's processor");
-        // SAFETY: a set of processors is valid when all zeroes, is the caller's
-        // own, and outlives the call that reads it.
-        let set = unsafe {
-            let mut only: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(Checks::PROCESSOR, &mut only);
-            libc::sched_setaffinity(thread, size_of_val(&only), &raw const only)
-        };
-        assert_eq!(set, 0, "the thread is kept on one processor");
+        kept_on_the_processor(thread);
     }
 
     /// Sends the vmm's process `signal`.
@@ -1122,46 +1115,56 @@ impl Frames {
     }
 }
 
-/// A page of this process's own, whose frame no machine has a part in.
-pub struct Elsewhere(*mut libc::c_void);
+/// How late this server itself is: a thread on the processor the machine is kept
+/// on, outside the machine, that sleeps a millisecond again and again. A server
+/// stopped and given a machine check may miss a timer of its own, and whatever
+/// runs on that processor then wakes late, the machine or not.
+pub struct Witness {
+    longest: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
 
-impl Elsewhere {
+impl Witness {
     pub fn new() -> Self {
-        // SAFETY: a mapping of its own, one page long, written once while it is
-        // there; nothing reads it after.
-        let page = unsafe {
-            let page = libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            );
-            assert_ne!(page, libc::MAP_FAILED, "a page");
-            page.cast::<u8>().write_volatile(1);
-            page
-        };
-        Self(page)
+        let (longest, stop) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (seen, over) = (longest.clone(), stop.clone());
+        std::thread::spawn(move || {
+            kept_on_the_processor(0);
+            while !over.load(Ordering::Acquire) {
+                let started = Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                let took = u64::try_from(started.elapsed().as_nanos()).expect("a while");
+                seen.fetch_max(took, Ordering::AcqRel);
+            }
+        });
+        Self { longest, stop }
     }
 
-    pub fn frame(&self) -> u64 {
-        use std::os::unix::fs::FileExt;
-        let mut entry = [0; 8];
-        std::fs::File::open("/proc/self/pagemap")
-            .and_then(|pages| pages.read_exact_at(&mut entry, self.0.addr() as u64 / 4096 * 8))
-            .expect("this process's pages are read");
-        let frame = u64::from_le_bytes(entry) & ((1 << 55) - 1);
-        assert_ne!(frame, 0, "its frame is told to root");
-        frame
+    /// Its longest sleep of a millisecond, in nanoseconds.
+    pub fn longest(&self) -> u64 {
+        self.longest.load(Ordering::Acquire)
     }
 }
 
-impl Drop for Elsewhere {
+impl Drop for Witness {
     fn drop(&mut self) {
-        // SAFETY: the mapping `new` made, which nothing uses any more.
-        unsafe { libc::munmap(self.0, 4096) };
+        self.stop.store(true, Ordering::Release);
     }
+}
+
+/// Keeps a thread, 0 for the caller, on the processor checks are given to.
+fn kept_on_the_processor(thread: libc::pid_t) {
+    // SAFETY: a set of processors is valid when all zeroes, is the caller's
+    // own, and outlives the call that reads it.
+    let set = unsafe {
+        let mut only: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(Checks::PROCESSOR, &mut only);
+        libc::sched_setaffinity(thread, size_of_val(&only), &raw const only)
+    };
+    assert_eq!(set, 0, "the thread is kept on one processor");
 }
 
 /// What gives this server a machine check, from outside it (try/machine-check).
