@@ -183,6 +183,38 @@ static const struct kernel_param_ops virtax_heal_change_ops = {
 module_param_cb(heal_change, &virtax_heal_change_ops, NULL, 0200);
 MODULE_PARM_DESC(heal_change, "for tests: as heal_hit, but the frame is not marked and the page stays mapped; or of sum, the sum kept of the page is changed");
 
+/*
+ * "<memory> <region> <first page> <count>": a stretch of the memory is lost at
+ * one instant, every page the host has of it: those of the safe step, of the
+ * frozen one and of the open one. No lock of healing's is let go of between the
+ * first and the last, so none is healed before all are lost. Read, it is how
+ * many pages of the safe step it destroyed last.
+ */
+static u64 virtax_heal_stretched;
+
+static int virtax_heal_hit_stretch_set(const char *value, const struct kernel_param *param)
+{
+	char memory[VIRTAX_NAME_SIZE] = "";
+	u64 first, count;
+	u32 region;
+
+	if (sscanf(value, "%63s %u %llu %llu", memory, &region, &first, &count) != 4)
+		return -EINVAL;
+	return virtax_heal_hit_stretch(memory, region, first, count, &virtax_heal_stretched);
+}
+
+static int virtax_heal_hit_stretch_get(char *buffer, const struct kernel_param *param)
+{
+	return sysfs_emit(buffer, "%llu\n", virtax_heal_stretched);
+}
+
+static const struct kernel_param_ops virtax_heal_hit_stretch_ops = {
+	.set = virtax_heal_hit_stretch_set,
+	.get = virtax_heal_hit_stretch_get,
+};
+module_param_cb(heal_hit_stretch, &virtax_heal_hit_stretch_ops, NULL, 0600);
+MODULE_PARM_DESC(heal_hit_stretch, "for tests: \"<memory> <region> <first page> <count>\" destroys every page the host has of that stretch at one instant; reads how many of them were of the safe step");
+
 /* As heal_hit, "<layer> <page>": a page of a layer no region lies on, one still being received among them. */
 static int virtax_heal_hit_layer_set(const char *value, const struct kernel_param *param)
 {
@@ -331,6 +363,21 @@ int virtax_heal_destroy(struct page *page, bool marked)
 	return virtax_heal_bad(page) ? 0 : -EIO;
 #else
 	return -EOPNOTSUPP;
+#endif
+}
+
+/*
+ * As virtax_heal_destroy, for thousands at one instant: memory_failure() waits
+ * on every processor for each page, so the frame is marked as it would mark it.
+ */
+void virtax_heal_wipe(struct page *page)
+{
+#ifdef CONFIG_MEMORY_FAILURE
+	void *address = kmap_local_page(page);
+
+	get_random_bytes(address, PAGE_SIZE);
+	kunmap_local(address);
+	SetPageHWPoison(page);
 #endif
 }
 

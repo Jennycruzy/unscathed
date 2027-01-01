@@ -166,6 +166,79 @@ async fn a_hit_on_a_safe_page_is_not_noticed_by_the_guest() {
     tried.end().await;
 }
 
+/// An eighth of a machine's memory is lost at one instant, in one stretch and
+/// time after time, while it works. Each group loses one page of each step, so
+/// every page is made again, and the machine has what it wrote there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
+    let rounds = number("VIRTAX_TRY_STRETCHES", 10);
+    let shape = Shape::default();
+    let mut tried = Try::shaped(shape).await;
+    tells_the_address(&tried).await;
+    // Most of the memory holds something the machine can tell is right.
+    let filled = "mkdir -p /filled && mount -t tmpfs none /filled && dd if=/dev/urandom of=/filled/it bs=1M count=100 2>/dev/null";
+    tried.vmm.console.runs(filled).await;
+    let sum = async |tried: &Try| {
+        let said = tried.vmm.console.runs("md5sum /filled/it").await;
+        said.split_whitespace()
+            .find(|word| word.len() == 32 && word.chars().all(|each| each.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no sum: {said}"))
+    };
+    let first = sum(&tried).await;
+    let numbered = Numbered::of(shape.cpus);
+    let mut asking = tried.works(Some(&numbered)).await;
+    tried.vmm.heal(100).await.expect("healing is turned on");
+    let mut told = asking.sound(None, &tried.vmm.console);
+    let pages = tried.vmm.healing().await.parity_pages;
+    let (mut lost, mut took) = (0, Vec::new());
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for round in 1..=rounds {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(round);
+        let before = tried.vmm.healing().await;
+        let at = (seed >> 20) % (common::MEMORY / 4096 - pages);
+        tried.loses_stretch(at, pages);
+        let began = Instant::now();
+        let safe: u64 = std::fs::read_to_string(hook("heal_hit_stretch"))
+            .expect("how many were lost")
+            .trim()
+            .parse()
+            .expect("a number");
+        let healing = tried
+            .vmm
+            .healing_until("each page is made again", |healing| {
+                healing.state() == State::Stopped || healing.rebuilt >= before.rebuilt + safe
+            })
+            .await;
+        took.push(u64::try_from(began.elapsed().as_micros()).expect("a short time"));
+        assert_eq!(healing.state(), State::On, "round {round}: {healing:?}");
+        lost += safe;
+        told = asking.sound(Some(told), &tried.vmm.console);
+        assert_eq!(
+            sum(&tried).await,
+            first,
+            "round {round}: what the memory holds"
+        );
+        numbered.number();
+    }
+    let healing = tried.vmm.healing().await;
+    println!(
+        "\nvirtax-try: {rounds} times {} MiB of {} MiB lost at once, {lost} pages made again, the machine went back {} times, {} frames heard, its longest sleep of 1 ms {} us: {healing:?}",
+        (pages * 4096) >> 20,
+        common::MEMORY >> 20,
+        healing.stepped_back,
+        numbered.number(),
+        told.late / 1000,
+    );
+    println!(
+        "virtax-try: all of it made again, median/p99/largest us: {}",
+        spread(&mut took)
+    );
+    assert_eq!((healing.stopped, healing.silent), (0, 0), "{healing:?}");
+    tried.end().await;
+}
+
 /// The parity of a group is made again too, and the machine is none the wiser.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
@@ -486,18 +559,14 @@ async fn a_machine_of_four_processors_that_never_heals_is_heard_the_same() {
     tried.end().await;
 }
 
-/// Destroys a page the machine is writing `rounds` times, and holds it to its
-/// work, its clocks and its frames.
-async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
-    let numbered = Numbered::of(cpus);
-    if let Ok(first) = std::env::var("VIRTAX_TRY_FIRST") {
-        println!("virtax-try: {}", tried.vmm.console.runs(&first).await);
-    }
-    // What reaches a machine in a step it goes back on is lost to it, as on a
-    // wire. Its kernel asks now and then whether the host still has its address,
-    // and gives the address up where three answers in a row are lost, which over
-    // as many step backs as these some are: it then drops datagrams itself
-    // before any is sent. It is told the address once and for all.
+/// Gives the machine the host's address for good.
+///
+/// What reaches a machine in a step it goes back on is lost to it, as on a
+/// wire. Its kernel asks now and then whether the host still has its address,
+/// and gives the address up where three answers in a row are lost, which over
+/// as many step backs as these some are: it then drops datagrams itself
+/// before any is sent. It is told the address once and for all.
+async fn tells_the_address(tried: &Try) {
     let tap = wanted("VIRTAX_TRY_TAP");
     let address = std::fs::read_to_string(format!("/sys/class/net/{tap}/address"))
         .expect("the tap has an address");
@@ -510,6 +579,16 @@ async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
         ))
         .await;
     assert!(told.contains("0x6"), "no lasting address: {told}");
+}
+
+/// Destroys a page the machine is writing `rounds` times, and holds it to its
+/// work, its clocks and its frames.
+async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
+    let numbered = Numbered::of(cpus);
+    if let Ok(first) = std::env::var("VIRTAX_TRY_FIRST") {
+        println!("virtax-try: {}", tried.vmm.console.runs(&first).await);
+    }
+    tells_the_address(&tried).await;
     let mut asking = tried.works(Some(&numbered)).await;
     let wrong_before = kernel_wrongs(&tried).await;
     tried.vmm.heal(100).await.expect("healing is turned on");

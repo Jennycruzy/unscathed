@@ -72,6 +72,10 @@ static inline void virtax_hold_looked(void)
 }
 
 /* A module without the hooks destroys no page. */
+static inline void virtax_heal_wipe(void *page)
+{
+}
+
 static inline int virtax_heal_destroy(void *page, bool marked)
 {
 	return -EOPNOTSUPP;

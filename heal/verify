@@ -112,6 +112,35 @@ def worked(log):
     return done
 
 
+EIGHTH = (
+    r"virtax-try: (\d+) times (\d+) MiB of (\d+) MiB lost at once, (\d+) pages made again, "
+    r"the machine went back (\d+) times, (\d+) frames heard, .*hits_found: (\d+), rebuilt: (\d+), .*stopped: (\d+), silent"
+)
+
+
+def eighths(directory):
+    """The runs in which an eighth of a machine's memory is lost at once."""
+    rows = []
+    for name, what in (("one", "one processor"), ("four", "four processors")):
+        log = lines(directory / "physical", f"eighth-{name}.log")
+        if not log:
+            continue
+        lost, took = first(log, EIGHTH), first(log, r"virtax-try: all of it made again, median/p99/largest us: (\d+)/(\d+)/(\d+) of (\d+)")
+        if not lost or not took or not any(line.strip() == "virtax-try: every test passed" for line in log):
+            sys.exit(f"heal/verify: physical/eighth-{name}.log is of no run that passed")
+        times, part, whole, made, back, frames, gone, _, stopped = (int(value) for value in lost.groups())
+        median, _, largest, rounds = (int(value) for value in took.groups())
+        rows.append(
+            f"| {what} | **{rounds - stopped:,} of {times:,}** | {part} of {whole} MiB | {gone:,} ({gone * 4096 / 2**30:.1f} GiB) | "
+            f"{made:,} | {back} times | {median / 1000:.0f} / {largest / 1000:.0f} ms | {frames:,}, each once |"
+        )
+    return [
+        "| Machine | Ran on | Lost at once | Pages the host lost, in all | Rebuilt from parity | Went back as well | Until the last was rebuilt, median / most | Frames heard |",
+        "|---|---|---|---|---|---|---|---|",
+        *rows,
+    ] if rows else []
+
+
 def physical(directory):
     """The runs on a server of its own, no hypervisor under the machines."""
     rows, failed = [], []
@@ -152,6 +181,9 @@ def physical(directory):
         for what, tcp, disk, small in usual:
             shares = [f"{done[what] / done['healing off']:.0%}" if what in done else "not measured" for done in (one, four)]
             table.append(f"| {what} | {' | '.join(shares)} | {tcp} | {wider[what]} | {disk} | {small} |")
+    lost = eighths(directory)
+    if lost:
+        table += ["", "An eighth of the machine's memory lost at one instant, again and again while it works:", "", *lost]
     return "\n".join(table) if rows else None, failed
 
 

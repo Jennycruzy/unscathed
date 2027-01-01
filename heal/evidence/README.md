@@ -10,6 +10,7 @@
 | `units.log` | The monitor's unit tests run as root, those that need root too, at commit `68b22306a`, on the physical server below |
 | `physical/one.log` | Every real-machine test, one after another, the machines of one processor, on a physical server on 1 January 2027, at commit `68b22306a` |
 | `physical/four.log` | The same with machines of four processors, at commit `407cd0209` |
+| `physical/eighth-one.log`, `physical/eighth-four.log` | `an_eighth_of_the_memory_lost_at_once_is_made_again` there with `VIRTAX_TRY_STRETCHES=100`, the machines of one and of four processors, at the commit that added the test |
 | `physical/speeds.log` | `what_a_healed_machine_carries_is_told` there, with steps of 100, 50, 20 and 10 ms |
 | `physical/speeds-large-buffer.log` | The same, the machine given a TCP send buffer of 16 MiB |
 | `physical/cost-one.log`, `physical/cost-four.log` | `what_the_steps_cost_is_told` there, with steps of 100, 20 and 10 ms, of one and of four processors |

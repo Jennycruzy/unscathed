@@ -6,7 +6,9 @@
 We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 5.8 ms at the median, and ran on: 62,895 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 8.9 ms, and the machine never noticed. Then we gave the processor 30 machine checks from outside the server while it ran the machine, each for a page destroyed under it: the machine ran on after every one. With healing off, one ends it.
 <!-- heal/verify: end -->
 
-On [a physical server](#on-a-physical-server), a machine of four processors went back 1,000 times out of 1,000 too. With a step every 100 ms, healing took 3% of its computing there.
+**Then we destroyed an eighth of its memory at one instant.** On [a physical server](#on-a-physical-server) we wiped 32 MiB of a working 256 MiB machine in one go, 100 times in a row. It ran on all 100 times: 676,011 pages were rebuilt, and what the machine kept in its memory was right after every loss.
+
+A machine of four processors also went back 1,000 times out of 1,000 there. With a step every 100 ms, healing took 3% of its computing.
 
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
 
@@ -87,7 +89,16 @@ The same tests on a server with no hypervisor under it: an Intel Xeon E3-1240 v3
 | a step every 50 ms | not measured | not measured | 17 to 30 MB/s | 25 MB/s | 101 to 113 MB/s | 9,577 to 10,885 a second |
 | a step every 20 ms | 77% | 88% | 85 to 98 MB/s | 178 to 191 MB/s | 87.2 to 98.5 MB/s | 8,927 to 9,909 a second |
 | a step every 10 ms | 67% | 78% | 115 to 135 MB/s | 187 to 201 MB/s | 82.2 to 89.0 MB/s | 8,660 to 10,424 a second |
+
+An eighth of the machine's memory lost at one instant, again and again while it works:
+
+| Machine | Ran on | Lost at once | Pages the host lost, in all | Rebuilt from parity | Went back as well | Until the last was rebuilt, median / most | Frames heard |
+|---|---|---|---|---|---|---|---|
+| one processor | **100 of 100** | 32 of 256 MiB | 680,894 (2.6 GiB) | 674,760 | 60 times | 190 / 227 ms | 141,508, each once |
+| four processors | **100 of 100** | 32 of 256 MiB | 682,891 (2.6 GiB) | 676,011 | 68 times | 203 / 272 ms | 164,084, each once |
 <!-- heal/verify: end -->
+
+The eighth is one stretch of the machine's memory, at a new place each time. The hook destroys every page of it the machine could still come to use, of the safe step, the frozen one and the open one, before healing can see the first. The pages of a group lie an eighth of the memory apart, so a stretch takes one page of each group, and each is rebuilt from the other seven and the parity. What the machine had written there since its safe step it does again. Before each next loss it sums 100 MiB of random bytes it holds in memory, and the sum has to be the first one.
 
 At 20 ms a machine keeps most of its work and its disk, and given a send buffer of 16 MiB (`net.ipv4.tcp_wmem`) a single TCP connection carries nearly half of what it does unhealed. That is the length to use for a machine that sends much; 100 ms, the one used unless told, is for one that computes.
 
@@ -176,6 +187,7 @@ Each of these is a fact of the code that decided a part of the design.
 | A rebuilt page whose checksum is wrong is never put in place | `a_page_made_again_that_is_not_what_its_sum_is_of_is_never_put_in_place` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | A machine check the processor takes while it runs the machine is survived | `machine_check_after_machine_check_the_machine_runs_on` | [real machines](worker/vmm/tests/heal.rs) |
 | Healing is what survives it: without, the monitor ends | `machine_check_with_healing_off_ends_the_machine` | [real machines](worker/vmm/tests/heal.rs) |
+| An eighth of the memory lost at one instant is rebuilt | `an_eighth_of_the_memory_lost_at_once_is_made_again` | [real machines](worker/vmm/tests/heal.rs) |
 | What cannot be rebuilt stops the machine, with the reason | `a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason` | [real machines](worker/vmm/tests/heal.rs) |
 | A lost frame is never given out again | `a_bad_frame_is_never_given_out_again` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | A step is safe in every region of a memory or in none | `a_step_of_two_regions_is_safe_in_both_or_in_neither` | [module](worker/kernel/tests/memory/heal/steps.rs) |

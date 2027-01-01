@@ -697,6 +697,13 @@ impl Try {
         None
     }
 
+    /// Has every page the host has of `count` of the machine's from `first` on
+    /// destroyed at one instant.
+    pub fn loses_stretch(&self, first: u64, count: u64) {
+        let asked = format!("{} 0 {first} {count}\n", self.memory);
+        std::fs::write(hook("heal_hit_stretch"), asked).expect("the module's test hook");
+    }
+
     /// Has a page the machine wrote since its last step destroyed, the first
     /// from `index` on or, with none there, from the first of all.
     pub async fn hits_what_is_written(&self, index: u64) -> u64 {

@@ -365,6 +365,9 @@ pub const hooks = struct {
     /// bytes and, where asked, has the kernel mark its frame. A module built without the hooks has an
     /// inline function here that destroys nothing (c/hooks.h).
     pub const destroy = virtax_heal_destroy;
+    extern fn virtax_heal_wipe(which: *Page) void;
+    /// As `destroy`, `marked`, without the kernel's own function for it.
+    pub const wipe = virtax_heal_wipe;
     extern fn virtax_heal_allocates(now: bool) void;
     /// For the module's tests only (fail_heal_alloc): the allocations of this
     /// task from here on are healing's, or no longer. A module built without

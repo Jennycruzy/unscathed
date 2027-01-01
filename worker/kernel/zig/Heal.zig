@@ -1058,6 +1058,35 @@ export fn virtax_heal_hit_at(name: *const abi.Name, which: u32, place: u32, inde
     return answer;
 }
 
+/// For the module's tests only (heal_hit_stretch): destroys every page the host
+/// has of `count` pages of the region from `first` on, in any layer above those
+/// healing found, with healing's lock held from the first to the last.
+/// `safe` is how many of them the safe step sees.
+export fn virtax_heal_hit_stretch(name: *const abi.Name, which: u32, first: u64, count: u64, safe: *u64) callconv(.c) c_int {
+    kernel.lock.hold();
+    defer kernel.lock.release();
+    const region = regionOf(name, which) orelse return -E.NOENT;
+    if (first >= region.pages or count > region.pages - first) return -E.INVAL;
+    region.memory.?.holdHeal();
+    defer region.memory.?.releaseHeal();
+    if (of(region) == null) return -E.NOENT;
+    safe.* = 0;
+    for (first..first + count) |index| {
+        const bucket = Region.bucketOf(index);
+        kernel.lock.holdBucket(region.table, bucket);
+        region.zap(index, 1);
+        for ([_]Place{ .safe, .frozen, .own }) |place| {
+            const page = placed(region, place, index) orelse continue;
+            kernel.hooks.wipe(page);
+            kernel.watch.frameLost(kernel.page.frame(page));
+            kernel.page.put(page);
+            if (place == .safe) safe.* += 1;
+        }
+        kernel.lock.releaseBucket(region.table, bucket);
+    }
+    return 0;
+}
+
 /// For the module's tests only (heal_hit_layer), as `virtax_heal_hit_at` is:
 /// destroys a page of a layer no region lies on, which none has mapped.
 export fn virtax_heal_hit_layer(name: *const abi.Name, index: u64) callconv(.c) c_int {

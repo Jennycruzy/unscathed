@@ -37,6 +37,8 @@ int virtax_heal_ioctl(void *memory, void *holder, u32 command, void *argument);
 void virtax_heal_let_go(void *memory, void *holder);
 int virtax_heal_audit_at(const char *memory, u64 *wrong);
 int virtax_heal_hit_at(const char *memory, u32 region, u32 place, u64 index, bool marked);
+int virtax_heal_hit_stretch(const char *memory, u32 region, u64 first, u64 count, u64 *safe);
+void virtax_heal_wipe(struct page *page);
 int virtax_heal_hit_layer(const char *layer, u64 index);
 
 void virtax_heal_init(void);
