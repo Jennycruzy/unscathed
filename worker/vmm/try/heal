@@ -69,7 +69,7 @@ ip addr add 10.99.0.1/24 dev vheal0
 ip link set vheal0 up
 export VIRTAX_LOG="${VIRTAX_LOG:-warn}" VIRTAX_TRY_KERNEL=$cache/vmlinuz VIRTAX_TRY_ROOT=$cache/root.ext4
 export VIRTAX_TRY_PROGRAM=$bin/unbroken VIRTAX_TRY_VMM=$bin/vmm VIRTAX_TRY_TAP=vheal0
-$(export -p | grep '^declare -x VIRTAX_TRY_\(STEPS\|HITS\|BACKS\|SECONDS\|CHECKS\|LINES\|LENGTHS\|PROCESSORS\)=' | sed 's/^declare -x/export/' || true)
+$(export -p | grep '^declare -x VIRTAX_TRY_\(STEPS\|HITS\|BACKS\|SECONDS\|CHECKS\|LINES\|LENGTHS\|PROCESSORS\|SEND_BUFFER\)=' | sed 's/^declare -x/export/' || true)
 failed=0
 # Each in a process of its own: what one leaves behind is not the next one's.
 for test in \$($bin/tests --ignored --list --format terse $* | sed -n 's/: test\$//p' | grep -v helper_ | grep $which machine_check_); do

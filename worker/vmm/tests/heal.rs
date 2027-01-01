@@ -444,11 +444,7 @@ async fn a_machine_of_four_processors_goes_back_whole_and_its_time_never_does() 
         cpus: 4,
         ..Shape::default()
     };
-    goes_back(
-        Try::shaped(shape).await,
-        number("VIRTAX_TRY_BACKS", 1000),
-    )
-    .await;
+    goes_back(Try::shaped(shape).await, number("VIRTAX_TRY_BACKS", 1000)).await;
 }
 
 /// Destroys a page the machine is writing `rounds` times, and holds it to its
@@ -1408,7 +1404,11 @@ async fn what_the_steps_cost_is_told() {
         }
         // At work, steps of 20 ms leave a machine two hypervisors deep no time
         // for more than its page faults.
-        let usual: &[u32] = if works { &[1000, 300, 100] } else { &[1000, 300, 100, 20] };
+        let usual: &[u32] = if works {
+            &[1000, 300, 100]
+        } else {
+            &[1000, 300, 100, 20]
+        };
         for interval in lengths(usual) {
             if let Some(interval) = interval {
                 tried.vmm.heal(interval).await.expect("healing is on");
@@ -1453,6 +1453,19 @@ async fn what_the_steps_cost_is_told() {
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
 async fn what_a_healed_machine_carries_is_told() {
     let mut tried = Try::boot().await;
+    // How much a connection of the machine may have sent and not heard of: a
+    // step's worth goes out at once, so this bounds it. Linux gives a machine
+    // of little memory little.
+    if let most @ 1.. = number("VIRTAX_TRY_SEND_BUFFER", 0) {
+        let said = tried
+            .vmm
+            .console
+            .runs(&format!(
+                "echo 4096 {most} {most} >/proc/sys/net/ipv4/tcp_wmem; cat /proc/sys/net/ipv4/tcp_wmem"
+            ))
+            .await;
+        println!("virtax-try: the machine's send buffers: {}", said.trim());
+    }
     for turn in 0..3 {
         for interval in lengths(&[1000, 300, 100]) {
             if let Some(interval) = interval {

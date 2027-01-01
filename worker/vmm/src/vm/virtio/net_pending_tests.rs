@@ -563,8 +563,8 @@ fn a_ring_that_cannot_be_followed_is_taken_from_no_more() {
         driver.kick();
         let until = Instant::now() + LONG;
         while locked(&serving.shared.rings)
-            .transmit
-            .as_ref()
+            .transmits
+            .first()
             .is_some_and(|ring| ring.queue.ready())
         {
             assert!(Instant::now() < until, "long: {long}: it is given up");

@@ -524,12 +524,7 @@ impl InPlace {
     /// run on, so that no clock it reads ever reads less than it did, and to
     /// the machine the time since the state was taken has passed. A timer that
     /// was to fire in that time fires at once.
-    pub fn set(
-        &self,
-        vm: &VmFd,
-        vcpus: &[&VcpuFd],
-        helper: Option<&VcpuFd>,
-    ) -> anyhow::Result<()> {
+    pub fn set(&self, vm: &VmFd, vcpus: &[&VcpuFd], helper: Option<&VcpuFd>) -> anyhow::Result<()> {
         anyhow::ensure!(
             vcpus.len() == self.processors.len(),
             "the machine's processors are not those the state was read for"

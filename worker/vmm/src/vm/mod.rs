@@ -2352,10 +2352,8 @@ impl Vm {
                 .map_err(NotSetBack::Refused)?;
         }
         step(&mut steps, "clocks");
-        self.with_clocks(|vm, vcpus, helper| {
-            back.processors.set(vm, vcpus, helper)
-        })
-        .map_err(NotSetBack::Torn)?;
+        self.with_clocks(|vm, vcpus, helper| back.processors.set(vm, vcpus, helper))
+            .map_err(NotSetBack::Torn)?;
         step(&mut steps, "processors");
         // The devices, the port and what they raise after the processors and
         // the interrupt controllers, which are what they raise it in.
@@ -2441,8 +2439,8 @@ impl Vm {
             .chips
             .as_ref()
             .context("the state has no interrupt controllers")?;
-        let processors = self
-            .with_clocks(|_, vcpus, _| arch::InPlace::read(vcpus, &state.processors, chips))?;
+        let processors =
+            self.with_clocks(|_, vcpus, _| arch::InPlace::read(vcpus, &state.processors, chips))?;
         Ok(Back {
             processors,
             serial,
