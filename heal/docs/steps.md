@@ -51,7 +51,7 @@ after the one before at the soonest, when that gains much or costs little:
 | Ends early when | Why |
 |---|---|
 | a net has kept 256 KiB since the last cut | a connection carries one window a step, so one that sends this much waits for its step |
-| a net has kept any frame, and the machine left a fifth of its processors' time unused over the last 100 ms looked at | someone may wait for the answer, and a cut takes little from a machine that waits itself |
+| a net has kept any frame, and the machine left half of its processors' time unused over the last 100 ms looked at | someone may wait for the answer, and a cut takes little from a machine that waits itself |
 
 A net tells the thread of the steps through an event (`Crowd`, `net_pending.rs`), which looks
 at nothing while no frame is kept. How much the machine used is the processor time of the

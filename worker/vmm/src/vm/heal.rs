@@ -434,7 +434,7 @@ struct Shared {
     /// When it was last seen how much the machine uses, and the processor time
     /// this process, the machine's processors with it, had then.
     used: Mutex<(Instant, Duration)>,
-    /// Whether the machine had left a fifth of its processors' time unused then.
+    /// Whether the machine had left half of its processors' time unused then.
     idle: AtomicBool,
     processors: u32,
     counted: Arc<Counted>,
@@ -489,7 +489,7 @@ impl Shared {
         let used = now.1.saturating_sub(before.1);
         *before = now;
         self.idle
-            .store(used * 5 < passed * self.processors * 4, Ordering::Relaxed);
+            .store(used * 2 < passed * self.processors, Ordering::Relaxed);
     }
 
     /// When the step that is due at `due` is, as the nets stand now.
