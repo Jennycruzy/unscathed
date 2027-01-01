@@ -53,8 +53,8 @@ parity cannot be had, nothing is changed and the order is refused with why.
 Off: one last step is taken and made safe, what it did is let out, the module is turned off,
 and the machine runs on, its writes and frames going straight out as before.
 
-It is refused, with why, for a machine that does not run or is paused, that has more than
-one processor, a net of more than one pair of queues, a disk that is a file of the host's, a
+It is refused, with why, for a machine that does not run or is paused, that has fewer
+processors than it may have, a disk that is a file of the host's, a
 disk out of the storage server's reach or still being let go of, memory that is not the host
 module's or whose size is being changed, and for one that heals already. A machine that
 starts again is not healed until it is told to be.

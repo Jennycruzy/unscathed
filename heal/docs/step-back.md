@@ -2,12 +2,13 @@
 
 `Vm::set_in_place` (`worker/vmm/src/vm/mod.rs`) sets a machine that is held
 still back to a state taken of it earlier by the same vmm. The machine keeps its
-VM, its processor and its devices; nothing is made again. It sets everything but
+VM, its processors and its devices; nothing is made again. It sets everything but
 the machine's memory: whoever calls it puts the memory back to what it was when
 the state was taken, before the machine is resumed. A machine that is healed goes back to its last safe
 step so ([steps.md](steps.md#going-back)), and nothing else calls it.
 
-It is for a machine of one processor on x86-64. On arm64 it is refused.
+It is for a machine on x86-64, of any number of processors: all of them go back together.
+On arm64 it is refused.
 
 ## The order
 
@@ -77,7 +78,7 @@ back by as much (`IA32_TSC_ADJUST` says how much).
 | An event of the vmm's (a processor or a device to add or remove, the power button) the machine read since | not raised again |
 | A processor running a machine of its own | refused: KVM holds that machine's state apart, and it is not in ours. One that has such a machine but is not running it is set back, and what KVM holds of it is not |
 | Devices or memory plugged or unplugged since | refused |
-| More than one processor | refused |
+| Fewer processors running than the machine may have | refused: one that is not there has no state to go back to |
 
 An interrupt or a queue's kick from the time since may still arrive after the
 resume. It finds nothing new, as a spurious one does.

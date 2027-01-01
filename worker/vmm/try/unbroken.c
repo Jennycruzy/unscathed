@@ -6,6 +6,8 @@
 // Usage: unbroken DIRECTORY [ADDRESS PORT], the directory on the disk to write to.
 // UNBROKEN_LATE_MS is how late a sleep may end, 1000 unless given: a machine set
 // back loses the time since the state it is set back to.
+// UNBROKEN_APART_US is how long the disk is left alone after each round, none
+// unless given: for a pool that gets no segment back and would be full.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +38,7 @@ struct told {
 
 static _Atomic uint64_t marked, broken, sums, clocks, sleeps, disk, late, gap;
 static uint64_t latest = SECOND;
+static unsigned int apart;
 
 static void wrong(const char *format, ...)
 {
@@ -177,6 +180,31 @@ static void fill(uint64_t *piece, uint64_t round)
 		piece[i] = (round << 20 | i) * 0x9e3779b97f4a7c15ULL;
 }
 
+/* Says where what was read is not what round wrote, of which round it is
+ * instead, and whether it reads so again: from the disk, and as it lies. */
+static void otherwise(int file, off_t at, uint64_t round, const uint64_t *wanted, uint64_t *got)
+{
+	const uint64_t back = 0xf1de83e19937733dULL; /* of fill's, modulo 2^64 */
+	int first = -1, last = 0, many = 0, again = 0;
+	uint64_t of = 0;
+
+	for (int i = 0; i < PIECE / 8; i++) {
+		if (got[i] == wanted[i])
+			continue;
+		if (first < 0) {
+			first = i;
+			of = got[i] * back;
+		}
+		last = i;
+		many++;
+	}
+	if (pread(file, got, PIECE, at) == PIECE)
+		again = memcmp(wanted, got, PIECE) != 0;
+	wrong("round %llu reads back otherwise: %d words from %d to %d, the first of round %llu, its word %llu; read again %s",
+	      (unsigned long long)round, many, first, last, (unsigned long long)(of >> 20),
+	      (unsigned long long)(of & 0xfffff), again ? "the same" : "right");
+}
+
 static void *writing(void *directory)
 {
 	char path[256];
@@ -199,15 +227,16 @@ static void *writing(void *directory)
 		if (pwrite(file, piece, PIECE, to) != PIECE || fsync(file))
 			wrong("a write to the disk: %s", strerror(errno));
 		if (pread(file, read_back, PIECE, to) != PIECE || memcmp(piece, read_back, PIECE))
-			wrong("round %llu reads back otherwise", (unsigned long long)round);
+			otherwise(file, to, round, piece, read_back);
 		/* And the oldest piece still there, written 63 rounds ago. */
 		if (round >= 64) {
 			fill(wanted, round - 63);
 			if (pread(file, read_back, PIECE, from) != PIECE || memcmp(wanted, read_back, PIECE))
-				wrong("round %llu, written 63 rounds before, reads back otherwise",
-				      (unsigned long long)round - 63);
+				otherwise(file, from, round - 63, wanted, read_back);
 		}
 		atomic_fetch_add(&disk, 1);
+		if (apart)
+			usleep(apart);
 	}
 	return NULL;
 }
@@ -293,6 +322,8 @@ int main(int count, char **arguments)
 		to.sin_port = htons(atoi(arguments[3]));
 	if (getenv("UNBROKEN_LATE_MS"))
 		latest = strtoull(getenv("UNBROKEN_LATE_MS"), NULL, 10) * 1000000ULL;
+	if (getenv("UNBROKEN_APART_US"))
+		apart = strtoul(getenv("UNBROKEN_APART_US"), NULL, 10);
 	if (pthread_create(&thread, NULL, summing, NULL) || pthread_create(&thread, NULL, watching, NULL) ||
 	    pthread_create(&thread, NULL, sleeping, NULL) ||
 	    pthread_create(&thread, NULL, writing, arguments[1]) ||

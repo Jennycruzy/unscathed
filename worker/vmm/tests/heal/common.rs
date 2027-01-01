@@ -3,6 +3,7 @@
 //! whose memory is the host module's and whose disks are that storage
 //! server's, and the host's end of its net.
 
+use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,6 @@ pub const MEMORY: u64 = 256 << 20;
 /// The machine's address, and the host's on its tap.
 const ADDRESS: &str = "10.99.0.2";
 pub const HOST: &str = "10.99.0.1";
-const POOL: u64 = 32 << 30;
 const UP: &str = "virtax-guest: up";
 const MIB: u64 = 1 << 20;
 
@@ -103,9 +103,10 @@ impl Stored {
         std::fs::write(
             at.join("storage.toml"),
             format!(
-                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n[pools.scratch]\nfile = \"{}\"\nsize = {}\n",
                 local.display(),
-                at.join("pool").display()
+                at.join("pool").display(),
+                pool()
             ),
         )
         .expect("the configuration is written");
@@ -238,7 +239,7 @@ async fn answering(link: PathBuf, segments: Segments) {
                 })
             }
             asked::Ask::Segment(asked)
-                if (held.len() as u64 + 1) * virtax_storage::engine::SEGMENT <= POOL =>
+                if (held.len() as u64 + 1) * virtax_storage::engine::SEGMENT <= pool() =>
             {
                 let segment = Segment {
                     on: "scratch".to_owned(),
@@ -504,8 +505,35 @@ impl Vmm {
     }
 }
 
+/// The bytes of the pool: more than a fast server's machines write in a test,
+/// or the MiB `VIRTAX_TRY_POOL` says, where less is to be had.
+fn pool() -> u64 {
+    std::env::var("VIRTAX_TRY_POOL")
+        .ok()
+        .and_then(|pool| pool.parse().ok())
+        .map_or(32 << 30, |pool: u64| pool * MIB)
+}
+
+/// How long try/unbroken.c leaves the disk alone after each round: the pool gets
+/// no segment back, and a machine that writes as fast as it can fills a small
+/// one, and then stands still for want of room.
+fn apart_us() -> u64 {
+    std::env::var("VIRTAX_TRY_APART_US")
+        .ok()
+        .and_then(|apart| apart.parse().ok())
+        .unwrap_or(0)
+}
+
+fn processors() -> u32 {
+    std::env::var("VIRTAX_TRY_PROCESSORS")
+        .ok()
+        .and_then(|cpus| cpus.parse().ok())
+        .unwrap_or(1)
+}
+
 /// How a machine of these tests differs from the usual one: one processor, or
-/// as many as `VIRTAX_TRY_PROCESSORS` says, memory of the host module's, its disks the storage server's.
+/// as many as `VIRTAX_TRY_PROCESSORS` says, memory of the host module's, its
+/// disks the storage server's.
 #[derive(Clone, Copy)]
 pub struct Shape {
     pub cpus: u32,
@@ -516,10 +544,7 @@ pub struct Shape {
 impl Default for Shape {
     fn default() -> Self {
         Self {
-            cpus: std::env::var("VIRTAX_TRY_PROCESSORS")
-                .ok()
-                .and_then(|cpus| cpus.parse().ok())
-                .unwrap_or(1),
+            cpus: processors(),
             plain_memory: false,
             host_disks: false,
         }
@@ -631,8 +656,9 @@ impl Try {
         self.vmm
             .console
             .type_line(&format!(
-                "dd if=/dev/vdb of=/unbroken bs=1M count=1 2>/dev/null; chmod 755 /unbroken; UNBROKEN_LATE_MS={} /unbroken / {to} &",
-                most.as_millis()
+                "dd if=/dev/vdb of=/unbroken bs=1M count=1 2>/dev/null; chmod 755 /unbroken; UNBROKEN_LATE_MS={} UNBROKEN_APART_US={} /unbroken / {to} &",
+                most.as_millis(),
+                apart_us()
             ))
             .await;
         self.vmm.console.wait_since("unbroken: running", from).await;
@@ -981,12 +1007,26 @@ impl Asking {
 }
 
 /// What the host has of the numbered datagrams the machine sends it.
+///
+/// A machine of several processors has a transmit queue for each, and its
+/// kernel sends a program's datagrams from the queue of the processor the
+/// program is on: one that is moved to another overtakes what waits in the
+/// queue it left, healed or not. So only of one processor is each to come in
+/// order; of several, each is to come, once, and whole.
 #[derive(Default)]
 struct Heard {
+    ordered: bool,
+    /// The highest number heard, and when it was sent.
     number: u64,
     now: u64,
+    /// The numbers below it not heard yet, and since when.
+    missing: BTreeMap<u64, Instant>,
+    overtaken: u64,
     wrong: Vec<String>,
 }
+
+/// How long a datagram may come after one sent later.
+const OVERTAKEN: Duration = Duration::from_secs(2);
 
 /// The host's end of the numbered datagrams of try/unbroken.c.
 pub struct Numbered {
@@ -997,6 +1037,11 @@ pub struct Numbered {
 
 impl Numbered {
     pub fn new() -> Self {
+        Self::of(processors())
+    }
+
+    /// Those of a machine of `cpus` processors.
+    pub fn of(cpus: u32) -> Self {
         let socket = UdpSocket::bind((HOST, 0)).expect("the tap has the host's address");
         let room: libc::c_int = 64 << 20;
         // SAFETY: SO_RCVBUFFORCE reads one int through the pointer, which outlives the call.
@@ -1014,7 +1059,13 @@ impl Numbered {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .expect("a time to wait");
         let port = socket.local_addr().expect("its address").port();
-        let (heard, stop) = (Arc::<Mutex<Heard>>::default(), Arc::<AtomicBool>::default());
+        let (heard, stop) = (
+            Arc::new(Mutex::new(Heard {
+                ordered: cpus == 1,
+                ..Heard::default()
+            })),
+            Arc::<AtomicBool>::default(),
+        );
         let (hearing, stopped) = (heard.clone(), stop.clone());
         std::thread::spawn(move || {
             let mut datagram = [0; 2048];
@@ -1030,21 +1081,33 @@ impl Numbered {
         Self { port, heard, stop }
     }
 
-    /// What was heard otherwise than each number once, whole and in order.
+    /// What was heard otherwise than each number once, whole and in order, or
+    /// not heard at all.
     pub fn wrong(&self) -> Vec<String> {
         let heard = self.heard.lock().expect("the lock is not poisoned");
-        heard.wrong.iter().take(8).cloned().collect()
+        let lost = heard
+            .missing
+            .iter()
+            .filter(|(_, since)| since.elapsed() > OVERTAKEN)
+            .map(|(number, _)| format!("number {number} never came"));
+        heard.wrong.iter().cloned().chain(lost).take(8).collect()
     }
 
-    /// The last number heard, each having come once, whole and in order.
+    /// The last number up to which each has come, once, whole and in order.
     pub fn number(&self) -> u64 {
+        let wrong = self.wrong();
+        assert!(wrong.is_empty(), "{wrong:?}");
         let heard = self.heard.lock().expect("the lock is not poisoned");
-        assert!(
-            heard.wrong.is_empty(),
-            "{:?}",
-            &heard.wrong[..heard.wrong.len().min(8)]
-        );
-        heard.number
+        heard
+            .missing
+            .first_key_value()
+            .map_or(heard.number, |(missing, _)| missing - 1)
+    }
+
+    /// How many came after one sent later.
+    pub fn overtaken(&self) -> u64 {
+        let heard = self.heard.lock().expect("the lock is not poisoned");
+        heard.overtaken
     }
 
     pub async fn beyond(&self, number: u64) -> u64 {
@@ -1075,11 +1138,22 @@ impl Heard {
         let [number, _marked, broken, now] =
             std::array::from_fn(|at| words.get(at).map_or(0, |word| u64::from_le_bytes(*word)));
         let rest = datagram.get(32..).unwrap_or_default();
-        if self.number != 0 && number != self.number + 1 {
+        let overtaken = self.missing.remove(&number).is_some();
+        if overtaken {
+            self.overtaken += 1;
+        } else if self.number != 0 && number <= self.number {
             self.wrong
-                .push(format!("number {number} after {}", self.number));
+                .push(format!("number {number} again, after {}", self.number));
+        } else if self.number != 0 && number > self.number + 1 {
+            if self.ordered {
+                self.wrong
+                    .push(format!("number {number} after {}", self.number));
+            }
+            let since = Instant::now();
+            self.missing
+                .extend((self.number + 1..number).map(|number| (number, since)));
         }
-        if now <= self.now {
+        if !overtaken && now <= self.now {
             self.wrong
                 .push(format!("number {number}, sent at {now} after {}", self.now));
         }
@@ -1089,8 +1163,10 @@ impl Heard {
             self.wrong
                 .push(format!("number {number}: whole: {whole}, broken: {broken}"));
         }
-        self.number = number;
-        self.now = now;
+        if !overtaken {
+            self.number = self.number.max(number);
+            self.now = self.now.max(now);
+        }
     }
 }
 

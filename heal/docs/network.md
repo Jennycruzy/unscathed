@@ -81,7 +81,10 @@ second device to bring a tap's incoming packets to it. That was not used:
 
 ## What is not covered
 
-- Only a net of one queue pair. One of several is refused.
+- The order of frames between a net's transmit queues. A machine of several processors has
+  one for each; all are taken by one thread and sent on through one queue of the tap. Each
+  queue's frames keep their order, and a program moved to another processor may overtake
+  what waits in the queue it left, as on a machine that does not heal.
 - What a machine sends another way: its serial port and vsock are not kept.
 - A frame waits for its step, so whoever talks to the machine sees its answers later by
   as much.

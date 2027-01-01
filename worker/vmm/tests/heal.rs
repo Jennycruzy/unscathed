@@ -432,7 +432,13 @@ async fn a_hit_while_a_step_is_made_safe_takes_the_machine_back_past_both() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
 async fn guest_time_never_goes_back_across_a_thousand_step_backs() {
-    goes_back(Try::boot().await, number("VIRTAX_TRY_BACKS", 1000)).await;
+    let shape = Shape::default();
+    goes_back(
+        Try::shaped(shape).await,
+        shape.cpus,
+        number("VIRTAX_TRY_BACKS", 1000),
+    )
+    .await;
 }
 
 /// The same of a machine of four processors: all of them go back together,
@@ -444,13 +450,46 @@ async fn a_machine_of_four_processors_goes_back_whole_and_its_time_never_does() 
         cpus: 4,
         ..Shape::default()
     };
-    goes_back(Try::shaped(shape).await, number("VIRTAX_TRY_BACKS", 1000)).await;
+    goes_back(
+        Try::shaped(shape).await,
+        shape.cpus,
+        number("VIRTAX_TRY_BACKS", 1000),
+    )
+    .await;
+}
+
+/// What the test before holds a healed machine to, of one that never heals:
+/// how many of its frames one sent later overtakes is its kernel's own doing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_machine_of_four_processors_that_never_heals_is_heard_the_same() {
+    let shape = Shape {
+        cpus: 4,
+        ..Shape::default()
+    };
+    let tried = Try::shaped(shape).await;
+    let numbered = Numbered::of(shape.cpus);
+    let mut asking = tried.works(Some(&numbered)).await;
+    let mut told = asking.sound(None, &tried.vmm.console);
+    let (began, first) = (Instant::now(), numbered.number());
+    while began.elapsed() < Duration::from_secs(number("VIRTAX_TRY_SECONDS", 60)) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        told = asking.sound(Some(told), &tried.vmm.console);
+        numbered.number();
+    }
+    println!(
+        "\nvirtax-try: not healed, {} frames heard in {:.1} s, {} of them overtaken",
+        numbered.number() - first,
+        began.elapsed().as_secs_f64(),
+        numbered.overtaken(),
+    );
+    tried.end().await;
 }
 
 /// Destroys a page the machine is writing `rounds` times, and holds it to its
 /// work, its clocks and its frames.
-async fn goes_back(mut tried: Try, rounds: u64) {
-    let numbered = Numbered::new();
+async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
+    let numbered = Numbered::of(cpus);
     let mut asking = tried.works(Some(&numbered)).await;
     let wrong_before = kernel_wrongs(&tried).await;
     tried.vmm.heal(100).await.expect("healing is turned on");
@@ -492,10 +531,11 @@ async fn goes_back(mut tried: Try, rounds: u64) {
     let guest = (last.now - first.now) as f64 / 1e9;
     let healing = tried.vmm.healing().await;
     println!(
-        "\nvirtax-try: went back {} times in {host:.1} s, {again} of them at once after the time before, {} frames heard, its longest sleep of 1 ms {} us: {healing:?}",
+        "\nvirtax-try: went back {} times in {host:.1} s, {again} of them at once after the time before, {} frames heard, its longest sleep of 1 ms {} us, {} of the frames overtaken: {healing:?}",
         healing.stepped_back,
         numbered.number() - first_heard,
         last.late / 1000,
+        numbered.overtaken(),
     );
     println!(
         "virtax-try: a go-back, median/p99/largest us: {}",

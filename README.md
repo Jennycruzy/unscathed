@@ -166,7 +166,7 @@ The module's tests also make every allocation of a step, of a step back and of t
 
 ## What was built during the hackathon
 
-All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them written before the hackathon. Everything else in this repository is virtax's.
+All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them written before the hackathon. Everything else in this repository is virtax's. The repository keeps virtax's whole history, so most of its commits are virtax's; `git log e03ca43..` lists only ours, and `git diff e03ca43` shows every line of it.
 
 | Part | Where | What it is |
 |---|---|---|
