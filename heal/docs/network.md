@@ -6,8 +6,8 @@ they came, and give them to the tap only when told that their step will stand. W
 machine is set back instead, it forgets them. A machine that goes on
 in steps asks for it ([steps.md](steps.md)).
 
-The frames a machine receives are not kept: they come from outside and are the
-machine's as they arrive. One it got in a step abandoned is lost to it, as on a wire.
+The frames a machine receives are its own as they arrive. Those of a step abandoned are sent
+to it again ([below](#what-a-machine-is-sent)).
 
 ## Who serves which queue
 
@@ -56,6 +56,29 @@ A net whose frames are not kept runs on vhost-net alone, by the same calls as be
 - A disk's writes are committed before the frames of the same step are sent
   ([disk.md](disk.md)). Whoever gives the orders has to see to that; nothing here does.
 
+## What a machine is sent
+
+vhost-net gives the machine what comes, past the vmm. A packet socket on the tap
+(`worker/vmm/src/vm/virtio/net_again.rs`) has a copy of each frame the host gives to the tap,
+with its virtio-net header, and the kernel keeps them until the next cut. As a step is about to
+be cut, what the socket has is noted as of that step, and what is of a safe step is dropped.
+
+A machine that went back to a step has lost what came since with the memory it was in. Once it
+runs again, all of it goes to the tap once more, in the order it came. It goes straight to the
+tap (`PACKET_QDISC_BYPASS`), so that what the node has attached to the tap does not see it
+twice.
+
+Without this a peer has to find out by itself: TCP sends again after a time it doubles with each
+loss. A database whose machine lost an eighth of its memory every half second spent most of its
+time waiting for requests that had been sent.
+
+- A frame may come twice: one given to the tap just as a step is cut counts as of the next. So
+  may one come after another that was sent later. Both happen on a wire.
+- 64 MiB are kept of a net. What is over that, or finds no room in the tap as it is sent again,
+  is lost as on a wire.
+- It needs `CAP_NET_RAW`. Without it the vmm says so once, and what came in a step abandoned is
+  lost as on a wire.
+
 ## What does not go as sent
 
 | What | What happens | Counted in `Stands` |
@@ -85,10 +108,9 @@ second device to bring a tap's incoming packets to it. That was not used:
   one for each; all are taken by one thread and sent on through one queue of the tap. Each
   queue's frames keep their order, and a program moved to another processor may overtake
   what waits in the queue it left, as on a machine that does not heal.
-- What a machine was sent in a step it goes back on: it is lost to it, as on a wire. A TCP
-  peer sends it again. Linux asks now and then who has an address, and gives it up where
-  three answers in a row are lost: a machine taken back several times a second for minutes
-  comes to that, and then drops datagrams itself before it sends them. We counted it: 38
+- What a machine was sent in a step it goes back on, where it cannot be kept (above). Before it
+  was, a machine taken back several times a second for minutes lost three answers in a row to
+  who has the host's address, gave it up, and dropped datagrams itself before it sent them: 38
   frames missing at the host, 38 `unresolved_discards` in the machine's `arp_cache` counts.
 - What a machine sends another way: its serial port and vsock are not kept.
 - A frame waits for its step, so whoever talks to the machine sees its answers later by

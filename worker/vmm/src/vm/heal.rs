@@ -110,6 +110,9 @@ trait Parts {
     fn start(&self) -> Result<(), Halt>;
     /// Lets the processors of a machine set back run, one that ended since too.
     fn run_from_before(&self);
+    /// Has the machine, which runs on from `safe`, sent again what it was sent
+    /// since.
+    fn send_again(&self, safe: u64);
     /// Turns the module's healing off, and lets the output straight out again:
     /// only once nothing is pending.
     fn turn_off(&self) -> Result<(), Halt>;
@@ -322,7 +325,9 @@ impl<P: Parts> Steps<P> {
             back_us = self.counted.back_us_last.load(Ordering::Relaxed),
             "the machine went back to its last safe step"
         );
-        self.parts.go()
+        self.parts.go()?;
+        self.parts.send_again(safe);
+        Ok(())
     }
 }
 
@@ -396,6 +401,18 @@ struct Turn {
 }
 
 /// What the thread of the steps does next.
+/// Whether a machine that used `used` of the `whole` time of its processors is
+/// idle, as it `was` before: below half it becomes so, and it stays so below
+/// three quarters. Steps that end early take processor time of their own, and
+/// would else end themselves.
+fn is_idle(was: bool, used: Duration, whole: Duration) -> bool {
+    if was {
+        used * 4 < whole * 3
+    } else {
+        used * 2 < whole
+    }
+}
+
 /// The processor time of this process, its machine's processors with it.
 fn processor_time() -> Duration {
     let mut time = libc::timespec {
@@ -488,8 +505,11 @@ impl Shared {
         }
         let used = now.1.saturating_sub(before.1);
         *before = now;
-        self.idle
-            .store(used * 2 < passed * self.processors, Ordering::Relaxed);
+        let idle = self.idle.load(Ordering::Relaxed);
+        self.idle.store(
+            is_idle(idle, used, passed * self.processors),
+            Ordering::Relaxed,
+        );
     }
 
     /// When the step that is due at `due` is, as the nets stand now.
@@ -978,6 +998,11 @@ impl Parts for Whole {
     }
 
     fn stand(&self, step: u64) -> Result<(), Halt> {
+        // While the nets still give the machine what comes: one that came before
+        // this and was not given to it by the cut would be missed.
+        for pending in &*lock(&self.shared.nets) {
+            pending.came(step, step - 1);
+        }
         // The disks first: they may have requests in flight, or a storage
         // server out of reach, and the machine's own devices serve it
         // meanwhile.
@@ -1136,6 +1161,12 @@ impl Parts for Whole {
                     lost.join(", ")
                 )));
             }
+        }
+    }
+
+    fn send_again(&self, safe: u64) {
+        for pending in &*lock(&self.shared.nets) {
+            pending.again(safe);
         }
     }
 

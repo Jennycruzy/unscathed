@@ -1488,7 +1488,11 @@ async fn healing_is_refused_for_memory_that_is_not_the_host_modules() {
 async fn an_order_to_heal_that_makes_no_sense_as_the_machine_stands_is_refused() {
     let mut tried = Try::boot().await;
     for interval in [0, 9, 2_001] {
-        let status = tried.vmm.heal(interval).await.expect_err("no such step");
+        let status = tried
+            .vmm
+            .heal_exactly(interval)
+            .await
+            .expect_err("no such step");
         assert_eq!(status.code(), Code::InvalidArgument, "{status}");
     }
     refused(tried.vmm.heal_no_more().await, "is not being healed");

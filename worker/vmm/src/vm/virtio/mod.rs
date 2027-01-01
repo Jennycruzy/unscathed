@@ -4,6 +4,7 @@ pub mod block;
 mod loop_bench;
 pub mod mem;
 pub mod net;
+pub mod net_again;
 pub mod net_pending;
 pub mod pmem;
 mod ring;

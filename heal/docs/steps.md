@@ -51,12 +51,16 @@ after the one before at the soonest, when that gains much or costs little:
 | Ends early when | Why |
 |---|---|
 | a net has kept 256 KiB since the last cut | a connection carries one window a step, so one that sends this much waits for its step |
-| a net has kept any frame, and the machine left half of its processors' time unused over the last 100 ms looked at | someone may wait for the answer, and a cut takes little from a machine that waits itself |
+| a net has kept any frame, and the machine is idle | someone may wait for the answer, and a cut takes little from a machine that waits itself |
 
 A net tells the thread of the steps through an event (`Crowd`, `net_pending.rs`), which looks
 at nothing while no frame is kept. How much the machine used is the processor time of the
 vmm's process, from one cut to the first that comes 100 ms or more later. A machine at work that says little is cut every 100 ms
 as before.
+
+A machine is idle once it leaves half of its processors' time unused, and until it leaves less
+than a quarter. Steps that end early take processor time themselves. With one bound for both, a
+database was cut early four or five times, looked busy for it, and waited out a whole step.
 
 ## Every order of events
 

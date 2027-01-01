@@ -460,6 +460,8 @@ impl Parts for Small<'_> {
         self.run();
     }
 
+    fn send_again(&self, _safe: u64) {}
+
     fn turn_off(&self) -> Result<(), Halt> {
         let mut world = self.world.borrow_mut();
         Self::still(&world);

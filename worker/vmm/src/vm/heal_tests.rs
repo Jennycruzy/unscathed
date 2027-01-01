@@ -110,6 +110,8 @@ impl Parts for Noted {
         let _noted = self.note("run from before", 0);
         self.ran();
     }
+    fn send_again(&self, _safe: u64) {}
+
     fn turn_off(&self) -> Result<(), Halt> {
         self.note("turn off", 0)
     }
@@ -208,6 +210,17 @@ fn a_step_ends_soon_for_a_net_with_much_to_send() {
     assert_eq!(shared.hurried(due), due, "the step was taken");
     let told = Shared::new(long, Arc::default()).expect("an event");
     assert_eq!(told.hurried(due), due);
+}
+
+/// The steps that end early are work too, and do not end themselves with it.
+#[test]
+fn a_machine_stays_idle_until_it_is_well_at_work() {
+    let whole = Duration::from_millis(400);
+    let of = Duration::from_millis;
+    assert!(is_idle(false, of(199), whole));
+    assert!(!is_idle(false, of(200), whole));
+    assert!(is_idle(true, of(299), whole));
+    assert!(!is_idle(true, of(300), whole));
 }
 
 fn at_work() -> Shared {

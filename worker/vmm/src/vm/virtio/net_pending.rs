@@ -30,6 +30,7 @@ use vm_memory::{Bytes, GuestMemoryMmap};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::net::{Commands, carry_out};
+use super::net_again::Again;
 use super::ring::{self, Stop};
 use super::{Active, Ending, Interrupt, Position};
 
@@ -218,13 +219,23 @@ pub struct Pending {
     /// tried, so that none waits behind another. Taken before `frames`.
     sending: Mutex<()>,
     crowd: OnceLock<Arc<Crowd>>,
+    /// What the machine was sent, where it can be kept.
+    again: Option<Again>,
 }
 
 impl Pending {
     /// Keeps the frames that are to go to `tap`, those before being of step
     /// `step` and sent.
     pub fn new(tap: File, step: u64) -> Self {
-        Self::bounded(tap, step, MOST)
+        let again = Again::new(&tap)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "what the machine is sent in a step it goes back on is not sent again");
+            })
+            .ok();
+        Self {
+            again,
+            ..Self::bounded(tap, step, MOST)
+        }
     }
 
     fn bounded(tap: File, step: u64, most: Most) -> Self {
@@ -239,6 +250,23 @@ impl Pending {
             }),
             sending: Mutex::new(()),
             crowd: OnceLock::new(),
+            again: None,
+        }
+    }
+
+    /// Step `step` is about to be cut, and `safe` is the last that is.
+    pub fn came(&self, step: u64, safe: u64) {
+        if let Some(again) = &self.again {
+            again.cut(step, safe);
+        }
+    }
+
+    /// Sends the machine, which runs on from step `safe`, all again that it was
+    /// sent since.
+    pub fn again(&self, safe: u64) {
+        if let Some(again) = &self.again {
+            let frames = again.give(safe);
+            tracing::debug!(safe, frames, "the machine is sent again what it was sent");
         }
     }
 

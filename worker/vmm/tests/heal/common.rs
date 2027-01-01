@@ -396,6 +396,17 @@ impl Vmm {
             .map(drop)
     }
 
+    /// In steps of `interval_ms`, whatever that is.
+    pub async fn heal_exactly(&mut self, interval_ms: u32) -> Result<(), tonic::Status> {
+        self.client
+            .heal(HealRequest {
+                on: true,
+                interval_ms: Some(interval_ms),
+            })
+            .await
+            .map(drop)
+    }
+
     pub async fn heal_no_more(&mut self) -> Result<(), tonic::Status> {
         self.client
             .heal(HealRequest {
