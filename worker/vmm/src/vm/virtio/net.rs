@@ -3,6 +3,7 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use anyhow::Context;
 use vhost::net::VhostNet;
 use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
@@ -12,7 +13,7 @@ use vm_memory::{
 };
 use vmm_sys_util::eventfd::EventFd;
 
-use super::net_pending::{Pending, Serving};
+use super::net_pending::{Pending, Serving, Stood};
 use super::ring::{self, Stop};
 use super::tap::{self, Queues};
 use super::{
@@ -189,8 +190,11 @@ pub struct Net {
     /// kept, and what takes them from its queue while the net runs.
     pending: Option<Arc<Pending>>,
     serving: Option<Serving>,
-    /// Where the receive queue stands while the net stands still for a cut.
-    standing: Option<u16>,
+    /// The pairs whose transmit queues `serving` has, in its order.
+    served: Vec<usize>,
+    /// Where the receive queue of each of `pairs` that was stopped stands,
+    /// while the net stands still for a cut.
+    standing: Vec<Option<u16>>,
 }
 
 impl Net {
@@ -226,7 +230,8 @@ impl Net {
             control: None,
             pending: None,
             serving: None,
-            standing: None,
+            served: Vec::new(),
+            standing: Vec::new(),
         })
     }
 
@@ -243,12 +248,9 @@ impl Net {
         if let Some(pending) = &self.pending {
             return Ok(Arc::clone(pending));
         }
-        let [tap] = self.taps.0.as_slice() else {
-            anyhow::bail!(
-                "only a net of one queue pair keeps its frames pending: it has {}",
-                self.taps.0.len()
-            );
-        };
+        // All through the first of the tap's queues, in the one order they are
+        // kept in: it is the one that is attached however many the driver uses.
+        let tap = self.taps.0.first().context("the net has no tap")?;
         let pending = Arc::new(Pending::new(tap.try_clone()?, step));
         self.pending = Some(Arc::clone(&pending));
         Ok(pending)
@@ -293,22 +295,29 @@ impl Net {
         );
         let mut positions = vec![None; usize::from(self.queues())];
         if let Some(serving) = &self.serving {
-            let [transmit, control] = serving.stand();
-            positions[TRANSMIT] = transmit;
-            positions[usize::from(self.pairs()) * 2] = control;
+            self.place(serving.stand(), &mut positions);
         }
-        if let Some(pair) = self.pairs.first() {
-            let next = match self.standing {
+        self.standing.resize(self.pairs.len(), None);
+        for (pair, standing) in self.pairs.iter().zip(&mut self.standing) {
+            let next = match *standing {
                 Some(next) => next,
                 None => {
                     pair.vhost.set_backend(RECEIVE, None)?;
                     u16::try_from(pair.vhost.get_vring_base(RECEIVE)?)?
                 }
             };
-            self.standing = Some(next);
-            positions[RECEIVE] = Some(Position::settled(next));
+            *standing = Some(next);
+            positions[pair.first + RECEIVE] = Some(Position::settled(next));
         }
         Ok(positions)
+    }
+
+    /// Puts where what `serving` has stands in `positions`, each by its queue.
+    fn place(&self, stood: Stood, positions: &mut Positions) {
+        for (pair, position) in self.served.iter().zip(stood.transmits) {
+            positions[pair * 2 + TRANSMIT] = Some(position);
+        }
+        positions[usize::from(self.pairs()) * 2] = stood.control;
     }
 
     /// Ends step `step` of the frames kept pending, and has the net stand still
@@ -328,12 +337,16 @@ impl Net {
 
     /// Lets a net that stands still for a cut go on.
     pub fn go(&mut self) -> anyhow::Result<()> {
-        if let (Some(pair), Some(next)) = (self.pairs.first(), self.standing) {
+        for (pair, standing) in self.pairs.iter().zip(&mut self.standing) {
+            let Some(next) = *standing else {
+                continue;
+            };
             pair.vhost.set_vring_base(RECEIVE, next)?;
             // vhost-net looks at the tap as it is given it: what came in
             // meanwhile needs no kick.
-            pair.vhost.set_backend(RECEIVE, Some(&self.taps.0[0]))?;
-            self.standing = None;
+            pair.vhost
+                .set_backend(RECEIVE, Some(&self.taps.0[pair.first / 2]))?;
+            *standing = None;
         }
         if let Some(serving) = &self.serving {
             serving.go();
@@ -508,11 +521,14 @@ impl Backend for Net {
         // that a net that does not keep them runs on vhost-net alone, by the
         // same calls as one that never could.
         if let Some(pending) = &self.pending {
-            let transmit = queues.get_mut(TRANSMIT).and_then(Option::take);
+            let (served, transmits): (Vec<_>, Vec<_>) = (0..pairs)
+                .filter_map(|pair| Some((pair, queues.get_mut(pair * 2 + TRANSMIT)?.take()?)))
+                .unzip();
+            self.served = served;
             self.serving = Some(Serving::start(
                 GuestMemoryMmap::clone(&memory),
                 pending,
-                transmit,
+                transmits,
                 control.map(|control| (control, commands)),
             )?);
         } else if let Some(control) = control {
@@ -574,14 +590,13 @@ impl Backend for Net {
             Ok(u16::try_from(pair.vhost.get_vring_base(index)?)?)
         });
         self.idle.extend(pairs.into_iter().map(|pair| pair.vhost));
-        self.standing = None;
+        self.standing.clear();
         let mut failed = stopped.err();
         if let Some(serving) = self.serving.take() {
             let mut ending = Ending::default();
-            let [transmit, control] = serving.end(&mut ending);
+            let stood = serving.end(&mut ending);
             ending.end();
-            positions[TRANSMIT] = transmit;
-            positions[usize::from(self.pairs()) * 2] = control;
+            self.place(stood, &mut positions);
         }
         if let Some(control) = self.control.take() {
             control.stop.set();
@@ -611,7 +626,7 @@ impl Backend for Net {
             }
             self.idle.push(pair.vhost);
         }
-        self.standing = None;
+        self.standing.clear();
         let mut ending = Ending::default();
         if let Some(serving) = self.serving.take() {
             serving.end(&mut ending);

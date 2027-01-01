@@ -432,8 +432,28 @@ async fn a_hit_while_a_step_is_made_safe_takes_the_machine_back_past_both() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
 async fn guest_time_never_goes_back_across_a_thousand_step_backs() {
-    let rounds = number("VIRTAX_TRY_BACKS", 1000);
-    let mut tried = Try::boot().await;
+    goes_back(Try::boot().await, number("VIRTAX_TRY_BACKS", 1000)).await;
+}
+
+/// The same of a machine of four processors: all of them go back together,
+/// with what one had told another and the other had not heard yet.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_machine_of_four_processors_goes_back_whole_and_its_time_never_does() {
+    let shape = Shape {
+        cpus: 4,
+        ..Shape::default()
+    };
+    goes_back(
+        Try::shaped(shape).await,
+        number("VIRTAX_TRY_BACKS", 1000),
+    )
+    .await;
+}
+
+/// Destroys a page the machine is writing `rounds` times, and holds it to its
+/// work, its clocks and its frames.
+async fn goes_back(mut tried: Try, rounds: u64) {
     let numbered = Numbered::new();
     let mut asking = tried.works(Some(&numbered)).await;
     let wrong_before = kernel_wrongs(&tried).await;
@@ -1145,21 +1165,6 @@ async fn healing_is_refused_for_a_machine_with_a_disk_the_storage_server_does_no
     refused(tried.vmm.heal(100).await, "is a file of this host's");
     assert_eq!(tried.vmm.healing().await.state(), State::Off);
     tried.vmm.console.runs("ls /").await;
-    tried.end().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
-async fn healing_is_refused_for_a_machine_of_two_processors() {
-    let mut tried = Try::shaped(Shape {
-        cpus: 2,
-        ..Shape::default()
-    })
-    .await;
-    refused(
-        tried.vmm.heal(100).await,
-        "only a machine of one processor is healed: this one has 2",
-    );
     tried.end().await;
 }
 

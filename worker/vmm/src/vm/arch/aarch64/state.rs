@@ -20,20 +20,25 @@ use crate::proto::saved;
 
 const EVENTS: usize = 16;
 
-/// A state to be set back on the processor and the interrupt controller that
+/// A state to be set back on the processors and the interrupt controller that
 /// ran on since: there is none on arm64, where nothing sets one so.
 pub enum InPlace {}
 
 impl InPlace {
     pub fn read(
-        _vcpu: &VcpuFd,
-        _processor: &saved::Processor,
+        _vcpus: &[&VcpuFd],
+        _processors: &[saved::Processor],
         _chips: &saved::Chips,
     ) -> anyhow::Result<Self> {
         anyhow::bail!("an arm64 machine's state cannot be set back while its vmm runs on")
     }
 
-    pub fn set(&self, _vm: &VmFd, _vcpu: &VcpuFd, _helper: Option<&VcpuFd>) -> anyhow::Result<()> {
+    pub fn set(
+        &self,
+        _vm: &VmFd,
+        _vcpus: &[&VcpuFd],
+        _helper: Option<&VcpuFd>,
+    ) -> anyhow::Result<()> {
         match *self {}
     }
 }

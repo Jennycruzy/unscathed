@@ -203,7 +203,7 @@ pub struct Vm {
 /// What [`Vm::set_in_place`] sets back but the devices, read before any of it
 /// is set.
 struct Back<'a> {
-    processor: arch::InPlace,
+    processors: arch::InPlace,
     serial: &'a saved::Serial,
     clock_index: u8,
     pci_address: u32,
@@ -2324,8 +2324,8 @@ impl Vm {
     /// change of a device's configuration told since is told again.
     ///
     /// Refused where setting a state cannot make the machine what it was: one
-    /// of more than one processor, one whose devices or memory were plugged or
-    /// unplugged since, one whose processor runs a machine of its own.
+    /// whose processors, devices or memory were plugged or unplugged since, one
+    /// with a processor that runs a machine of its own.
     pub fn set_in_place(&self, state: &saved::State) -> Result<Taken, NotSetBack> {
         let mut steps = Taken::new();
         let mut started = std::time::Instant::now();
@@ -2353,12 +2353,11 @@ impl Vm {
         }
         step(&mut steps, "clocks");
         self.with_clocks(|vm, vcpus, helper| {
-            let first = vcpus.first().context("the machine has no processor")?;
-            back.processor.set(vm, first, helper)
+            back.processors.set(vm, vcpus, helper)
         })
         .map_err(NotSetBack::Torn)?;
-        step(&mut steps, "processor");
-        // The devices, the port and what they raise after the processor and
+        step(&mut steps, "processors");
+        // The devices, the port and what they raise after the processors and
         // the interrupt controllers, which are what they raise it in.
         let ending = {
             let mut root = lock(&self.root);
@@ -2410,17 +2409,20 @@ impl Vm {
             .filter(|(_, present)| **present)
             .map(|(id, _)| id)
             .collect();
-        let ([0], [0], [processor]) = (
-            present.as_slice(),
-            self::present(state).as_slice(),
-            state.processors.as_slice(),
-        ) else {
-            anyhow::bail!(
-                "only a machine of one processor is set back in place: it has {} and had {}",
-                present.len(),
-                state.processors.len()
-            );
-        };
+        // All of those it may have: a vcpu of one that is not there has no
+        // state to be set back to.
+        anyhow::ensure!(
+            present.iter().copied().eq(0..self.processors.vcpus().len()),
+            "a machine is set back in place only with every processor it may have: it has {} of {}",
+            present.len(),
+            self.processors.vcpus().len()
+        );
+        anyhow::ensure!(
+            present == self::present(state) && present.len() == state.processors.len(),
+            "the machine has {} processors and had {}",
+            present.len(),
+            state.processors.len()
+        );
         anyhow::ensure!(
             state.memory == self.size && reached(state)? == self.room,
             "the state is of a machine of another size"
@@ -2439,12 +2441,10 @@ impl Vm {
             .chips
             .as_ref()
             .context("the state has no interrupt controllers")?;
-        let processor = self.with_clocks(|_, vcpus, _| {
-            let first = vcpus.first().context("the machine has no processor")?;
-            arch::InPlace::read(first, processor, chips)
-        })?;
+        let processors = self
+            .with_clocks(|_, vcpus, _| arch::InPlace::read(vcpus, &state.processors, chips))?;
         Ok(Back {
-            processor,
+            processors,
             serial,
             clock_index: u8::try_from(legacy.clock_index)?,
             pci_address: legacy.pci_address,

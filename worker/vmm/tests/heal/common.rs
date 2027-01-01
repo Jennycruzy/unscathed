@@ -504,8 +504,8 @@ impl Vmm {
     }
 }
 
-/// How a machine of these tests differs from the usual one: one processor,
-/// memory of the host module's, its disks the storage server's.
+/// How a machine of these tests differs from the usual one: one processor, or
+/// as many as `VIRTAX_TRY_PROCESSORS` says, memory of the host module's, its disks the storage server's.
 #[derive(Clone, Copy)]
 pub struct Shape {
     pub cpus: u32,
@@ -516,7 +516,10 @@ pub struct Shape {
 impl Default for Shape {
     fn default() -> Self {
         Self {
-            cpus: 1,
+            cpus: std::env::var("VIRTAX_TRY_PROCESSORS")
+                .ok()
+                .and_then(|cpus| cpus.parse().ok())
+                .unwrap_or(1),
             plain_memory: false,
             host_disks: false,
         }

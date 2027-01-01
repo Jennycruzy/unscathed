@@ -441,7 +441,8 @@ struct Ring {
 
 /// The rings, looked at by the thread only while it holds them.
 struct Rings {
-    transmit: Option<Ring>,
+    /// Of each pair of the net's queues, in their order.
+    transmits: Vec<Ring>,
     control: Option<(Ring, Commands)>,
 }
 
@@ -458,9 +459,16 @@ struct Shared {
     wake: Arc<EventFd>,
 }
 
+/// Where the rings a [`Serving`] has stand, the transmit queues in the order
+/// it was given them.
+pub(super) struct Stood {
+    pub(super) transmits: Vec<Position>,
+    pub(super) control: Option<Position>,
+}
+
 /// The thread that serves, in this process, the queues a net's vhost-net does
-/// not have while its frames are kept: the transmit queue, and the control
-/// queue with it, so that one lock stops all of a net that writes to its
+/// not have while its frames are kept: the transmit queues, and the control
+/// queue with them, so that one lock stops all of a net that writes to its
 /// machine's memory from here.
 pub(super) struct Serving {
     shared: Arc<Shared>,
@@ -471,7 +479,7 @@ impl Serving {
     pub(super) fn start(
         memory: GuestMemoryMmap,
         pending: &Arc<Pending>,
-        transmit: Option<Active>,
+        transmits: impl IntoIterator<Item = Active>,
         control: Option<(Active, Commands)>,
     ) -> std::io::Result<Self> {
         let ring = |active: Active| {
@@ -482,7 +490,7 @@ impl Serving {
             } = active;
             (Ring { queue, interrupt }, kick)
         };
-        let (transmit, transmit_kick) = transmit.map(ring).unzip();
+        let (transmits, mut kicks): (Vec<_>, Vec<_>) = transmits.into_iter().map(ring).unzip();
         let (control, control_kick) = control
             .map(|(active, commands)| {
                 let (ring, kick) = ring(active);
@@ -492,16 +500,17 @@ impl Serving {
         let shared = Arc::new(Shared {
             memory,
             pending: Arc::clone(pending),
-            rings: Mutex::new(Rings { transmit, control }),
+            rings: Mutex::new(Rings { transmits, control }),
             still: AtomicBool::new(false),
             end: Stop::new()?,
             wake: Arc::new(EventFd::new(EFD_NONBLOCK)?),
         });
+        kicks.extend(control_kick);
         let serving = Arc::clone(&shared);
         pending.taken(true);
         let thread = std::thread::Builder::new()
             .name("virtax-heal-tx".into())
-            .spawn(move || serving.run([transmit_kick, control_kick]))
+            .spawn(move || serving.run(&kicks))
             .inspect_err(|_| pending.taken(false))?;
         Ok(Self { shared, thread })
     }
@@ -509,8 +518,8 @@ impl Serving {
     /// Has the thread stop between two frames and take nothing more until
     /// [`Self::go`]: once this returns it reads and writes nothing of the
     /// machine's memory, and every frame it took is answered. Answers where
-    /// the transmit queue and the control queue stand.
-    pub(super) fn stand(&self) -> [Option<Position>; 2] {
+    /// the transmit queues and the control queue stand.
+    pub(super) fn stand(&self) -> Stood {
         self.shared.still.store(true, Ordering::Release);
         let rings = locked(&self.shared.rings);
         self.shared.pending.taken(false);
@@ -524,7 +533,7 @@ impl Serving {
     }
 
     /// Stands still for good; the thread ends as `ending` does.
-    pub(super) fn end(self, ending: &mut Ending) -> [Option<Position>; 2] {
+    pub(super) fn end(self, ending: &mut Ending) -> Stood {
         let stood = self.stand();
         self.shared.end.set();
         ending.join(self.thread);
@@ -533,39 +542,41 @@ impl Serving {
 }
 
 impl Rings {
-    fn stand(&self) -> [Option<Position>; 2] {
-        [
-            self.transmit.as_ref(),
-            self.control.as_ref().map(|(ring, _)| ring),
-        ]
-        .map(|ring| ring.map(|ring| Position::of(&ring.queue)))
+    fn stand(&self) -> Stood {
+        let position = |ring: &Ring| Position::of(&ring.queue);
+        Stood {
+            transmits: self.transmits.iter().map(position).collect(),
+            control: self.control.as_ref().map(|(ring, _)| position(ring)),
+        }
     }
 }
 
 impl Shared {
-    fn run(&self, kicks: [Option<EventFd>; 2]) {
+    fn run(&self, kicks: &[EventFd]) {
+        let waited: Vec<&EventFd> = kicks.iter().chain([&*self.wake]).collect();
+        let polled = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut polled: Vec<libc::pollfd> = waited
+            .iter()
+            .map(|event| event.as_raw_fd())
+            .chain([self.end.fd()])
+            .map(polled)
+            .collect();
         loop {
             while self.pass() {}
             if self.end.is_set() {
                 return;
             }
-            let [transmit, control] = &kicks;
-            let waited = [transmit.as_ref(), control.as_ref(), Some(&*self.wake)];
-            let polled = |fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // A descriptor of -1 is none, to poll.
-            let [first, second, third] =
-                waited.map(|event| polled(event.map_or(-1, AsRawFd::as_raw_fd)));
-            let mut polled = [first, second, third, polled(self.end.fd())];
-            // SAFETY: polled is a valid array of four pollfd that outlives the call.
-            if unsafe { libc::poll(polled.as_mut_ptr(), 4, -1) } < 0 {
+            // SAFETY: polled is a valid array of as many pollfd as it is long,
+            // and outlives the call.
+            if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, -1) } < 0 {
                 continue;
             }
             for (event, polled) in waited.iter().zip(&polled) {
-                if let Some(event) = event.filter(|_| polled.revents != 0) {
+                if polled.revents != 0 {
                     let _ = event.read();
                 }
             }
@@ -579,7 +590,7 @@ impl Shared {
         if self.still.load(Ordering::Acquire) {
             return false;
         }
-        let Rings { transmit, control } = &mut *rings;
+        let Rings { transmits, control } = &mut *rings;
         if let Some((ring, commands)) = control
             && !carry_out(
                 &self.memory,
@@ -591,14 +602,16 @@ impl Shared {
         {
             ring.queue.set_ready(false);
         }
-        let Some(ring) = transmit else {
-            return false;
-        };
-        self.take(ring).unwrap_or_else(|error| {
-            tracing::warn!(%error, "a net's transmit queue failed");
-            ring.queue.set_ready(false);
-            false
-        })
+        // Each in turn, whatever the one before it had.
+        let mut more = false;
+        for ring in transmits {
+            more |= self.take(ring).unwrap_or_else(|error| {
+                tracing::warn!(%error, "a net's transmit queue failed");
+                ring.queue.set_ready(false);
+                false
+            });
+        }
+        more
     }
 
     /// Takes the frames in the transmit queue, at most as many as it has

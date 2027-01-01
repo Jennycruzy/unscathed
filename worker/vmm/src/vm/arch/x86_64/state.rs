@@ -424,27 +424,27 @@ pub fn restore_processor(
     registers.set_events(vcpu)
 }
 
-/// A machine's one processor and its interrupt controllers, as a state of the
+/// A machine's processors and its interrupt controllers, as a state of the
 /// same machine holds them: read whole before any of it is set, then set on
-/// the processor and the controllers that ran on since.
+/// the processors and the controllers that ran on since.
 pub struct InPlace {
+    processors: Vec<ProcessorInPlace>,
+    chips: Vec<kvm_irqchip>,
+}
+
+struct ProcessorInPlace {
     registers: Registers,
     /// Every MSR but the TSC, its deadline and what else counts time.
     msrs: Vec<kvm_msr_entry>,
     deadline: Option<kvm_msr_entry>,
     adjust: Option<u64>,
-    chips: Vec<kvm_irqchip>,
 }
 
-impl InPlace {
+impl ProcessorInPlace {
     /// Refuses a processor that runs a machine of its own now: KVM keeps what
     /// such a machine has in memory of its own, which no state of ours holds
     /// and which setting the registers would leave behind them.
-    pub fn read(
-        vcpu: &VcpuFd,
-        processor: &saved::Processor,
-        chips: &saved::Chips,
-    ) -> anyhow::Result<Self> {
+    fn read(vcpu: &VcpuFd, processor: &saved::Processor) -> anyhow::Result<Self> {
         let mut nested = KvmNestedStateBuffer::empty();
         // KVM answers nothing where it runs no nested machines at all.
         let held = vcpu
@@ -472,53 +472,108 @@ impl InPlace {
                 .collect(),
             deadline: find(TSC_DEADLINE).map(entry),
             adjust: find(TSC_ADJUST).map(|msr| msr.data),
+        })
+    }
+
+    /// How far the machine moved this processor's TSC since the state was
+    /// taken. A write of its TSC by the machine moves IA32_TSC_ADJUST by as
+    /// much, a write of ours sets the register alone: so it is read before it
+    /// is set.
+    fn moved(&self, vcpu: &VcpuFd) -> anyhow::Result<u64> {
+        Ok(
+            match (read_msrs(vcpu, &[TSC_ADJUST])?.first(), self.adjust) {
+                (Some(now), Some(then)) => now.data.wrapping_sub(then),
+                _ => 0,
+            },
+        )
+    }
+}
+
+impl InPlace {
+    /// Reads `processors`, each of the vcpu at its place in `vcpus`. Refuses a
+    /// machine with a processor that runs a machine of its own now.
+    pub fn read(
+        vcpus: &[&VcpuFd],
+        processors: &[saved::Processor],
+        chips: &saved::Chips,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            vcpus.len() == processors.len() && !vcpus.is_empty(),
+            "the state has {} processors where the machine has {}",
+            processors.len(),
+            vcpus.len()
+        );
+        Ok(Self {
+            processors: vcpus
+                .iter()
+                .zip(processors)
+                .map(|(vcpu, processor)| ProcessorInPlace::read(vcpu, processor))
+                .collect::<anyhow::Result<_>>()?,
             chips: irqchips(chips)?,
         })
     }
 
-    /// Sets the processor and the controllers back, the machine held still and
+    /// Sets the processors and the controllers back, the machine held still and
     /// its devices quiet.
+    ///
+    /// Every processor has its local APIC back before any has its MSRs, and all
+    /// of them are whole before the controllers, so that nothing one of them
+    /// is given is lost as another is set.
     ///
     /// The machine's time is not set back: the TSC and the clock KVM gives it
     /// run on, so that no clock it reads ever reads less than it did, and to
     /// the machine the time since the state was taken has passed. A timer that
     /// was to fire in that time fires at once.
-    pub fn set(&self, vm: &VmFd, vcpu: &VcpuFd, helper: Option<&VcpuFd>) -> anyhow::Result<()> {
-        // A write of its TSC by the machine moves IA32_TSC_ADJUST by as much,
-        // a write of ours sets the register alone: read before it is set, it
-        // says how far the machine moved its TSC since the state was taken.
-        let moved = match (read_msrs(vcpu, &[TSC_ADJUST])?.first(), self.adjust) {
-            (Some(now), Some(then)) => now.data.wrapping_sub(then),
-            _ => 0,
-        };
+    pub fn set(
+        &self,
+        vm: &VmFd,
+        vcpus: &[&VcpuFd],
+        helper: Option<&VcpuFd>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            vcpus.len() == self.processors.len(),
+            "the machine's processors are not those the state was read for"
+        );
+        let each = || self.processors.iter().zip(vcpus);
+        let moved = each()
+            .map(|(processor, vcpu)| processor.moved(vcpu))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         // The local APIC before the MSRs: KVM drops the timer armed since as
         // it is set, and what the timer raised that no processor took yet.
-        self.registers.set(vcpu)?;
+        for (processor, vcpu) in each() {
+            processor.registers.set(vcpu)?;
+        }
         // Each is written, also one that holds what it held: KVM acts on some
         // writes. The one that sets where it tells of pages it fetched for the
         // machine wakes every task waiting for one, and a task that waited as
         // the state was taken may have been told since.
-        set_msrs(vcpu, &self.msrs)?;
-        if moved != 0 {
+        for (processor, vcpu) in each() {
+            set_msrs(vcpu, &processor.msrs)?;
+        }
+        for (vcpu, moved) in vcpus.iter().zip(&moved).filter(|(_, moved)| **moved != 0) {
             let mut offset = 0;
             tsc_offset(vcpu, GET_DEVICE_ATTR, &mut offset)
                 .context("cannot read a processor's TSC offset")?;
-            offset = offset.wrapping_sub(moved);
+            offset = offset.wrapping_sub(*moved);
             tsc_offset(vcpu, SET_DEVICE_ATTR, &mut offset)
                 .context("cannot undo the machine's own move of its TSC")?;
+        }
+        if moved.iter().any(|moved| *moved != 0) {
             // KVM keeps the machine's clock only while every processor it has
             // counts alike, the helper among them.
-            if let Some(helper) = helper {
-                follow_clock(helper, vcpu)?;
+            if let (Some(helper), Some(first)) = (helper, vcpus.first()) {
+                follow_clock(helper, first)?;
             }
             clock_set_again(vm)?;
         }
         // The deadline once the TSC is as it will be read: KVM arms its timer
         // from the two as it is written, and only when it is written.
-        set_msrs(vcpu, self.deadline.as_slice())?;
-        self.registers.set_events(vcpu)?;
-        // The controllers after the processor: an interrupt still waiting in
-        // the IOAPIC is delivered to the local APIC as it is set, which would
+        for (processor, vcpu) in each() {
+            set_msrs(vcpu, processor.deadline.as_slice())?;
+            processor.registers.set_events(vcpu)?;
+        }
+        // The controllers after the processors: an interrupt still waiting in
+        // the IOAPIC is delivered to a local APIC as it is set, which would
         // lose it were the local APIC set after.
         for chip in &self.chips {
             vm.set_irqchip(chip)
@@ -1265,9 +1320,9 @@ mod tests {
         }
 
         fn set_back(&self, (processor, chips): &(saved::Processor, saved::Chips)) {
-            InPlace::read(&self.vcpu, processor, chips)
+            InPlace::read(&[&self.vcpu], std::slice::from_ref(processor), chips)
                 .expect("the state reads")
-                .set(&self.vm, &self.vcpu, None)
+                .set(&self.vm, &[&self.vcpu], None)
                 .expect("the processor is set back");
         }
 

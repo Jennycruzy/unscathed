@@ -45,8 +45,6 @@ const ASK_AT_END: Duration = Duration::from_secs(5);
 /// How long the module is asked again to take the memory back while the host
 /// has no memory for it.
 const ROOM_WITHIN: Duration = Duration::from_secs(5);
-/// The queues of a net of one pair: it, and the control queue.
-const ONE_PAIR: usize = 3;
 /// How long an order that pauses the machine waits for the step under way.
 const PAUSE_WITHIN: Duration = Duration::from_secs(10);
 
@@ -1446,21 +1444,11 @@ impl Drop for Panicked<'_> {
 impl Vm {
     /// Why the memory of this machine cannot be healed, or that memory.
     fn healable(&self, machine: &Machine) -> Result<Arc<Memory>, Unhealed> {
-        let processors = self
-            .processors
-            .present()
-            .iter()
-            .filter(|here| **here)
-            .count();
-        if processors != 1 {
+        let present = self.processors.present();
+        if let missing @ 1.. = present.iter().filter(|here| !**here).count() {
             return Err(refused(format!(
-                "only a machine of one processor is healed: this one has {processors}"
-            )));
-        }
-        let nets = lock(&self.root).queues_of(saved::Kind::Net);
-        if let Some((net, _)) = nets.iter().find(|(_, queues)| *queues > ONE_PAIR) {
-            return Err(refused(format!(
-                "only a machine whose nets have one pair of queues is healed: the net {net} has more"
+                "only a machine with every processor it may have is healed: {missing} of {} are not there",
+                present.len()
             )));
         }
         let memory::Giver::Release(memory) = &*self.giver else {

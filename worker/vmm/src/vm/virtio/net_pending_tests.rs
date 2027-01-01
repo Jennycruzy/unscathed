@@ -381,13 +381,13 @@ fn serving(pending: &Arc<Pending>) -> (Driver, Serving) {
 
 /// Cuts `step` between two frames, and answers where the ring stood.
 fn cut(pending: &Pending, serving: &Serving, step: u64) -> Position {
-    let [transmit, _] = serving.stand();
+    let transmit = serving.stand().transmits.pop();
     pending.cut(step).expect("the step is cut");
     serving.go();
     transmit.expect("a transmit queue")
 }
 
-fn end(serving: Serving) -> [Option<Position>; 2] {
+fn end(serving: Serving) -> Stood {
     let mut ending = Ending::default();
     let stood = serving.end(&mut ending);
     ending.end();
@@ -682,7 +682,7 @@ fn every_frame_is_sent_once_and_in_order_though_the_ring_is_cut_and_served_anew_
     let mut step = 0;
     while !hearing.is_finished() {
         step += 1;
-        let [stood, _] = serving.stand();
+        let stood = serving.stand().transmits.pop();
         let stood = stood.expect("a transmit queue");
         assert_eq!(stood.next_avail, stood.next_used, "each taken is answered");
         assert_eq!(
@@ -692,7 +692,7 @@ fn every_frame_is_sent_once_and_in_order_though_the_ring_is_cut_and_served_anew_
         );
         pending.cut(step).expect("the step is cut");
         if step % 7 == 0 {
-            assert_eq!(end(serving)[0], Some(stood));
+            assert_eq!(end(serving).transmits, [stood]);
             let mut active = ring.active(Some(stood));
             active.kick = kick.try_clone().expect("its kick");
             serving =
@@ -989,16 +989,17 @@ impl At {
 
 #[test]
 #[ignore = "makes taps, opens vhost-net and KVM: needs root"]
-fn a_net_comes_to_keep_its_frames_only_while_quiet_and_of_one_pair_and_forgets_none_of_them() {
+fn a_net_comes_to_keep_its_frames_only_while_quiet_and_forgets_none_of_them() {
     if !crate::lacking::vhost_net() {
         return;
     }
     let tap = Tap::new("p");
     let mut two = Net::new(mac([10, 0, 0, 2].into()), 1500, &tap.0, 2, &memory()).expect("the net");
-    let refused = two.pend(0).err().expect("two pairs are refused");
-    assert!(refused.to_string().contains("one queue pair"), "{refused}");
     let refused = two.cut(1).expect_err("nothing is kept");
     assert!(refused.to_string().contains("not kept"), "{refused}");
+    two.pend(0).expect("a net of two pairs keeps its frames");
+    let stood = two.cut(1).expect("it is cut");
+    assert_eq!(stood.len(), 5, "two pairs and the control queue");
 
     let mut netted = Netted::new("o");
     netted.start(&[]);
