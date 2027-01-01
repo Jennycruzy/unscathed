@@ -30,7 +30,7 @@ pub const MEMORY: u64 = 256 << 20;
 /// The machine's address, and the host's on its tap.
 const ADDRESS: &str = "10.99.0.2";
 pub const HOST: &str = "10.99.0.1";
-const POOL: u64 = 4 << 30;
+const POOL: u64 = 32 << 30;
 const UP: &str = "virtax-guest: up";
 const MIB: u64 = 1 << 20;
 
