@@ -174,7 +174,7 @@ def database(directory):
         "|---|---|",
         f"| {part} of its {whole} MiB lost at once, again and again | **{times} times in {seconds} s, and it ran on every time** |",
         f"| Connections that held from the first transfer to the last | {held} of {held} |",
-        f"| Transfers answered, and in its books | {answered:,}, and **{books:,}**; {balance} |",
+        f"| Transfers answered before, between and during the losses, and in its books | {answered:,}, and **{books:,}**; {balance} |",
         f"| Transfers a second | {off:,} unhealed, {on:,} healed, {lossy:,} healed with the losses |",
     ]
 

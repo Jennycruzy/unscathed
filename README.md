@@ -8,7 +8,9 @@ We destroyed a page that a running machine was writing, 1,000 times in a row. Ev
 
 **Then we destroyed an eighth of its memory at one instant.** On [a physical server](#on-a-physical-server) we wiped 32 MiB of a working 256 MiB machine in one go, 100 times in a row. It ran on all 100 times: 676,011 pages were rebuilt, and what the machine kept in its memory was right after every loss.
 
-A machine of four processors also went back 1,000 times out of 1,000 there. With a step every 100 ms, healing took 3% of its computing.
+**Then we did it to a database at work.** PostgreSQL ran in the machine, and 16 clients outside it moved money between its accounts. We wiped an eighth of the machine's memory 62 times in 61 seconds. No connection broke. It confirmed some 6,300 transfers in that minute and 76,982 in the whole run; every one is in its books, and the books balance.
+
+A machine of four processors also went back 1,000 times out of 1,000 there, and healing took 4% of its computing. The code that decides what may leave the machine was taken through 2,094,884 orders of events, and it held in every one; of 19 mistakes planted in it, that walk found all 19.
 
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
 
@@ -36,7 +38,7 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 | 30 machine checks taken by the processor that ran the machine, each for a page destroyed from outside the server | **the machine ran on after all 30**: 20 of 20 pages it was writing took it back, held for 6.6 ms at the median, and 10 of 10 at rest were rebuilt. The kernel logged 30 of 30 at their address, and 119,320 numbered frames reached the host, each once and in order. Not counted: 7 that never reached the server's kernel, by its own count, so that nothing told it of the loss; another machine was booted each time |
 | The same machine check, healing off | the monitor ended with a bus error (SIGBUS), and the machine with it |
 | Every real-machine test | **25 of 25 passed** |
-| The unit tests | 453 of 453 passed |
+| The unit tests | 457 of 457 passed |
 | The code that takes a machine through its steps, in every order in which things can happen to it | 2,094,884 orders of events, and it held in every one; 19 of 19 planted mistakes found |
 <!-- heal/verify: end -->
 
@@ -87,7 +89,7 @@ The same tests on a server with no hypervisor under it: an Intel Xeon E3-1240 v3
 | | Sums done, one processor | Sums done, four | TCP to the host | the same, its send buffer 16 MiB | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
 |---|---|---|---|---|---|---|
 | healing off | 100% | 100% | 389 to 400 MB/s | 392 to 415 MB/s | 116 to 129 MB/s | 11,341 to 11,428 a second |
-| **healing on, as it is unless told** | 96% | 96% | **119 to 124 MB/s** | not measured | 106 to 111 MB/s | 10,318 to 11,347 a second |
+| **healing on, as it is unless told** | 96% | 96% | **110 to 130 MB/s** | not measured | 97.7 to 108.0 MB/s | 10,956 to 11,943 a second |
 | a step every 100 ms | 96% | 97% | 2.0 to 19.1 MB/s | 4.5 to 4.6 MB/s | 104 to 108 MB/s | 11,418 to 12,007 a second |
 | a step every 50 ms | not measured | not measured | 17 to 30 MB/s | 25 MB/s | 101 to 113 MB/s | 9,577 to 10,885 a second |
 | a step every 20 ms | 77% | 88% | 85 to 98 MB/s | 178 to 191 MB/s | 87.2 to 98.5 MB/s | 8,927 to 9,909 a second |
@@ -99,6 +101,15 @@ An eighth of the machine's memory lost at one instant, again and again while it 
 |---|---|---|---|---|---|---|---|
 | one processor | **100 of 100** | 32 of 256 MiB | 680,894 (2.6 GiB) | 674,760 | 60 times | 190 / 227 ms | 141,508, each once |
 | four processors | **100 of 100** | 32 of 256 MiB | 682,891 (2.6 GiB) | 676,011 | 68 times | 203 / 272 ms | 164,084, each once |
+
+A database under load, losing as much:
+
+| PostgreSQL 18 in the machine, pgbench on the host | |
+|---|---|
+| 32 of its 256 MiB lost at once, again and again | **62 times in 61 s, and it ran on every time** |
+| Connections that held from the first transfer to the last | 16 of 16 |
+| Transfers answered before, between and during the losses, and in its books | 76,982, and **76,982**; all four sums of its books are the same |
+| Transfers a second | 3,330 unhealed, 222 healed, 103 healed with the losses |
 <!-- heal/verify: end -->
 
 The eighth is one stretch of the machine's memory, at a new place each time. The hook destroys every page of it the machine could still come to use, of the safe step, the frozen one and the open one, before healing can see the first. The pages of a group lie an eighth of the memory apart, so a stretch takes one page of each group, and each is rebuilt from the other seven and the parity. What the machine had written there since its safe step it does again. Before each next loss it sums 100 MiB of random bytes it holds in memory, and the sum has to be the first one.
@@ -212,7 +223,7 @@ The module's tests also make every allocation of a step, of a step back and of t
 
 ## What was built during the hackathon
 
-All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them written before the hackathon. Everything else in this repository is virtax's. The repository keeps virtax's whole history, so most of its commits are virtax's; `git log e03ca43..` lists only ours, and `git diff e03ca43` shows every line of it.
+All of it: more than 28,000 lines on top of virtax `e03ca43`, none of them written before the hackathon. Everything else in this repository is virtax's. The repository keeps virtax's whole history, so most of its commits are virtax's; `git log e03ca43..` lists only ours, and `git diff e03ca43` shows every line of it.
 
 | Part | Where | What it is |
 |---|---|---|
@@ -226,7 +237,7 @@ All of it: more than 25,000 lines on top of virtax `e03ca43`, none of them writt
 | Pending network frames | [`net_pending.rs`](worker/vmm/src/vm/virtio/net_pending.rs), [`net.rs`](worker/vmm/src/vm/virtio/net.rs) | The transmit queue served in the monitor while frames are kept |
 | What a machine was sent | [`net_again.rs`](worker/vmm/src/vm/virtio/net_again.rs) | A copy of what came since the safe step, given again to a machine that goes back |
 | Orders | [`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto), [`orders.rs`](worker/vmm/src/orders.rs) | `Heal` turns it on and off, `Healing` answers how it stands, with every counter |
-| Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 25 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
+| Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 26 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
 | Test rigs | [`worker/vmm/try/heal`](worker/vmm/try/heal), [`step-back-here`](worker/vmm/try/step-back-here), [`unbroken.c`](worker/vmm/try/unbroken.c), [`heal/run`](heal/run), [`heal/verify`](heal/verify) | Real machines healed in a kernel that can mark a lost page; the recount of this page's numbers |
 
 ## Earlier work
