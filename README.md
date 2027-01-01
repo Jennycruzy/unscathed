@@ -6,6 +6,8 @@
 We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 5.8 ms at the median, and ran on: 62,895 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 8.9 ms, and the machine never noticed. Then we gave the processor 30 machine checks from outside the server while it ran the machine, each for a page destroyed under it: the machine ran on after every one. With healing off, one ends it.
 <!-- heal/verify: end -->
 
+On [a physical server](#on-a-physical-server), a machine of four processors went back 1,000 times out of 1,000 too. With a step every 100 ms, healing took 3% of its computing there.
+
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
 
 With healing on, the same machine goes back a fraction of a second, takes the payment again and runs on. The operator reads in the counters which frame failed, and that frame is kept out of use. Healing is turned on per machine, while it runs, with one order to its monitor.
@@ -68,7 +70,30 @@ Across the 30 machine checks, with a step every 500 ms, the longest sleep of 1 m
 
 These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.
 
-Healing takes a machine of one processor on x86-64, whose disks are served by virtax's storage server and whose nets have one pair of queues. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back. The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
+### On a physical server
+
+The same tests on a server with no hypervisor under it: an Intel Xeon E3-1240 v3 (4 cores, 2013) with Ubuntu's stock 6.17 kernel, its machines one hypervisor deep as they are in use. All four processors of a machine stop, go back and run on together.
+
+<!-- heal/verify: physical -->
+| Machine | Went back and ran on | Held for, median / p99 / most | Frames heard | Longest sleep of 1 ms | Every real-machine test |
+|---|---|---|---|---|---|
+| one processor | **1,000 of 1,000**, in 240 s | 5.2 / 17.6 / 18.2 ms | 479,038, each once | 404 ms | 24 of 24 passed |
+| four processors | **1,000 of 1,000**, in 206 s | 7.1 / 18.8 / 19.2 ms | 512,304, each once | 244 ms | 24 of 24 passed |
+
+| | Sums done, one processor | Sums done, four | TCP to the host | the same, its send buffer 16 MiB | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
+|---|---|---|---|---|---|---|
+| healing off | 100% | 100% | 389 to 400 MB/s | 392 to 415 MB/s | 116 to 129 MB/s | 11,341 to 11,428 a second |
+| a step every 100 ms | 96% | 97% | 2.0 to 19.1 MB/s | 4.5 to 4.6 MB/s | 104 to 108 MB/s | 11,418 to 12,007 a second |
+| a step every 50 ms | not measured | not measured | 17 to 30 MB/s | 25 MB/s | 101 to 113 MB/s | 9,577 to 10,885 a second |
+| a step every 20 ms | 77% | 88% | 85 to 98 MB/s | 178 to 191 MB/s | 87.2 to 98.5 MB/s | 8,927 to 9,909 a second |
+| a step every 10 ms | 67% | 78% | 115 to 135 MB/s | 187 to 201 MB/s | 82.2 to 89.0 MB/s | 8,660 to 10,424 a second |
+<!-- heal/verify: end -->
+
+At 20 ms a machine keeps most of its work and its disk, and given a send buffer of 16 MiB (`net.ipv4.tcp_wmem`) a single TCP connection carries nearly half of what it does unhealed. That is the length to use for a machine that sends much; 100 ms, the one used unless told, is for one that computes.
+
+The machines' disks are kept in the server's memory there, as its SSD takes 50 ms for each synced write. Their disk speeds are therefore of the path and not of a disk.
+
+Healing takes a machine on x86-64, of any number of processors and with a queue for each, whose disks are served by virtax's storage server. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back. The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
 
 ## Why it only works on virtax
 
@@ -141,6 +166,7 @@ Each of these is a fact of the code that decided a part of the design.
 | A page of a safe step that is lost comes back with its very bytes | `a_thousand_lost_pages_are_each_made_again_with_their_very_bytes` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | The machine does not notice | `a_hit_on_a_safe_page_is_not_noticed_by_the_guest` | [real machines](worker/vmm/tests/heal.rs) |
 | A page lost before it is safe takes the machine back, and it runs on | `guest_time_never_goes_back_across_a_thousand_step_backs` | [real machines](worker/vmm/tests/heal.rs) |
+| All processors of a machine go back together, with what one had told another | `a_machine_of_four_processors_goes_back_whole_and_its_time_never_does` | [real machines](worker/vmm/tests/heal.rs) |
 | After going back, every byte of memory is the safe step's | `after_a_step_back_every_byte_is_the_safe_steps` | [module](worker/kernel/tests/memory/heal/back.rs) |
 | What a step did is seen outside only once the step is safe | `what_a_step_did_is_seen_outside_only_once_the_step_is_safe` | [real machines](worker/vmm/tests/heal.rs) |
 | A write made in a step that was lost never reaches the disk | `a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on` | [real machines](worker/vmm/tests/heal.rs) |
@@ -195,6 +221,7 @@ On Ubuntu 24.04, x86-64, with KVM and nested virtualization:
 heal/run                # the module's healing tests, then real machines healed
 heal/run guests thousand_step_backs    # one test by part of its name
 heal/run checks         # machine checks from outside the server; on AMD, VIRTAX_TRY_QEMU=a QEMU of 9.1 or later
+VIRTAX_TRY_HERE=1 worker/vmm/try/heal   # on this server itself, if it runs Ubuntu's 6.17 kernel: loads the module into it
 heal/verify             # the numbers of heal/evidence
 heal/verify --readme    # fails if this page says anything else
 ```

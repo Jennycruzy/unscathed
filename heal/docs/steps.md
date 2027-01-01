@@ -209,8 +209,19 @@ does next to nothing but fault: it did not answer in a minute. Its processor wai
 nothing meanwhile: of 24 s it ran, four fifths were in the machine and one fifth in the
 kernel that runs it, with 4,500 faults a second. The work done does not account for the four
 fifths. We take the rest to go to the hypervisors below, which follow each change of the
-machine's page tables on their own. What a step costs on a host that is not a virtual
-machine was not measured.
+machine's page tables on their own.
+
+On a server that is not a virtual machine (Intel Xeon E3-1240 v3, 4 cores, Linux 6.17, the
+disks in its memory) the same tests, for 12 s each, say so:
+
+| A step every | Cut, one processor: median / p99 / largest | Sums a second | Cut, four processors | Sums a second |
+|---|---|---|---|---|
+| never: not healed | | 4581 | | 10231 |
+| 100 ms | 342 / 561 / 578 of 120 | 4386 | 522 / 717 / 753 of 120 | 9938 |
+| 20 ms | 331 / 607 / 739 of 585 | 3550 | 482 / 636 / 664 of 585 | 9012 |
+| 10 ms | 320 / 574 / 710 of 1132 | 3049 | 473 / 566 / 648 of 1133 | 7985 |
+
+What is carried there, by the length of a step, is in the [README](../../README.md#on-a-physical-server).
 
 ## Trying it
 

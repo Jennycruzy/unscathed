@@ -58,6 +58,103 @@ def spread(values, digits=1):
     return shown(low) if shown(low) == shown(high) else f"{shown(low)} to {shown(high)}"
 
 
+BACK = (
+    r"went back (\d+) times in ([0-9.]+) s, (\d+) of them at once after the time before, "
+    r"(\d+) frames heard, its longest sleep of 1 ms (\d+) us.*stepped_back: (\d+)"
+)
+TOOK = r"a go-back, median/p99/largest us: (\d+)/(\d+)/(\d+) of (\d+)"
+
+
+def carried(log):
+    """What was carried with a step every so many ms, 0 for healing off."""
+    told = {}
+    for line in log:
+        found = re.search(
+            r"carried, turn \d+, a step every (None|Some\((\d+)\)) ms: ([0-9.]+) MB/s over TCP, "
+            r"([0-9.]+) MB/s to the disk, (\d+) writes of 4 KiB",
+            line,
+        )
+        if found:
+            every = int(found.group(2)) if found.group(2) else 0
+            told.setdefault(every, []).append(
+                (float(found.group(3)), float(found.group(4)), int(found.group(5)))
+            )
+    costs = []
+    for every in sorted(told, key=lambda each: (each != 0, -each)):
+        tcp, disk, small = zip(*told[every])
+        costs.append(
+            (
+                "healing off" if every == 0 else f"a step every {every} ms",
+                spread(tcp, 0 if min(tcp) >= 10 else 1) + " MB/s",
+                spread(disk, 0 if min(disk) >= 100 else 1) + " MB/s",
+                spread(small, 0) + " a second",
+            )
+        )
+    return costs
+
+
+CARRIED = [
+    "| | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |",
+    "|---|---|---|---|",
+]
+
+
+def worked(log):
+    """The sums a machine at work did a second, by the length of a step."""
+    done, what = {}, None
+    for line in log:
+        found = re.search(r"at work, a step every (None|Some\((\d+)\)) ms", line)
+        if found:
+            what = f"a step every {found.group(2)} ms" if found.group(2) else "healing off"
+        found = re.search(r"its work a second, for [0-9.]+ s: (\d+) sums", line)
+        if found and what:
+            done[what] = int(found.group(1))
+    return done
+
+
+def physical(directory):
+    """The runs on a server of its own, no hypervisor under the machines."""
+    rows, failed = [], []
+    for name, what in (("one", "one processor"), ("four", "four processors")):
+        log = lines(directory / "physical", f"{name}.log")
+        if not log:
+            continue
+        outcome = tests(log)
+        failed += sorted(f"physical/{test}" for test, result in outcome.items() if result != "ok")
+        passed = sum(1 for result in outcome.values() if result == "ok")
+        # The test of four processors is in the run of one too: each run's own.
+        asked = "guest_time_never_goes_back" if name == "one" else "a_machine_of_four_processors_goes_back"
+        ends = [at for at, line in enumerate(log) if line.startswith(f"test {asked}")]
+        told = [at for at, line in enumerate(log) if re.search(BACK, line) and ends and at < ends[-1]]
+        if not told:
+            sys.exit(f"heal/verify: physical/{name}.log has no run of {asked}")
+        back, took = first(log[told[-1] :], BACK), first(log[told[-1] :], TOOK)
+        times, seconds, _, frames, sleep, module = back.groups()
+        median, p99, largest, _ = (int(value) for value in took.groups())
+        rows.append(
+            f"| {what} | **{int(module):,} of {int(times):,}**, in {float(seconds):.0f} s | "
+            f"{median / 1000:.1f} / {p99 / 1000:.1f} / {largest / 1000:.1f} ms | {int(frames):,}, each once | "
+            f"{int(sleep) / 1000:.0f} ms | {passed} of {len(outcome)} passed |"
+        )
+    table = [
+        "| Machine | Went back and ran on | Held for, median / p99 / most | Frames heard | Longest sleep of 1 ms | Every real-machine test |",
+        "|---|---|---|---|---|---|",
+    ] + rows
+    usual, large = (carried(lines(directory / "physical", f"{name}.log")) for name in ("speeds", "speeds-large-buffer"))
+    one, four = (worked(lines(directory / "physical", f"{name}.log")) for name in ("cost-one", "cost-four"))
+    if usual and large and one and four:
+        table += [
+            "",
+            "| | Sums done, one processor | Sums done, four | TCP to the host | the same, its send buffer 16 MiB | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        wider = {each[0]: each[1] for each in large}
+        for what, tcp, disk, small in usual:
+            shares = [f"{done[what] / done['healing off']:.0%}" if what in done else "not measured" for done in (one, four)]
+            table.append(f"| {what} | {' | '.join(shares)} | {tcp} | {wider[what]} | {disk} | {small} |")
+    return "\n".join(table) if rows else None, failed
+
+
 def counted(directory):
     # A test run again is in a log of its own, read after the whole run.
     runs = sorted(directory.glob("real-guests*.log"), key=lambda run: (run.name != "real-guests.log", run.name))
@@ -65,18 +162,13 @@ def counted(directory):
     checked = lines(directory, "machine-checks.log")
     if not guests and not checked:
         sys.exit(f"heal/verify: neither real-guests.log nor machine-checks.log in {directory}")
-    rows, costs, lead, notes = [], [], [], []
+    rows, lead, notes = [], [], []
 
     outcome = tests(guests + checked)
     passed = sum(1 for result in outcome.values() if result == "ok")
     whole = len(runs) == 1 and not checked and any(line.strip() == "virtax-try: every test passed" for line in guests)
 
-    back = first(
-        guests,
-        r"went back (\d+) times in ([0-9.]+) s, (\d+) of them at once after the time before, "
-        r"(\d+) frames heard, its longest sleep of 1 ms (\d+) us.*stepped_back: (\d+)",
-    )
-    took = first(guests, r"a go-back, median/p99/largest us: (\d+)/(\d+)/(\d+) of (\d+)")
+    back, took = first(guests, BACK), first(guests, TOOK)
     if back and took:
         times, seconds, at_once, frames, sleep, module = back.groups()
         median, p99, largest, of = (int(value) for value in took.groups())
@@ -208,40 +300,19 @@ def counted(directory):
                 ok, failed = ok + int(found.group(1)), failed + int(found.group(2))
         rows.append((f"The {what}", f"{ok} of {ok + failed} passed"))
 
-    carried = {}
-    for line in guests:
-        found = re.search(
-            r"carried, turn \d+, a step every (None|Some\((\d+)\)) ms: ([0-9.]+) MB/s over TCP, "
-            r"([0-9.]+) MB/s to the disk, (\d+) writes of 4 KiB",
-            line,
-        )
-        if found:
-            every = int(found.group(2)) if found.group(2) else 0
-            carried.setdefault(every, []).append(
-                (float(found.group(3)), float(found.group(4)), int(found.group(5)))
-            )
-    for every in sorted(carried, key=lambda each: (each != 0, -each)):
-        tcp, disk, small = zip(*carried[every])
-        costs.append(
-            (
-                "healing off" if every == 0 else f"a step every {every} ms",
-                spread(tcp, 0 if min(tcp) >= 10 else 1) + " MB/s",
-                spread(disk) + " MB/s",
-                spread(small, 0) + " a second",
-            )
-        )
+    costs = carried(guests)
 
     failed = sorted(name for name, result in outcome.items() if result != "ok")
     result = ["| What was done to a running machine | What happened |", "|---|---|"]
     result += [f"| {what} | {outcome} |" for what, outcome in rows]
-    cost = [
-        "| | TCP to the host | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |",
-        "|---|---|---|---|",
-    ]
+    cost = list(CARRIED)
     cost += [f"| {' | '.join(each)} |" for each in costs]
     cost += [""] + ["\n\n".join(notes)]
     blocks = {"lead": " ".join(lead), "result": "\n".join(result), "cost": "\n".join(cost)}
-    return blocks, failed
+    table, otherwise = physical(directory)
+    if table:
+        blocks["physical"] = table
+    return blocks, failed + otherwise
 
 
 def main():
