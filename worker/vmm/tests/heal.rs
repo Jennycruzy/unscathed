@@ -1365,6 +1365,21 @@ impl Try {
     }
 }
 
+/// No healing, then the lengths of a step in milliseconds to measure with:
+/// those `VIRTAX_TRY_LENGTHS` names, apart by commas, or the `usual` ones.
+fn lengths(usual: &[u32]) -> Vec<Option<u32>> {
+    let named = std::env::var("VIRTAX_TRY_LENGTHS").unwrap_or_default();
+    let named: Vec<u32> = named
+        .split(',')
+        .filter(|length| !length.is_empty())
+        .map(|length| length.parse().expect("a length in milliseconds"))
+        .collect();
+    let lengths = if named.is_empty() { usual } else { &named };
+    std::iter::once(None)
+        .chain(lengths.iter().copied().map(Some))
+        .collect()
+}
+
 /// The faults KVM has mapped a page for, of every machine this kernel runs.
 fn page_faults() -> u64 {
     std::fs::read_to_string("/sys/kernel/debug/kvm/pf_fixed")
@@ -1388,9 +1403,8 @@ async fn what_the_steps_cost_is_told() {
         }
         // At work, steps of 20 ms leave a machine two hypervisors deep no time
         // for more than its page faults.
-        let shortest = if works { None } else { Some(Some(20)) };
-        let intervals = [None, Some(1000), Some(300), Some(100)];
-        for interval in intervals.into_iter().chain(shortest) {
+        let usual: &[u32] = if works { &[1000, 300, 100] } else { &[1000, 300, 100, 20] };
+        for interval in lengths(usual) {
             if let Some(interval) = interval {
                 tried.vmm.heal(interval).await.expect("healing is on");
             }
@@ -1435,7 +1449,7 @@ async fn what_the_steps_cost_is_told() {
 async fn what_a_healed_machine_carries_is_told() {
     let mut tried = Try::boot().await;
     for turn in 0..3 {
-        for interval in [None, Some(1000), Some(300), Some(100)] {
+        for interval in lengths(&[1000, 300, 100]) {
             if let Some(interval) = interval {
                 tried.vmm.heal(interval).await.expect("healing is on");
             }
