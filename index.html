@@ -53,10 +53,11 @@ small{font-size:14px}
 <div class="foot"><button id="two">Destroy two in one row</button><span>A small model in your browser with real parity sums. The real one works on 4 KiB pages in the host's kernel.</span></div>
 </div></div></div>
 
-<section id="result"><div class="in"><h2>A page it was writing, destroyed 1,000 times. It ran on every time.</h2>
-<p>On a rented physical server (Intel Xeon E3-1240 v3, Ubuntu's own 6.17 kernel), with machines of one and of four processors, under load throughout.</p>
-<div class="big"><div><b>1,000 of 1,000</b>times a machine with four processors went back and ran on</div><div><b>7.1 ms</b>that machine was held each time, at the median</div><div><b>512,304</b>numbered network frames heard from it, each exactly once</div><div><b>97%</b>of its computing kept, with a safe step taken every 100 ms</div></div>
+<section id="result"><div class="in"><h2>We destroyed an eighth of its memory in one instant, 100 times. It ran on every time.</h2>
+<p>On a rented physical server (Intel Xeon E3-1240 v3, Ubuntu's own 6.17 kernel), with machines of one and of four processors, under load throughout. The figures here are of four.</p>
+<div class="big"><div><b>676,011</b>pages rebuilt in those 100 losses, and what the machine kept in memory was right after each</div><div><b>1,000 of 1,000</b>times it went back and ran on when a page it was writing was destroyed</div><div><b>7.1 ms</b>it was held for each of those, at the median</div><div><b>512,304</b>numbered network frames heard from it meanwhile, each exactly once</div></div>
 <table><thead><tr><th>What we did to a running machine</th><th>What happened</th></tr></thead><tbody>
+<tr><td>32 MiB of its 256 MiB destroyed at once, 100 times with one processor and 100 with four</td><td>It ran on after all 200</td></tr>
 <tr><td>50 pages at rest destroyed</td><td>50 rebuilt; the machine never noticed</td></tr>
 <tr><td>30 machine checks given to the processor from outside the server</td><td>The machine ran on after all 30</td></tr>
 <tr><td>The same check with healing off</td><td>The machine is gone</td></tr>
@@ -79,7 +80,7 @@ small{font-size:14px}
 cd unscathed
 heal/verify --readme   # recount our numbers
 ./setup &amp;&amp; heal/run     # destroy memory yourself</pre></div>
-<div><h2>What it does not cover</h2><p>Two pages lost in one group at the same moment: the machine stops and says why. What the host's own kernel keeps in memory is not protected, and neither are vsock and the serial console. Healing is for x86-64 machines whose disks virtax's storage server serves.</p>
+<div><h2>What it does not cover</h2><p>Two pages lost in one group at the same moment: the machine stops and says why. The pages of a group lie an eighth of the memory apart, so one lost stretch takes only one of each. What the host's own kernel keeps in memory is not protected, and neither are vsock and the serial console. Healing is for x86-64 machines whose disks virtax's storage server serves.</p>
 <p><a href="https://github.com/Jennycruzy/unscathed">Read the whole story in the repository</a></p></div></div></section>
 <script>{
 const R=5,C=8,$=i=>document.getElementById(i),hex=n=>n.toString(16).toUpperCase().padStart(2,'0'),rnd=n=>Math.random()*n|0;
