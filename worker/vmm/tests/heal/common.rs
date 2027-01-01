@@ -1141,10 +1141,11 @@ impl Heard {
         let overtaken = self.missing.remove(&number).is_some();
         if overtaken {
             self.overtaken += 1;
-        } else if self.number != 0 && number <= self.number {
+        } else if number <= self.number {
             self.wrong
                 .push(format!("number {number} again, after {}", self.number));
-        } else if self.number != 0 && number > self.number + 1 {
+        } else if number > self.number + 1 && (self.number != 0 || !self.ordered) {
+            // Counted from one: of several processors the first may be overtaken too.
             if self.ordered {
                 self.wrong
                     .push(format!("number {number} after {}", self.number));
