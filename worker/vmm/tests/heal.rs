@@ -13,7 +13,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Checks, Hit, Numbered, Shape, Try, Waiting, Witness, hook, wanted};
+use common::{Checks, HOST, Hit, Numbered, Shape, Try, Waiting, Witness, hook, wanted};
 use tonic::{Code, Status};
 use virtax_vmm::healing_answer::State;
 use virtax_vmm::*;
@@ -490,6 +490,26 @@ async fn a_machine_of_four_processors_that_never_heals_is_heard_the_same() {
 /// work, its clocks and its frames.
 async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
     let numbered = Numbered::of(cpus);
+    if let Ok(first) = std::env::var("VIRTAX_TRY_FIRST") {
+        println!("virtax-try: {}", tried.vmm.console.runs(&first).await);
+    }
+    // What reaches a machine in a step it goes back on is lost to it, as on a
+    // wire. Its kernel asks now and then whether the host still has its address,
+    // and gives the address up where three answers in a row are lost, which over
+    // as many step backs as these some are: it then drops datagrams itself
+    // before any is sent. It is told the address once and for all.
+    let tap = wanted("VIRTAX_TRY_TAP");
+    let address = std::fs::read_to_string(format!("/sys/class/net/{tap}/address"))
+        .expect("the tap has an address");
+    let told = tried
+        .vmm
+        .console
+        .runs(&format!(
+            "arp -s {HOST} {} && cat /proc/net/arp",
+            address.trim()
+        ))
+        .await;
+    assert!(told.contains("0x6"), "no lasting address: {told}");
     let mut asking = tried.works(Some(&numbered)).await;
     let wrong_before = kernel_wrongs(&tried).await;
     tried.vmm.heal(100).await.expect("healing is turned on");
@@ -519,6 +539,11 @@ async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
             .await;
         assert_eq!(healing.state(), State::On, "{healing:?}");
         let wrong = numbered.wrong();
+        if !wrong.is_empty() {
+            // What the machine's own kernel dropped for want of an address.
+            let arp = tried.vmm.console.runs("cat /proc/net/stat/arp_cache").await;
+            println!("virtax-try: its ARP counts:\n{arp}");
+        }
         assert!(wrong.is_empty(), "round {round}: {wrong:?}: {healing:?}");
         if round % 10 == 0 {
             told = asking.sound(Some(told), &tried.vmm.console);

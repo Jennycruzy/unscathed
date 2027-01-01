@@ -85,6 +85,11 @@ second device to bring a tap's incoming packets to it. That was not used:
   one for each; all are taken by one thread and sent on through one queue of the tap. Each
   queue's frames keep their order, and a program moved to another processor may overtake
   what waits in the queue it left, as on a machine that does not heal.
+- What a machine was sent in a step it goes back on: it is lost to it, as on a wire. A TCP
+  peer sends it again. Linux asks now and then who has an address, and gives it up where
+  three answers in a row are lost: a machine taken back several times a second for minutes
+  comes to that, and then drops datagrams itself before it sends them. We counted it: 38
+  frames missing at the host, 38 `unresolved_discards` in the machine's `arp_cache` counts.
 - What a machine sends another way: its serial port and vsock are not kept.
 - A frame waits for its step, so whoever talks to the machine sees its answers later by
   as much.
