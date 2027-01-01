@@ -1,0 +1,22 @@
+orders: 783449 of at most 1 steps after the first, 2 acts of the machine and 1 losses: 564315 went back, 205501 stopped, and it held in every one
+orders: 1311435 of at most 2 steps after the first, 1 acts of the machine and 2 losses: 1195376 went back, 409261 stopped, and it held in every one
+planted: a step's writes reach the disk before it is safe: found: a write of no safe step reached the disk
+planted: a step's frames are sent before it is safe: found: a frame of no safe step was sent
+planted: a step's frames are sent before its writes are done: found: a frame was sent before the write it tells of was done
+planted: a step's writes are never let out: found: output is left behind
+planted: the machine runs on while it is cut: found: the machine runs
+planted: the devices are not stood still for a cut: found: a device is at work
+planted: the devices are stood still only once the step is frozen: found: a device is at work
+planted: the machine's state is read once it runs again: found: the machine runs
+planted: a step counts as safe before it is: found: assertion `left == right` failed: the memory has another safe step
+planted: the state of the safe step is let go of as the next one is cut: found: it stopped where it could have gone back
+planted: the machine is not parked to go back: found: the machine runs
+planted: the devices are not quieted to go back: found: a device is at work
+planted: what was sent since the safe step is not forgotten: found: a write is done twice
+planted: the memory does not go back: found: it goes back again and again
+planted: the processors do not go back: found: assertion `left == right` failed: its memory and its processors are of two times
+planted: the state of a step that never was is kept: found: assertion `left == right` failed: its memory and its processors are of two times
+planted: the machine runs before its memory is back: found: the machine runs
+planted: the machine that stops is not parked: found: a machine that stops runs
+planted: healing is turned off with no last step: found: a device is at work
+19 of 19 planted mistakes found

@@ -320,7 +320,12 @@ async fn a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer() {
     let mut load = bench(seconds);
     let mut load = std::pin::pin!(said(&mut load));
     let (mut rounds, mut seed) = (0_u64, 0x9e37_79b9_7f4a_7c15_u64);
+    let (began, mut last) = (Instant::now(), Duration::ZERO);
     let under = loop {
+        if began.elapsed() > Duration::from_secs(seconds) {
+            // The clients wait for the answers they are still owed.
+            break load.await;
+        }
         // Not at the very start, before the clients are there.
         let pause = tokio::time::sleep(Duration::from_millis(500));
         tokio::select! {
@@ -346,7 +351,9 @@ async fn a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer() {
             })
             .await;
         assert_eq!(healing.state(), State::On, "round {rounds}: {healing:?}");
+        last = began.elapsed();
     };
+    let clients_took = began.elapsed().as_secs_f64();
     let (more, lossy) = done(&under);
     answered += more;
 
@@ -359,9 +366,10 @@ async fn a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer() {
         .map(|sum| sum.parse().expect("a sum"))
         .collect();
     println!(
-        "\nvirtax-try: a database lost {} MiB of {} MiB at once {rounds} times in {seconds} s and {clients} connections held: {answered} transfers answered, {} in its books, sums {} {} {} {}; transfers a second {plain:.0} unhealed, {healed:.0} healed, {lossy:.0} healed with the losses; {healing:?}",
+        "\nvirtax-try: a database lost {} MiB of {} MiB at once {rounds} times in {:.0} s and {clients} connections held for {clients_took:.0} s: {answered} transfers answered, {} in its books, sums {} {} {} {}; transfers a second {plain:.0} unhealed, {healed:.0} healed, {lossy:.0} healed with the losses; {healing:?}",
         (pages * 4096) >> 20,
         common::MEMORY >> 20,
+        last.as_secs_f64(),
         books[0],
         books[1],
         books[2],

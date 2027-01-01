@@ -20,6 +20,7 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 |---|---|---|---|
 | Read the result | [The result](#the-result): what was destroyed and what the machine did, and right under it [what healing costs](#what-it-costs) | nothing | 1 minute |
 | Check our numbers | `heal/verify --readme` recounts the numbers of the result and the cost on this page from the raw logs in [`heal/evidence`](heal/evidence), and fails if the page says anything else | Python 3 | 1 minute |
+| See our mistakes found | `heal/orders --planted` goes through every order of events with the code the monitor runs, then plants 19 mistakes in it, one at a time, and finds each | Linux, after `./setup` | 15 minutes |
 | Run it | `heal/run` heals real machines on your server, destroys their memory, and prints the same table from your run | x86-64 Linux with KVM, see [Run it](#run-it) | about an hour |
 | Read the code | [What was built](#what-was-built-during-the-hackathon) lists every part by file, and [Properties](#properties-and-the-tests-that-hold-them) names the test behind each claim | nothing | as long as you like |
 
@@ -36,6 +37,7 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 | The same machine check, healing off | the monitor ended with a bus error (SIGBUS), and the machine with it |
 | Every real-machine test | **25 of 25 passed** |
 | The unit tests | 453 of 453 passed |
+| The code that takes a machine through its steps, in every order in which things can happen to it | 2,094,884 orders of events, and it held in every one; 19 of 19 planted mistakes found |
 <!-- heal/verify: end -->
 
 How the memory is destroyed, in every row but the machine checks: a hook in the host module writes random bytes over the page and hands its frame to Linux's own `memory_failure()`, the function a machine check ends in ([`worker/kernel/c/heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The bytes are gone and the frame is marked as after a hardware error; the processor's trap is not part of those runs.
@@ -85,6 +87,7 @@ The same tests on a server with no hypervisor under it: an Intel Xeon E3-1240 v3
 | | Sums done, one processor | Sums done, four | TCP to the host | the same, its send buffer 16 MiB | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
 |---|---|---|---|---|---|---|
 | healing off | 100% | 100% | 389 to 400 MB/s | 392 to 415 MB/s | 116 to 129 MB/s | 11,341 to 11,428 a second |
+| **healing on, as it is unless told** | 96% | 96% | **119 to 124 MB/s** | not measured | 106 to 111 MB/s | 10,318 to 11,347 a second |
 | a step every 100 ms | 96% | 97% | 2.0 to 19.1 MB/s | 4.5 to 4.6 MB/s | 104 to 108 MB/s | 11,418 to 12,007 a second |
 | a step every 50 ms | not measured | not measured | 17 to 30 MB/s | 25 MB/s | 101 to 113 MB/s | 9,577 to 10,885 a second |
 | a step every 20 ms | 77% | 88% | 85 to 98 MB/s | 178 to 191 MB/s | 87.2 to 98.5 MB/s | 8,927 to 9,909 a second |
@@ -100,7 +103,9 @@ An eighth of the machine's memory lost at one instant, again and again while it 
 
 The eighth is one stretch of the machine's memory, at a new place each time. The hook destroys every page of it the machine could still come to use, of the safe step, the frozen one and the open one, before healing can see the first. The pages of a group lie an eighth of the memory apart, so a stretch takes one page of each group, and each is rebuilt from the other seven and the parity. What the machine had written there since its safe step it does again. Before each next loss it sums 100 MiB of random bytes it holds in memory, and the sum has to be the first one.
 
-At 20 ms a machine keeps most of its work and its disk, and given a send buffer of 16 MiB (`net.ipv4.tcp_wmem`) a single TCP connection carries nearly half of what it does unhealed. That is the length to use for a machine that sends much; 100 ms, the one used unless told, is for one that computes.
+The database is asked for pgbench's own transfer, its statements sent as one, by clients that each wait for the answer. An eighth is lost as soon as the last one is rebuilt and half a second has passed. Every transfer a client was answered for has to be in the books once, the four sums have to be the same, its indexes have to match its tables, and the machine's kernel may have nothing wrong in its log. It answers fewer transfers healed than unhealed, since each answer waits until its step is safe.
+
+Unless it is told a length, a step is 100 ms and ends early where that gains much or costs little: once 256 KiB wait to be sent, or once anything does and the machine is half idle ([steps.md](heal/docs/steps.md#how-long-a-step-is)). So a machine that computes is cut seldom, and one that sends or answers is cut often.
 
 The machines' disks are kept in the server's memory there, as its SSD takes 50 ms for each synced write. Their disk speeds are therefore of the path and not of a disk.
 
@@ -123,7 +128,7 @@ Healing is not a layer on top of virtax. Each part of it stands on something vir
 
 ## How it works
 
-A machine that heals goes on in steps, 100 ms long unless told otherwise. At any moment there are three kinds:
+A machine that heals goes on in steps, 100 ms long or shorter unless told otherwise. At any moment there are three kinds:
 
 ```
             safe steps              the frozen step              the open step
@@ -188,6 +193,8 @@ Each of these is a fact of the code that decided a part of the design.
 | A machine check the processor takes while it runs the machine is survived | `machine_check_after_machine_check_the_machine_runs_on` | [real machines](worker/vmm/tests/heal.rs) |
 | Healing is what survives it: without, the monitor ends | `machine_check_with_healing_off_ends_the_machine` | [real machines](worker/vmm/tests/heal.rs) |
 | An eighth of the memory lost at one instant is rebuilt | `an_eighth_of_the_memory_lost_at_once_is_made_again` | [real machines](worker/vmm/tests/heal.rs) |
+| A database under load loses an eighth of its memory again and again, and no transfer it answered | `a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer` | [real machines](worker/vmm/tests/heal.rs) |
+| In every order of events nothing of a step that was lost is seen outside | `in_every_order_of_events_nothing_of_a_step_that_was_lost_is_seen_outside` | [monitor](worker/vmm/src/vm/heal_orders_tests.rs) |
 | What cannot be rebuilt stops the machine, with the reason | `a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason` | [real machines](worker/vmm/tests/heal.rs) |
 | A lost frame is never given out again | `a_bad_frame_is_never_given_out_again` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | A step is safe in every region of a memory or in none | `a_step_of_two_regions_is_safe_in_both_or_in_neither` | [module](worker/kernel/tests/memory/heal/steps.rs) |
@@ -234,6 +241,7 @@ heal/run                # the module's healing tests, then real machines healed
 heal/run guests thousand_step_backs    # one test by part of its name
 heal/run checks         # machine checks from outside the server; on AMD, VIRTAX_TRY_QEMU=a QEMU of 9.1 or later
 VIRTAX_TRY_HERE=1 worker/vmm/try/heal   # on this server itself, if it runs Ubuntu's 6.17 kernel: loads the module into it
+heal/orders --planted   # every order of events through the steps, and with mistakes planted in them; neither KVM nor root
 heal/verify             # the numbers of heal/evidence
 heal/verify --readme    # fails if this page says anything else
 ```

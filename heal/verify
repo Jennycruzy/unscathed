@@ -65,8 +65,19 @@ BACK = (
 TOOK = r"a go-back, median/p99/largest us: (\d+)/(\d+)/(\d+) of (\d+)"
 
 
+# Longer than any step that is ordered, so that it is told before them.
+OWN = 10_000
+
+
+def length(every):
+    if every in (0, OWN):
+        return "**healing on, as it is unless told**" if every else "healing off"
+    return f"a step every {every} ms"
+
+
 def carried(log):
-    """What was carried with a step every so many ms, 0 for healing off."""
+    """What was carried with a step every so many ms, OWN for the vmm's own
+    length, 0 for healing off."""
     told = {}
     for line in log:
         found = re.search(
@@ -75,7 +86,7 @@ def carried(log):
             line,
         )
         if found:
-            every = int(found.group(2)) if found.group(2) else 0
+            every = (int(found.group(2)) or OWN) if found.group(2) else 0
             told.setdefault(every, []).append(
                 (float(found.group(3)), float(found.group(4)), int(found.group(5)))
             )
@@ -84,7 +95,7 @@ def carried(log):
         tcp, disk, small = zip(*told[every])
         costs.append(
             (
-                "healing off" if every == 0 else f"a step every {every} ms",
+                length(every),
                 spread(tcp, 0 if min(tcp) >= 10 else 1) + " MB/s",
                 spread(disk, 0 if min(disk) >= 100 else 1) + " MB/s",
                 spread(small, 0) + " a second",
@@ -105,7 +116,7 @@ def worked(log):
     for line in log:
         found = re.search(r"at work, a step every (None|Some\((\d+)\)) ms", line)
         if found:
-            what = f"a step every {found.group(2)} ms" if found.group(2) else "healing off"
+            what = length(int(found.group(2)) or OWN) if found.group(2) else length(0)
         found = re.search(r"its work a second, for [0-9.]+ s: (\d+) sums", line)
         if found and what:
             done[what] = int(found.group(1))
@@ -141,6 +152,43 @@ def eighths(directory):
     ] if rows else []
 
 
+DATABASE = (
+    r"a database lost (\d+) MiB of (\d+) MiB at once (\d+) times in (\d+) s and (\d+) connections held for \d+ s: "
+    r"(\d+) transfers answered, (\d+) in its books, sums (-?\d+) (-?\d+) (-?\d+) (-?\d+); "
+    r"transfers a second (\d+) unhealed, (\d+) healed, (\d+) healed with the losses"
+)
+
+
+def database(directory):
+    log = lines(directory / "physical", "database.log")
+    told = first(log, DATABASE)
+    if not log:
+        return []
+    if not told or not any(line.strip() == "virtax-try: every test passed" for line in log):
+        sys.exit("heal/verify: physical/database.log is of no run that passed")
+    part, whole, times, seconds, held, answered, books, *rest = (int(value) for value in told.groups())
+    sums, (off, on, lossy) = rest[:4], rest[4:]
+    balance = "all four sums of its books are the same" if len(set(sums)) == 1 else "ITS BOOKS DO NOT BALANCE"
+    return [
+        "| PostgreSQL 18 in the machine, pgbench on the host | |",
+        "|---|---|",
+        f"| {part} of its {whole} MiB lost at once, again and again | **{times} times in {seconds} s, and it ran on every time** |",
+        f"| Connections that held from the first transfer to the last | {held} of {held} |",
+        f"| Transfers answered, and in its books | {answered:,}, and **{books:,}**; {balance} |",
+        f"| Transfers a second | {off:,} unhealed, {on:,} healed, {lossy:,} healed with the losses |",
+    ]
+
+
+def orders(directory):
+    """The walk over the steps, and the mistakes planted in them."""
+    log = lines(directory, "orders.log")
+    walked = [int(found.group(1)) for line in log if (found := re.match(r"orders: (\d+) of .* and it held in every one$", line))]
+    planted = first(log, r"^(\d+) of (\d+) planted mistakes found$")
+    if not walked or not planted:
+        return None
+    return f"{sum(walked):,} orders of events, and it held in every one; {planted.group(1)} of {planted.group(2)} planted mistakes found"
+
+
 def physical(directory):
     """The runs on a server of its own, no hypervisor under the machines."""
     rows, failed = [], []
@@ -171,6 +219,8 @@ def physical(directory):
     ] + rows
     usual, large = (carried(lines(directory / "physical", f"{name}.log")) for name in ("speeds", "speeds-large-buffer"))
     one, four = (worked(lines(directory / "physical", f"{name}.log")) for name in ("cost-one", "cost-four"))
+    # Measured after the others, beside an unhealed machine of its own.
+    own, own_one, own_four = (lines(directory / "physical", f"{name}.log") for name in ("speeds-own", "cost-own-one", "cost-own-four"))
     if usual and large and one and four:
         table += [
             "",
@@ -181,9 +231,16 @@ def physical(directory):
         for what, tcp, disk, small in usual:
             shares = [f"{done[what] / done['healing off']:.0%}" if what in done else "not measured" for done in (one, four)]
             table.append(f"| {what} | {' | '.join(shares)} | {tcp} | {wider[what]} | {disk} | {small} |")
+            if what == length(0) and own and own_one and own_four:
+                _, tcp, disk, small = next(each for each in carried(own) if each[0] == length(OWN))
+                shares = [f"{done[length(OWN)] / done[length(0)]:.0%}" for done in (worked(own_one), worked(own_four))]
+                table.append(f"| {length(OWN)} | {' | '.join(shares)} | **{tcp}** | not measured | {disk} | {small} |")
     lost = eighths(directory)
     if lost:
         table += ["", "An eighth of the machine's memory lost at one instant, again and again while it works:", "", *lost]
+    books = database(directory)
+    if books:
+        table += ["", "A database under load, losing as much:", "", *books]
     return "\n".join(table) if rows else None, failed
 
 
@@ -331,6 +388,10 @@ def counted(directory):
             if found:
                 ok, failed = ok + int(found.group(1)), failed + int(found.group(2))
         rows.append((f"The {what}", f"{ok} of {ok + failed} passed"))
+
+    walked = orders(directory)
+    if walked:
+        rows.append(("The code that takes a machine through its steps, in every order in which things can happen to it", walked))
 
     costs = carried(guests)
 

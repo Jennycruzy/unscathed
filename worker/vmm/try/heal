@@ -77,7 +77,12 @@ $(export -p | grep '^declare -x VIRTAX_TRY_\(STEPS\|HITS\|BACKS\|SECONDS\|CHECKS
 failed=0
 ran=0
 # Each in a process of its own: what one leaves behind is not the next one's.
-for test in \$($bin/tests --ignored --list --format terse $* | sed -n 's/: test\$//p' | grep -v helper_ | grep $which machine_check_); do
+without=helper_
+command -v pgbench >/dev/null || {
+    echo "virtax-try: no pgbench here (Ubuntu's postgresql has it): the test of a database is not run"
+    without='helper_\|a_database_'
+}
+for test in \$($bin/tests --ignored --list --format terse $* | sed -n 's/: test\$//p' | grep -v "\$without" | grep $which machine_check_); do
     $bin/tests --ignored --nocapture --exact "\$test" || failed=1
     ran=\$((ran + 1))
 done
