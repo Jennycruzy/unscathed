@@ -9,6 +9,8 @@
 # and heals the machines on it, with no virtual machine between: a kernel of
 # 6.17 or later with CONFIG_MEMORY_FAILURE and its headers, and a host that is
 # for trying alone, as frames of its memory are marked lost until it restarts.
+# There VIRTAX_TRY_STORE is the directory the machines' disks are kept in: a step
+# waits for its writes to be safe there, so a slow disk makes for long steps.
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
@@ -54,7 +56,8 @@ which=-v
 inside=$bin/inside
 # Where the machines' disks are, and how the kernel's log is begun.
 ready="mkfs.ext4 -q /dev/vda && mount /dev/vda /tmp && cd /tmp || exit 1"
-[ -z "${VIRTAX_TRY_HERE:-}" ] || ready="mkdir -p $bin/tmp && cd $bin/tmp && export TMPDIR=$bin/tmp || exit 1; dmesg -C; ip link del vheal0 2>/dev/null"
+store=${VIRTAX_TRY_STORE:-$bin/tmp}
+[ -z "${VIRTAX_TRY_HERE:-}" ] || ready="mkdir -p $store && cd $store && export TMPDIR=$store || exit 1; dmesg -C; ip link del vheal0 2>/dev/null"
 cat >"$inside" <<INSIDE
 #!/bin/sh
 modprobe -a kvm_amd kvm_intel vhost_net tun virtio_blk ext4 msr 2>/dev/null
