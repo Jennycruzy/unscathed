@@ -36,8 +36,9 @@ service Vmm {
 
 message HealRequest {
   bool on = 1;
-  // How long a step is, in milliseconds: 100 if unset. What the machine sends
-  // and writes waits for its step to end and be safe.
+  // How long a step is, in milliseconds. Unset, it is 100, and as short as 10
+  // while a net of the machine has much to send. What the machine sends and
+  // writes waits for its step to end and be safe.
   optional uint32 interval_ms = 2;
 }
 

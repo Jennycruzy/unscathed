@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Every order of events through the steps the vmm takes, and the same with a
+mistake planted in them.
+
+    heal/orders            walks the orders of worker/vmm/src/vm/heal.rs as it is
+    heal/orders --planted  plants each mistake below in it, one at a time, and
+                           fails unless the walk finds every one
+
+The walk is in worker/vmm/src/vm/heal_orders_tests.rs. VIRTAX_ORDERS_STEPS, _ACTS
+and _LOSSES say how far it goes. Needs Linux, Rust and a C compiler, and neither
+KVM nor root.
+"""
+
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+STEPS = ROOT / "worker/vmm/src/vm/heal.rs"
+TEST = "in_every_order_of_events_nothing_of_a_step_that_was_lost_is_seen_outside"
+
+MAKE_SAFE = "        self.parts.make_safe(step)?;\n"
+COMMIT, SEND = "        self.parts.commit(step)?;\n", "        self.parts.send(step)?;\n"
+PARK = "        let parked = self.parts.park();\n"
+FREEZE = "        let frozen = self.parts.freeze()?;\n"
+READ = "        let state = self.parts.read(step, parked)?;\n"
+QUIET = "        self.parts.quiet()?;\n"
+FORGET, BACK = "        self.parts.forget(safe)?;\n", "        self.parts.back(safe)?;\n"
+SET_BACK = "        self.parts.set_back(state)?;\n"
+
+# What is wrong, and how it is planted: each text is in the steps once.
+MISTAKES = [
+    ("a step's writes reach the disk before it is safe", [(COMMIT, ""), (MAKE_SAFE, COMMIT + MAKE_SAFE)]),
+    ("a step's frames are sent before it is safe", [(SEND, ""), (MAKE_SAFE, SEND + MAKE_SAFE)]),
+    ("a step's frames are sent before its writes are done", [(COMMIT + SEND, SEND + COMMIT)]),
+    ("a step's writes are never let out", [(COMMIT, "")]),
+    ("the machine runs on while it is cut", [(PARK, "        let parked = vcpu::Paused::Whole;\n")]),
+    ("the devices are not stood still for a cut", [("        self.parts.stand(step)?;\n", "")]),
+    ("the devices are stood still only once the step is frozen", [("        self.parts.stand(step)?;\n", ""), (FREEZE, FREEZE + "        self.parts.stand(step)?;\n")]),
+    ("the machine's state is read once it runs again", [(READ + FREEZE, FREEZE + "        self.parts.run();\n" + READ)]),
+    ("a step counts as safe before it is", [("        self.safe = step;\n", ""), (MAKE_SAFE, "        self.safe = step;\n" + MAKE_SAFE)]),
+    ("the state of the safe step is let go of as the next one is cut", [(READ, READ + "        self.kept.clear();\n")]),
+    ("the machine is not parked to go back", [("        let _parked = self.parts.park();\n" + QUIET, QUIET)]),
+    ("the devices are not quieted to go back", [(QUIET, "")]),
+    ("what was sent since the safe step is not forgotten", [(FORGET, "")]),
+    ("the memory does not go back", [(BACK, "")]),
+    ("the processors do not go back", [(SET_BACK, "        let _ = state;\n")]),
+    ("the state of a step that never was is kept", [("        self.kept.retain(|(step, _)| *step == safe);\n", "")]),
+    ("the machine runs before its memory is back", [(BACK, "        self.parts.run_from_before();\n" + BACK)]),
+    ("the machine that stops is not parked", [("    fn halted(&mut self, halt: Halt) -> String {\n        let _parked = self.parts.park();\n", "    fn halted(&mut self, halt: Halt) -> String {\n")]),
+    ("healing is turned off with no last step", [("        let _parked = self.take(Then::Stays)?;\n        self.parts.turn_off()", "        let _parked = self.parts.park();\n        self.parts.turn_off()")]),
+]
+
+
+def walk(*how):
+    ran = subprocess.run(
+        ["cargo", "test", *how, "-p", "virtax-vmm", "--lib", TEST, "--", "--nocapture"],
+        cwd=ROOT, capture_output=True, text=True, env={**os.environ, "RUST_BACKTRACE": "0"},
+    )
+    return ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def main():
+    if sys.argv[1:] not in ([], ["--planted"]):
+        sys.exit(__doc__)
+    held, said = walk("--release") if not sys.argv[1:] else walk()
+    found = re.findall(r"^orders: .*$", said, re.M)
+    if not held or not found:
+        sys.exit(said[-4000:])
+    print(*found, sep="\n", flush=True)
+    if not sys.argv[1:]:
+        return
+    right, missed = STEPS.read_text(), []
+    try:
+        for what, changes in MISTAKES:
+            wrong = right
+            for old, new in changes:
+                if wrong.count(old) != 1:
+                    sys.exit(f"heal/orders: cannot plant this, its place is there {wrong.count(old)} times: {what}: {old}")
+                wrong = wrong.replace(old, new)
+            STEPS.write_text(wrong)
+            held, said = walk()
+            why = re.search(r"panicked at [^\n]*heal_orders_tests\.rs[^\n]*\n([^\n]*)", said)
+            if not held and "could not compile" in said:
+                sys.exit(f"heal/orders: with this planted it does not compile: {what}\n{said[-3000:]}")
+            if held or not why:
+                missed.append(what)
+            print(f"planted: {what}: {'NOT FOUND' if held or not why else 'found: ' + why.group(1)}", flush=True)
+    finally:
+        STEPS.write_text(right)
+    print(f"{len(MISTAKES) - len(missed)} of {len(MISTAKES)} planted mistakes found")
+    sys.exit(bool(missed))
+
+
+main()

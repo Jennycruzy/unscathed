@@ -239,6 +239,161 @@ async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
     tried.end().await;
 }
 
+/// What `command`, run on the host, says; it has to end well.
+async fn said(command: &mut tokio::process::Command) -> String {
+    let ran = command.output().await.expect("the program is on this host");
+    let said = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let wrong = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{}: {said}{wrong}", ran.status);
+    said
+}
+
+/// A PostgreSQL in the machine is given transfers by pgbench on the host, and an
+/// eighth of the machine's memory is lost at once again and again. No connection
+/// breaks, every transfer that was answered is there, once, and the books
+/// balance.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by try/heal: needs root, KVM, pgbench, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]
+async fn a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer() {
+    let seconds = number("VIRTAX_TRY_SECONDS", 30);
+    let clients = number("VIRTAX_TRY_CLIENTS", 16).to_string();
+    let shape = Shape {
+        database: true,
+        ..Shape::default()
+    };
+    let mut tried = Try::shaped(shape).await;
+    tells_the_address(&tried).await;
+    let told = tried
+        .vmm
+        .console
+        .runs("mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm; su postgres -c 'PATH=/usr/bin:/bin /usr/libexec/postgresql18/pg_ctl -D /data -w -l /data/log start'")
+        .await;
+    assert!(told.contains("server started"), "{told}");
+    let host = |program: &str| {
+        let mut command = tokio::process::Command::new(program);
+        command.args(["-h", common::ADDRESS, "-U", "postgres"]);
+        command.env("PGDATABASE", "postgres").kill_on_drop(true);
+        command
+    };
+    said(host("pgbench").args(["-i", "-q", "-s", "2"])).await;
+    // pgbench's own transfer, its statements sent as one: a client waits for one
+    // answer, and holds no row locked meanwhile.
+    let transfer = tried.stored.directory.path().join("transfer.sql");
+    std::fs::write(
+        &transfer,
+        "\\set aid random(1, 100000 * :scale)\n\\set bid random(1, :scale)\n\\set tid random(1, 10 * :scale)\n\\set delta random(-5000, 5000)\n\
+         BEGIN \\; UPDATE pgbench_accounts SET abalance = abalance + :delta WHERE aid = :aid \\; SELECT abalance FROM pgbench_accounts WHERE aid = :aid \\; UPDATE pgbench_tellers SET tbalance = tbalance + :delta WHERE tid = :tid \\; UPDATE pgbench_branches SET bbalance = bbalance + :delta WHERE bid = :bid \\; INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES (:tid, :bid, :aid, :delta, CURRENT_TIMESTAMP) \\; END;\n",
+    )
+    .expect("the transfer is written");
+    let bench = |seconds: u64| {
+        let mut command = host("pgbench");
+        command.args(["-n", "-c", &clients, "-j", "2", "-s", "2"]);
+        command.args(["-T", &seconds.to_string(), "-f"]);
+        command.arg(&transfer);
+        command
+    };
+    let done = |said: &str| -> (u64, f64) {
+        let after = |what: &str| {
+            let at = said
+                .find(what)
+                .unwrap_or_else(|| panic!("no {what}: {said}"));
+            said[at + what.len()..]
+                .split_whitespace()
+                .next()
+                .expect("a number")
+                .to_owned()
+        };
+        assert_eq!(after("number of failed transactions:"), "0", "{said}");
+        (
+            after("number of transactions actually processed:")
+                .parse()
+                .expect("a number"),
+            after("tps =").parse().expect("a number"),
+        )
+    };
+    let (mut answered, plain) = done(&said(&mut bench(seconds / 3)).await);
+    tried.vmm.heal(0).await.expect("healing is turned on");
+    let (more, healed) = done(&said(&mut bench(seconds / 3)).await);
+    answered += more;
+
+    let pages = tried.vmm.healing().await.parity_pages;
+    let mut load = bench(seconds);
+    let mut load = std::pin::pin!(said(&mut load));
+    let (mut rounds, mut seed) = (0_u64, 0x9e37_79b9_7f4a_7c15_u64);
+    let under = loop {
+        // Not at the very start, before the clients are there.
+        let pause = tokio::time::sleep(Duration::from_millis(500));
+        tokio::select! {
+            said = &mut load => break said,
+            () = pause => {}
+        }
+        seed = seed
+            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+            .wrapping_add(rounds);
+        let before = tried.vmm.healing().await.rebuilt;
+        tried.loses_stretch((seed >> 20) % (common::MEMORY / 4096 - pages), pages);
+        rounds += 1;
+        let safe: u64 = std::fs::read_to_string(hook("heal_hit_stretch"))
+            .expect("how many were lost")
+            .trim()
+            .parse()
+            .expect("a number");
+        // Not before the last is whole again: two of a group are lost for good.
+        let healing = tried
+            .vmm
+            .healing_until("each page is made again", |healing| {
+                healing.state() == State::Stopped || healing.rebuilt >= before + safe
+            })
+            .await;
+        assert_eq!(healing.state(), State::On, "round {rounds}: {healing:?}");
+    };
+    let (more, lossy) = done(&under);
+    answered += more;
+
+    let healing = tried.vmm.healing().await;
+    assert_eq!(healing.state(), State::On, "{healing:?}");
+    let asked = "select (select count(*) from pgbench_history), (select sum(abalance) from pgbench_accounts), (select sum(tbalance) from pgbench_tellers), (select sum(bbalance) from pgbench_branches), (select sum(delta) from pgbench_history)";
+    let books = said(host("psql").args(["-At", "-F", " ", "-c", asked])).await;
+    let books: Vec<i64> = books
+        .split_whitespace()
+        .map(|sum| sum.parse().expect("a sum"))
+        .collect();
+    println!(
+        "\nvirtax-try: a database lost {} MiB of {} MiB at once {rounds} times in {seconds} s and {clients} connections held: {answered} transfers answered, {} in its books, sums {} {} {} {}; transfers a second {plain:.0} unhealed, {healed:.0} healed, {lossy:.0} healed with the losses; {healing:?}",
+        (pages * 4096) >> 20,
+        common::MEMORY >> 20,
+        books[0],
+        books[1],
+        books[2],
+        books[3],
+        books[4],
+    );
+    assert_eq!(
+        u64::try_from(books[0]),
+        Ok(answered),
+        "transfers in its books"
+    );
+    assert!(books[1..].iter().all(|sum| *sum == books[1]), "{books:?}");
+    assert!(rounds > 0 && healing.stepped_back > 0, "{healing:?}");
+    // What its kernel found wrong in a step that was undone is undone too: it is
+    // on the console, which is not kept back, and not in the kernel's own log.
+    let log = tried
+        .vmm
+        .console
+        .runs(
+            "dmesg | grep -c 'BUG\\|WARNING\\|Oops\\|I/O error\\|EXT4-fs error' | sed s/^/found-/",
+        )
+        .await;
+    assert!(
+        log.contains("found-0"),
+        "the machine's kernel found faults: {log}"
+    );
+    // What is on its disk is a database still: every page, its indexes too.
+    let checked = said(host("psql").args(["-At", "-c", "create extension if not exists amcheck; select count(bt_index_check(oid)) from pg_class where relkind = 'i' and relname like 'pgbench%'"])).await;
+    assert!(checked.contains('3'), "{checked}");
+    tried.end().await;
+}
+
 /// The parity of a group is made again too, and the machine is none the wiser.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by try/heal: needs root, KVM, the host module with its test hooks on a kernel that marks lost pages, and the VIRTAX_TRY_* files"]

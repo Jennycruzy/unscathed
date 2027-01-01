@@ -175,6 +175,41 @@ fn going_back(safe: u64) -> Vec<String> {
 }
 
 /// What the thread of the steps shares, of steps under way.
+/// A step left to last ends soon once a net has much to send, or something and
+/// the machine is idle, and only where the order left its length open.
+#[test]
+fn a_step_ends_soon_for_a_net_with_much_to_send() {
+    let long = Duration::from_secs(60);
+    let shared = Shared::sooner(long, 1, Arc::default()).expect("an event");
+    let crowd = shared.crowd.clone().expect("it may end early");
+    let pending = Pending::new(
+        std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .expect("a file"),
+        0,
+    );
+    pending.tells(Arc::clone(&crowd));
+    let due = Instant::now() + long;
+    pending.keeps(&[0; 1000]);
+    assert_eq!(shared.hurried(due), due, "little waits");
+    shared.idle.store(true, Ordering::Relaxed);
+    assert_eq!(
+        shared.hurried(due),
+        due - long + SOON,
+        "nor does the machine"
+    );
+    shared.idle.store(false, Ordering::Relaxed);
+    pending.keeps(&[0; 256 << 10]);
+    assert_eq!(shared.hurried(due), due - long + SOON);
+    // Long past due then: the wait ends at once and not in a minute.
+    assert_eq!(shared.next(Some(Instant::now() + SOON)), Next::Step);
+    crowd.served();
+    assert_eq!(shared.hurried(due), due, "the step was taken");
+    let told = Shared::new(long, Arc::default()).expect("an event");
+    assert_eq!(told.hurried(due), due);
+}
+
 fn at_work() -> Shared {
     Shared::new(NOT_DUE, Arc::default()).expect("an event")
 }

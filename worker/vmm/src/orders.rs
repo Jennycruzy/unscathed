@@ -1741,8 +1741,8 @@ impl vmm_server::Vmm for Orders {
         request: Request<proto::HealRequest>,
     ) -> Result<Response<proto::HealAnswer>, Status> {
         let proto::HealRequest { on, interval_ms } = request.into_inner();
-        let interval = interval_ms.map_or(heal::INTERVAL, |ms| Duration::from_millis(ms.into()));
-        if !(heal::SHORTEST..=heal::LONGEST).contains(&interval) {
+        let interval = interval_ms.map(|ms| Duration::from_millis(ms.into()));
+        if interval.is_some_and(|told| !(heal::SHORTEST..=heal::LONGEST).contains(&told)) {
             return Err(Status::invalid_argument(format!(
                 "a step of a healed machine is of {} to {} ms",
                 heal::SHORTEST.as_millis(),

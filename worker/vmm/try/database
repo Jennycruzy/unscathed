@@ -1,0 +1,35 @@
+#!/bin/bash
+# The root of a machine with PostgreSQL in it, for the test of a database that
+# heals: database DIRECTORY, where try/guest has been. Needs root.
+set -euo pipefail
+out=$(cd "${1:?usage: database DIRECTORY}" && pwd)
+[ ! -s "$out/database.ext4" ] || exit 0
+tree=$(mktemp -d)
+ended() {
+    umount "$tree/mnt/dev" 2>/dev/null || true
+    umount "$tree/mnt"
+    rmdir "$tree/mnt" "$tree"
+}
+cp "$out/root.ext4" "$out/database.ext4.new"
+mkdir "$tree/mnt"
+mount -o loop "$out/database.ext4.new" "$tree/mnt"
+trap ended EXIT
+mount --bind /dev "$tree/mnt/dev"
+cp /etc/resolv.conf "$tree/mnt/etc/resolv.conf"
+chroot "$tree/mnt" /sbin/apk add --quiet --no-cache postgresql18 postgresql18-contrib
+chroot "$tree/mnt" /bin/sh -euc '
+    mkdir -p /run/postgresql /data
+    chown postgres:postgres /run/postgresql /data
+    su postgres -c "initdb -D /data -A trust --no-sync >/dev/null"
+    cat >>/data/postgresql.conf <<CONF
+listen_addresses = '"'*'"'
+shared_buffers = 64MB
+max_wal_size = 48MB
+min_wal_size = 32MB
+wal_recycle = on
+CONF
+    echo "host all all 10.99.0.0/24 trust" >>/data/pg_hba.conf
+'
+ended
+trap - EXIT
+mv "$out/database.ext4.new" "$out/database.ext4"

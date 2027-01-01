@@ -6,8 +6,8 @@ of: the [healing](healing.md) of its memory, the pending [writes](disk.md) of it
 and the pending [frames](network.md) of its nets.
 
 It is turned on and off by the order `Heal` of the vmm's service
-(`worker/vmm/proto/virtax/vmm/vmm.proto`), with the length of a step in milliseconds: 100
-if none is given, from 10 to 2,000. `Healing` answers how it stands
+(`worker/vmm/proto/virtax/vmm/vmm.proto`), with the length of a step in milliseconds,
+from 10 to 2,000, or none: then the vmm chooses ([below](#how-long-a-step-is)). `Healing` answers how it stands
 ([counters.md](counters.md)).
 
 ## A step
@@ -42,6 +42,39 @@ Why the order matters:
 
 The thread waits between steps on the event the module writes when it finds a lost page, so
 that one is healed at once and not at the next step.
+
+## How long a step is
+
+With a length given, every step is that long. With none, a step is 100 ms and ends early, 5 ms
+after the one before at the soonest, when that gains much or costs little:
+
+| Ends early when | Why |
+|---|---|
+| a net has kept 256 KiB since the last cut | a connection carries one window a step, so one that sends this much waits for its step |
+| a net has kept any frame, and the machine left a fifth of its processors' time unused over the last 100 ms looked at | someone may wait for the answer, and a cut takes little from a machine that waits itself |
+
+A net tells the thread of the steps through an event (`Crowd`, `net_pending.rs`), which looks
+at nothing while no frame is kept. How much the machine used is the processor time of the
+vmm's process, from one cut to the first that comes 100 ms or more later. A machine at work that says little is cut every 100 ms
+as before.
+
+## Every order of events
+
+The steps are code over a trait, `Parts`, that says what the machine, its memory, its disks and
+its nets do. `heal_orders_tests.rs` has the very `Steps` that the vmm runs go over a machine in
+miniature, and goes through every order in which the machine, a device or a loss of memory can
+come between any two things the steps do. At each it asks that nothing is let out which is not
+of a safe step, no frame before the write it tells of and nothing twice; that the machine never
+runs on a memory and processors of two different times; that it stops only where it has nothing
+to go back to; and, once healing is off, that the disk and the host have all the machine did,
+once and in order.
+
+    heal/orders            # the steps as they are, a minute or two of building first
+    heal/orders --planted  # the same with each of the mistakes in the script planted
+
+What the host's module, the storage server and the nets do inside one call is not gone through
+there: the miniature stands in for them. Their own tests hold them at such points
+([healing.md](healing.md)).
 
 ## Turning it on and off
 

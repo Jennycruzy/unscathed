@@ -29,7 +29,7 @@ use virtax_vmm::*;
 pub const PATIENCE: Duration = Duration::from_secs(60);
 pub const MEMORY: u64 = 256 << 20;
 /// The machine's address, and the host's on its tap.
-const ADDRESS: &str = "10.99.0.2";
+pub const ADDRESS: &str = "10.99.0.2";
 pub const HOST: &str = "10.99.0.1";
 const UP: &str = "virtax-guest: up";
 const MIB: u64 = 1 << 20;
@@ -385,11 +385,12 @@ impl Vmm {
         }
     }
 
+    /// In steps of `interval_ms`, or 0 to leave their length to the vmm.
     pub async fn heal(&mut self, interval_ms: u32) -> Result<(), tonic::Status> {
         self.client
             .heal(HealRequest {
                 on: true,
-                interval_ms: Some(interval_ms),
+                interval_ms: (interval_ms > 0).then_some(interval_ms),
             })
             .await
             .map(drop)
@@ -537,6 +538,8 @@ fn processors() -> u32 {
 #[derive(Clone, Copy)]
 pub struct Shape {
     pub cpus: u32,
+    /// Its root has PostgreSQL in it (try/database).
+    pub database: bool,
     pub plain_memory: bool,
     pub host_disks: bool,
 }
@@ -545,6 +548,7 @@ impl Default for Shape {
     fn default() -> Self {
         Self {
             cpus: processors(),
+            database: false,
             plain_memory: false,
             host_disks: false,
         }
@@ -575,7 +579,11 @@ impl Try {
         let directory = stored.directory.path().to_owned();
         let blocks = directory.join("blocks.sock");
         let root = directory.join("root.ext4");
-        std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &root).expect("the root is copied");
+        let its = match shape.database {
+            true => wanted("VIRTAX_TRY_DATABASE"),
+            false => wanted("VIRTAX_TRY_ROOT"),
+        };
+        std::fs::copy(its, &root).expect("the root is copied");
         let program = directory.join("program");
         let mut bytes = std::fs::read(wanted("VIRTAX_TRY_PROGRAM")).expect("the program");
         assert!(bytes.len() as u64 <= MIB, "the machine copies a MiB");

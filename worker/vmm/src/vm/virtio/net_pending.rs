@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 
 use virtio_queue::desc::split::Descriptor;
@@ -47,6 +47,60 @@ const MOST: Most = Most {
 /// The longest frame taken, its header included: longer than any the tap
 /// takes, and a bound on what a machine has this process allocate at once.
 const LONGEST: usize = 1 << 20;
+
+/// What a net keeps since its last cut once the step is better ended soon than
+/// left to last: a connection carries one window a step, so that one which
+/// sends this much waits for its step and for little else.
+const CROWDED: usize = 256 << 10;
+
+/// Tells who takes the steps that a net has something to send, or much.
+#[derive(Debug)]
+pub struct Crowd {
+    some: AtomicBool,
+    much: AtomicBool,
+    event: EventFd,
+}
+
+impl Crowd {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            some: AtomicBool::new(false),
+            much: AtomicBool::new(false),
+            event: EventFd::new(EFD_NONBLOCK)?,
+        })
+    }
+
+    fn tell(&self, much: bool) {
+        let first = !self.some.swap(true, Ordering::AcqRel);
+        if (much && !self.much.swap(true, Ordering::AcqRel)) || first {
+            let _ = self.event.write(1);
+        }
+    }
+
+    pub fn has_some(&self) -> bool {
+        self.some.load(Ordering::Acquire)
+    }
+
+    pub fn has_much(&self) -> bool {
+        self.much.load(Ordering::Acquire)
+    }
+
+    /// Takes the event back, and not what it told.
+    pub fn heard(&self) {
+        let _ = self.event.read();
+    }
+
+    /// A step is taken: what is kept from its cut on counts anew.
+    pub fn served(&self) {
+        self.heard();
+        self.some.store(false, Ordering::Release);
+        self.much.store(false, Ordering::Release);
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.event.as_raw_fd()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Most {
@@ -111,6 +165,8 @@ struct Frames {
     last: u64,
     kept: VecDeque<Frame>,
     bytes: usize,
+    /// The bytes kept since the last cut.
+    since_cut: usize,
     /// The steps cut and not sent, the earliest first.
     cuts: VecDeque<Cut>,
     cut: u64,
@@ -161,6 +217,7 @@ pub struct Pending {
     /// Held by a send for as long as it sends, and by an abandon: only ever
     /// tried, so that none waits behind another. Taken before `frames`.
     sending: Mutex<()>,
+    crowd: OnceLock<Arc<Crowd>>,
 }
 
 impl Pending {
@@ -181,7 +238,13 @@ impl Pending {
                 ..Frames::default()
             }),
             sending: Mutex::new(()),
+            crowd: OnceLock::new(),
         }
+    }
+
+    /// Has `crowd` told from here on of what is kept since a cut.
+    pub fn tells(&self, crowd: Arc<Crowd>) {
+        let _ = self.crowd.set(crowd);
     }
 
     pub fn stands(&self) -> Stands {
@@ -240,6 +303,7 @@ impl Pending {
         }
         frames.cuts.push_back(Cut { step, last });
         frames.cut = step;
+        frames.since_cut = 0;
         tracing::debug!(step, last, "the frames of a step are cut");
         Ok(())
     }
@@ -336,6 +400,7 @@ impl Pending {
         frames.bytes -= gone.iter().map(|frame| frame.bytes.len()).sum::<usize>();
         frames.cuts.retain(|cut| cut.step <= after);
         frames.cut = after;
+        frames.since_cut = 0;
         self.wake(&mut frames);
         tracing::info!(
             after,
@@ -347,13 +412,24 @@ impl Pending {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn keeps(&self, frame: &[u8]) {
+        self.lay(frame.into());
+    }
+
     fn lay(&self, bytes: Box<[u8]>) {
         let sum = crc32c::crc32c(&bytes);
         let mut frames = locked(&self.frames);
         frames.last += 1;
         frames.bytes += bytes.len();
+        frames.since_cut += bytes.len();
+        let crowded = frames.since_cut >= CROWDED;
         let number = frames.last;
         frames.kept.push_back(Frame { number, bytes, sum });
+        drop(frames);
+        if let Some(crowd) = self.crowd.get() {
+            crowd.tell(crowded);
+        }
     }
 
     fn full(&self, frames: &Frames) -> bool {

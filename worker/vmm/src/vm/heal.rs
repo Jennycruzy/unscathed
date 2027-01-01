@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,12 +22,16 @@ use virtax_machine::{BlockName, Machine, VolumeName};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::bus::lock;
-use super::virtio::net_pending::Pending;
+use super::virtio::net_pending::{Crowd, Pending};
 use super::{Ending, Vm, lost, memory, saved, vcpu};
 use crate::storage::{Storage, Undone};
 
 /// How long a step is unless the order says otherwise.
 pub const INTERVAL: Duration = Duration::from_millis(100);
+/// How long a step is at least that ends early: only where the order left the
+/// length of a step to us, and for a net that has much to send, or anything and
+/// the machine has little else to do, which a cut then takes little from.
+pub const SOON: Duration = Duration::from_millis(5);
 /// What a step may be asked to be. Shorter, the machine would do little but be
 /// cut. Longer, its ARP requests would wait past the three seconds in which it
 /// gives up on a neighbour that does not answer, and drops what it had for it.
@@ -254,7 +258,7 @@ impl<P: Parts> Steps<P> {
     /// does that is ending or whose safe state there is none of. Why it
     /// stopped, if it did.
     fn recover(&mut self, mut halt: Halt, shared: &Shared) -> Result<(), String> {
-        let mut wait = ASK_FIRST;
+        let mut wait = ASK_FIRST.min(shared.interval);
         loop {
             tracing::debug!(
                 ?halt,
@@ -392,6 +396,20 @@ struct Turn {
 }
 
 /// What the thread of the steps does next.
+/// The processor time of this process, its machine's processors with it.
+fn processor_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is a valid timespec that outlives the call.
+    let _ = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut time) };
+    Duration::new(
+        u64::try_from(time.tv_sec).unwrap_or(0),
+        u32::try_from(time.tv_nsec).unwrap_or(0),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
     /// The module found something, or an order changed what is wanted. The
@@ -411,6 +429,14 @@ struct Shared {
     /// changes the turn.
     wake: EventFd,
     interval: Duration,
+    /// What a net with much to send tells, where a step may end early for it.
+    crowd: Option<Arc<Crowd>>,
+    /// When it was last seen how much the machine uses, and the processor time
+    /// this process, the machine's processors with it, had then.
+    used: Mutex<(Instant, Duration)>,
+    /// Whether the machine had left a fifth of its processors' time unused then.
+    idle: AtomicBool,
+    processors: u32,
     counted: Arc<Counted>,
     nets: Mutex<Vec<Arc<Pending>>>,
 }
@@ -427,9 +453,55 @@ impl Shared {
             changed: Condvar::new(),
             wake: EventFd::new(EFD_NONBLOCK)?,
             interval,
+            crowd: None,
+            used: Mutex::new((Instant::now(), processor_time())),
+            idle: AtomicBool::new(false),
+            processors: 1,
             counted,
             nets: Mutex::default(),
         })
+    }
+
+    /// Steps of `interval`, or sooner when a net has much to send.
+    fn sooner(interval: Duration, processors: u32, counted: Arc<Counted>) -> std::io::Result<Self> {
+        Ok(Self {
+            processors,
+            crowd: Some(Arc::new(Crowd::new()?)),
+            ..Self::new(interval, counted)?
+        })
+    }
+
+    /// A step is taken: what the nets have to send counts anew, and so does what
+    /// the machine uses.
+    fn stepped(&self) {
+        let Some(crowd) = &self.crowd else {
+            return;
+        };
+        crowd.served();
+        // Over as long as a step left to last: in the few milliseconds of one
+        // that ended early an answer being made looks like work.
+        let now = (Instant::now(), processor_time());
+        let mut before = lock(&self.used);
+        let passed = now.0 - before.0;
+        if passed < self.interval {
+            return;
+        }
+        let used = now.1.saturating_sub(before.1);
+        *before = now;
+        self.idle
+            .store(used * 5 < passed * self.processors * 4, Ordering::Relaxed);
+    }
+
+    /// When the step that is due at `due` is, as the nets stand now.
+    fn hurried(&self, due: Instant) -> Instant {
+        match &self.crowd {
+            Some(crowd)
+                if crowd.has_much() || (crowd.has_some() && self.idle.load(Ordering::Relaxed)) =>
+            {
+                due - self.interval.saturating_sub(SOON)
+            }
+            _ => due,
+        }
     }
 
     /// Has no step taken until [`Self::resume`], once the one under way is
@@ -478,11 +550,12 @@ impl Shared {
         }
     }
 
-    /// What is to be done next, waiting for it: a step once `due` has come,
-    /// never with `due` none. All but a glance is under way from here until
+    /// What is to be done next, waiting for it: a step once `latest` has come,
+    /// or sooner for a net with much to send, and never with `latest` none. All but a glance is under way from here until
     /// [`Self::done`].
-    fn next(&self, due: Option<Instant>) -> Next {
+    fn next(&self, latest: Option<Instant>) -> Next {
         loop {
+            let due = latest.map(|due| self.hurried(due));
             {
                 let mut turn = lock(&self.turn);
                 match turn.over {
@@ -527,13 +600,22 @@ impl Shared {
     /// Waits for the event at most `within` milliseconds, for ever if that is
     /// negative.
     fn woken(&self, within: i32) -> bool {
-        let mut polled = libc::pollfd {
-            fd: self.wake.as_raw_fd(),
+        let polled = |fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: polled is one valid pollfd that outlives the call.
-        let ready = unsafe { libc::poll(&mut polled, 1, within) };
+        // One that is negative is passed over.
+        let crowd = self.crowd.as_ref().map_or(-1, |crowd| crowd.fd());
+        let mut both = [polled(self.wake.as_raw_fd()), polled(crowd)];
+        // SAFETY: both are valid pollfds that outlive the call.
+        let ready = unsafe { libc::poll(both.as_mut_ptr(), 2, within) };
+        if ready > 0
+            && both[1].revents != 0
+            && let Some(crowd) = &self.crowd
+        {
+            crowd.heard();
+        }
         ready > 0 && self.wake.read().is_ok()
     }
 
@@ -637,6 +719,7 @@ fn serve<P: Parts>(steps: &mut Steps<P>, shared: &Shared) {
             },
             Next::Look => steps.parts.look(),
             Next::Step => {
+                shared.stepped();
                 due = Instant::now() + shared.interval;
                 steps.take(Then::Runs).map(|how| parked = how)
             }
@@ -866,6 +949,11 @@ impl Parts for Whole {
                     "the frames of the net {net} cannot be kept: {error:#}"
                 ))
             })?);
+        }
+        if let Some(crowd) = &self.shared.crowd {
+            for net in &pending {
+                net.tells(Arc::clone(crowd));
+            }
         }
         *lock(&self.shared.nets) = pending;
         Ok(())
@@ -1259,13 +1347,14 @@ impl Drop for Healable {
 impl Healable {
     /// Begins to heal the memory of this machine, which is `machine` and runs,
     /// its disks served by `storage` but those in `files`, in steps of
-    /// `interval`: refused, in words, where it cannot be.
+    /// `interval`; with none told, of [`INTERVAL`] at most and sooner when a net
+    /// has much to send. Refused, in words, where it cannot be.
     pub fn heal(
         &self,
         machine: &Machine,
         served_here: impl IntoIterator<Item = BlockName>,
         storage: &Storage,
-        interval: Duration,
+        interval: Option<Duration>,
     ) -> Result<Begun, Unhealed> {
         let mut healing = lock(&self.healing);
         if healing.as_ref().is_some_and(Healing::goes_on) {
@@ -1278,8 +1367,11 @@ impl Healable {
         }
         let memory = self.vm.healable(machine)?;
         let counted = Arc::new(Counted::default());
-        let shared = Shared::new(interval, counted.clone())
-            .map_err(|error| refused(format!("cannot make an event: {error}")))?;
+        let shared = match interval {
+            Some(interval) => Shared::new(interval, counted.clone()),
+            None => Shared::sooner(INTERVAL, machine.cpus, counted.clone()),
+        }
+        .map_err(|error| refused(format!("cannot make an event: {error}")))?;
         let shared = Arc::new(shared);
         let whole = Whole {
             vm: self.vm.clone(),
@@ -1551,6 +1643,9 @@ impl Vm {
     }
 }
 
+#[cfg(test)]
+#[path = "heal_orders_tests.rs"]
+mod orders_tests;
 #[cfg(test)]
 #[path = "heal_tests.rs"]
 mod tests;
