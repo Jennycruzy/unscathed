@@ -36,6 +36,29 @@ off before each of these, and on again at its next look at the machine:
 | A pause, a hibernation | off before; on once the machine runs again |
 | A stop, a start | on again once it runs |
 
+## When memory is lost
+
+The worker's log says it, with the pages made again and whether the machine went back:
+
+```
+WARN virtax_worker::work::healed: memory of this server was lost under the machine, and it is healed: the kernel's log names the frames id=mch_… rebuilt=45794 went_back=1
+```
+
+A command that `vx machine exec` is running in the machine at the moment it goes back is cut:
+the channel it runs over, vsock, is reset ([step-back.md](step-back.md)). `vx` exits with 125
+and says that init does not answer. The next command is answered. The worker does not run a cut
+command again by itself, since it cannot know whether running it twice does harm.
+
+## Seen on a cluster
+
+[`heal/through-vx`](../through-vx) makes a machine on a running cluster, heals it with `vx`,
+destroys an eighth of its memory at one instant several times, sums what the machine holds after
+each, and captures, pauses and resumes it to see it healed again. What it makes it removes.
+
+```console
+$ MEMORY=2G heal/through-vx 5
+```
+
 ## When it cannot
 
 What the monitor refuses is said on the machine, as what it waits for, and asked again every

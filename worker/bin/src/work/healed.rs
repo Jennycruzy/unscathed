@@ -33,6 +33,8 @@ pub(super) struct Healed {
     /// Unknown of a vmm found again until it is asked.
     on: Option<bool>,
     looked: Option<Instant>,
+    /// The pages made again and the times the machine went back, as last said.
+    said: (u64, u64),
 }
 
 impl Healed {
@@ -40,8 +42,25 @@ impl Healed {
     pub(super) fn not() -> Self {
         Self {
             on: Some(false),
-            looked: None,
+            ..Self::default()
         }
+    }
+
+    /// Says what was made again since it was last said, if anything was.
+    fn says(&mut self, id: &MachineId, stands: &vmm::HealingAnswer) {
+        let now = (stands.rebuilt, stands.stepped_back);
+        if now == self.said {
+            return;
+        }
+        let (rebuilt, back) = std::mem::replace(&mut self.said, now);
+        tracing::warn!(
+            %id,
+            rebuilt = now.0.saturating_sub(rebuilt),
+            went_back = now.1.saturating_sub(back),
+            rebuilt_in_all = now.0,
+            went_back_in_all = now.1,
+            "memory of this server was lost under the machine, and it is healed: the kernel's log names the frames"
+        );
     }
 }
 
@@ -94,7 +113,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(refused("say how it heals"))?
             .into_inner();
         match stands.state() {
-            State::On | State::TurningOn => running.healed.on = Some(true),
+            State::On | State::TurningOn => {
+                running.healed.on = Some(true);
+                running.healed.says(id, &stands);
+            }
             State::Stopped => bail!("healing stopped: {}", stands.reason),
             State::Off | State::Unspecified => {
                 // Known only once it answers: one that does not may heal.
@@ -111,6 +133,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     return Err(refused("heal its memory")(status));
                 }
                 running.healed.on = Some(true);
+                running.healed.said = (0, 0);
                 tracing::info!(%id, "the machine's memory is healed");
             }
         }
@@ -132,7 +155,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Err(status) if status.code() == tonic::Code::Unimplemented => {}
             Err(status) => return Err(refused("say how it heals")(status)),
             Ok(stands) if stands.get_ref().state() == State::Off => {}
-            Ok(_) => {
+            Ok(stands) => {
+                // Nobody can ask for these once healing is off.
+                running.healed.says(id, stands.get_ref());
                 let request = vmm::HealRequest {
                     on: false,
                     interval_ms: None,

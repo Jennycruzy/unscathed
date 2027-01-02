@@ -1431,7 +1431,8 @@ impl Vmm for FakeVmm {
         _: Request<vmm::HealingRequest>,
     ) -> Result<Response<vmm::HealingAnswer>, Status> {
         use vmm::healing_answer::State;
-        let state = match self.0.lock().unwrap().healed {
+        let healed = self.0.lock().unwrap().healed;
+        let state = match healed {
             true => State::On,
             false => State::Off,
         };

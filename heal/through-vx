@@ -1,0 +1,118 @@
+#!/bin/bash
+# A machine of a running cluster healed through vx alone, and then an eighth of
+# its memory destroyed at one instant, again and again. Run as root on the
+# worker's server, where vx reaches the cluster:
+#
+#   heal/through-vx [times]      5 times unless given
+#
+# The worker, its monitors and the host module there have to be this build's,
+# the module with its test hooks (VIRTAX_MODULE_TEST_HOOKS=1), which destroy
+# the memory. MEMORY is the machine's, 2G unless given; IMAGE what it runs.
+# What it makes it removes again.
+set -euo pipefail
+times=${1:-5}
+memory=${MEMORY:-2G}
+image=${IMAGE:-docker.io/library/busybox:1.37}
+vx=${VX:-vx}
+hook=/sys/module/virtax_host/parameters/heal_hit_stretch
+[ -w $hook ] || { echo "through-vx: the host module here has no test hooks" >&2; exit 1; }
+
+say() { printf 'through-vx: %s\n' "$*"; }
+field() { python3 -c 'import json, sys
+value = json.load(sys.stdin)
+for key in sys.argv[1].split("."):
+    value = value.get(key) if isinstance(value, dict) else None
+print("" if value is None else value)' "$1"; }
+# Runs $1 in the machine. One under way when the machine goes back is cut, as the
+# channel it runs over is reset (heal/docs/step-back.md): vx exits with 125, and
+# what is asked here can be asked again. Said each time, and at most five times.
+inside() {
+    local code
+    for _ in 1 2 3 4 5; do
+        code=0
+        "$vx" machine exec "$machine" -- sh -c "$1" </dev/null 2>"$errors" || code=$?
+        [ $code = 125 ] || return $code
+        echo "through-vx: a command in the machine was cut as it went back, and is asked again: $(head -n 1 "$errors")" >&2
+        echo cut >>"$cuts"
+    done
+    return 125
+}
+errors=$(mktemp) cuts=$(mktemp)
+
+machine='' disk='' network=''
+clean() {
+    trap - EXIT
+    rm -f "$errors" "$cuts"
+    if [ -n "$machine" ]; then
+        "$vx" machine stop "$machine" --force --wait >/dev/null 2>&1 || true
+        "$vx" machine remove "$machine" >/dev/null 2>&1 || true
+    fi
+    [ -z "$disk" ] || "$vx" disk remove "$disk" >/dev/null 2>&1 || true
+    [ -z "$network" ] || "$vx" network remove "$network" >/dev/null 2>&1 || true
+}
+trap clean EXIT
+
+# What the worker has said of the machine since this began, without colours.
+began=$(date '+%Y-%m-%d %H:%M:%S')
+told() { journalctl -u virtax-worker --since "$began" --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g' | grep "$machine" || true; }
+# Waits until the worker has said the $1th time that the machine is healed.
+healed() {
+    for _ in $(seq 150); do
+        [ "$(told | grep -c "the machine's memory is healed")" -lt "$1" ] || return 0
+        sleep 0.2
+    done
+    say "the machine is not healed: $("$vx" --json machine get "$machine" | field waiting)"
+    exit 1
+}
+
+network=$("$vx" --json network create --name through-vx | field id)
+disk=$("$vx" --json disk from-image "$image" --name through-vx | field id)
+"$vx" disk wait "$disk" >/dev/null 2>&1
+machine=$("$vx" --json machine create "$disk" --name through-vx --cpus 2 --memory "$memory" \
+    --net "eth0=$network" -- sh -c 'while :; do echo $((n += 1)) >/dev/shm/count; done' | field id)
+"$vx" machine wait "$machine" running >/dev/null 2>&1
+say "$machine runs, with $memory of memory"
+
+echo "\$ vx machine heal $machine"
+"$vx" machine heal "$machine"
+healed 1
+"$vx" machine get "$machine" | grep 'healed'
+
+# A third of its memory holds what can be told to be right, by a sum.
+pages=$(($(numfmt --from=iec "$memory") / 4096))
+inside "dd if=/dev/urandom of=/dev/shm/held bs=1M count=$((pages / 256 / 3)) 2>/dev/null"
+sum() { inside 'md5sum /dev/shm/held' | cut -d' ' -f1; }
+first=$(sum)
+# How far the machine has counted: its file is empty while it is written anew.
+counted() { inside 'n=; while [ -z "$n" ]; do n=$(cat /dev/shm/count); done; echo $n'; }
+
+# The name the host module has its memory by.
+own=virtax-$machine
+eighth=$((pages / 8))
+lost=0
+for round in $(seq "$times"); do
+    count=$(counted)
+    at=$((RANDOM * 32768 + RANDOM))
+    echo "$own 0 $((at % (pages - eighth))) $eighth" >"$hook"
+    safe=$(cat "$hook")
+    lost=$((lost + safe))
+    now=$(sum)
+    [ "$now" = "$first" ] || { say "round $round: what its memory holds has changed"; exit 1; }
+    [ "$(counted)" -gt "$count" ] || { say "round $round: what it runs stands still"; exit 1; }
+    say "$round: $((eighth / 256)) MiB of it destroyed at once, $safe pages to make again: it runs on, and its memory is right"
+done
+
+say "captured, and healed again after"
+point=$("$vx" --json machine capture "$machine" --name through-vx | field id)
+healed 2
+"$vx" point wait "$point" >/dev/null 2>&1
+"$vx" point remove "$point" >/dev/null 2>&1 || true
+say "paused and resumed, and healed again after"
+"$vx" machine pause "$machine" --wait >/dev/null 2>&1
+"$vx" machine resume "$machine" --wait >/dev/null 2>&1
+healed 3
+[ "$(sum)" = "$first" ] || { say "what its memory holds has changed"; exit 1; }
+"$vx" machine heal "$machine" --off
+sleep 6
+told | grep 'it is healed' || true
+say "passed: $times times an eighth of its memory, $lost pages in all; $(wc -l <"$cuts") commands cut and asked again"
