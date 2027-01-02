@@ -1,32 +1,32 @@
 virtax-try: on this host's own 6.17.0-42-generic
 
 running 1 test
-[2m2027-01-01T20:07:01.769375Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-first [3mlayer[0m[2m=[0mvolume-first-live
-[2m2027-01-01T20:07:01.771374Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-second [3mlayer[0m[2m=[0mvolume-second-live
+[2m2027-01-02T03:18:04.950407Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-first [3mlayer[0m[2m=[0mvolume-first-live
+[2m2027-01-02T03:18:04.952195Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-second [3mlayer[0m[2m=[0mvolume-second-live
 virtax-try: the machine's send buffers: echo 4096 16777216 16777216 >/proc/sys/net/ipv4/tcp_wmem; cat /proc/sys/net/
 ipv4/tcp_wmem; echo done-$((40+2))
 4096	16777216	16777216
 done-42
 ~ # [6n
-virtax-try: carried, turn 0, a step every None ms: 414.9 MB/s over TCP, 131.6 MB/s to the disk, 11615 writes of 4 KiB one by one a second
-virtax-try: carried, turn 0, a step every Some(100) ms: 4.6 MB/s over TCP, 111.2 MB/s to the disk, 11962 writes of 4 KiB one by one a second
-virtax-try: carried, turn 0, a step every Some(50) ms: 25.2 MB/s over TCP, 105.4 MB/s to the disk, 12076 writes of 4 KiB one by one a second
-virtax-try: carried, turn 0, a step every Some(20) ms: 178.4 MB/s over TCP, 96.8 MB/s to the disk, 10979 writes of 4 KiB one by one a second
-virtax-try: carried, turn 0, a step every Some(10) ms: 199.0 MB/s over TCP, 79.4 MB/s to the disk, 9769 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every None ms: 414.0 MB/s over TCP, 124.2 MB/s to the disk, 10786 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every Some(100) ms: 4.5 MB/s over TCP, 109.8 MB/s to the disk, 11075 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every None ms: 417.3 MB/s over TCP, 118.4 MB/s to the disk, 10955 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every Some(100) ms: 5.9 MB/s over TCP, 107.5 MB/s to the disk, 10715 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every Some(50) ms: 24.3 MB/s over TCP, 100.3 MB/s to the disk, 10473 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every Some(20) ms: 190.5 MB/s over TCP, 85.4 MB/s to the disk, 8329 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every Some(10) ms: 194.2 MB/s over TCP, 81.1 MB/s to the disk, 8872 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every None ms: 421.5 MB/s over TCP, 121.8 MB/s to the disk, 10779 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every Some(100) ms: 4.6 MB/s over TCP, 103.8 MB/s to the disk, 11436 writes of 4 KiB one by one a second
 test what_a_healed_machine_carries_is_told has been running for over 60 seconds
-virtax-try: carried, turn 1, a step every Some(50) ms: 25.2 MB/s over TCP, 109.3 MB/s to the disk, 10888 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every Some(20) ms: 191.3 MB/s over TCP, 87.8 MB/s to the disk, 9748 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every Some(10) ms: 200.6 MB/s over TCP, 88.4 MB/s to the disk, 9126 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every None ms: 391.5 MB/s over TCP, 121.5 MB/s to the disk, 10677 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every Some(100) ms: 4.5 MB/s over TCP, 106.7 MB/s to the disk, 11417 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every Some(50) ms: 24.6 MB/s over TCP, 107.4 MB/s to the disk, 11968 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every Some(20) ms: 179.8 MB/s over TCP, 98.5 MB/s to the disk, 10344 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every Some(10) ms: 186.8 MB/s over TCP, 93.1 MB/s to the disk, 9265 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every Some(50) ms: 24.4 MB/s over TCP, 102.2 MB/s to the disk, 10890 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every Some(20) ms: 189.7 MB/s over TCP, 97.8 MB/s to the disk, 9593 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every Some(10) ms: 199.3 MB/s over TCP, 86.2 MB/s to the disk, 9334 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every None ms: 416.6 MB/s over TCP, 100.9 MB/s to the disk, 10370 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every Some(100) ms: 4.5 MB/s over TCP, 111.1 MB/s to the disk, 12111 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every Some(50) ms: 59.7 MB/s over TCP, 102.9 MB/s to the disk, 10760 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every Some(20) ms: 183.5 MB/s over TCP, 79.9 MB/s to the disk, 10377 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every Some(10) ms: 199.2 MB/s over TCP, 81.6 MB/s to the disk, 9395 writes of 4 KiB one by one a second
 test what_a_healed_machine_carries_is_told ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 111.22s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 112.76s
 
 virtax-try: every test passed
 EXIT 0

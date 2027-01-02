@@ -253,10 +253,10 @@ disks in its memory) the same tests, for 12 s each, say so:
 
 | A step every | Cut, one processor: median / p99 / largest | Sums a second | Cut, four processors | Sums a second |
 |---|---|---|---|---|
-| never: not healed | | 4581 | | 10231 |
-| 100 ms | 342 / 561 / 578 of 120 | 4386 | 522 / 717 / 753 of 120 | 9938 |
-| 20 ms | 331 / 607 / 739 of 585 | 3550 | 482 / 636 / 664 of 585 | 9012 |
-| 10 ms | 320 / 574 / 710 of 1132 | 3049 | 473 / 566 / 648 of 1133 | 7985 |
+| never: not healed | | 4426 | | 10086 |
+| 100 ms | 337 / 541 / 756 of 120 | 4200 | 495 / 669 / 698 of 120 | 9800 |
+| 20 ms | 330 / 635 / 926 of 583 | 3371 | 471 / 609 / 659 of 585 | 8734 |
+| 10 ms | 325 / 599 / 826 of 1137 | 2526 | 457 / 542 / 616 of 1133 | 7544 |
 
 What is carried there, by the length of a step, is in the [README](../../README.md#on-a-physical-server).
 

@@ -6,11 +6,11 @@
 We destroyed a page that a running machine was writing, 1,000 times in a row. Every time it went back to its last safe step, in 5.8 ms at the median, and ran on: 62,895 numbered network frames reached the host, each once and in order, and no clock went back. 50 pages at rest were destroyed too: each was rebuilt from parity within 8.9 ms, and the machine never noticed. Then we gave the processor 30 machine checks from outside the server while it ran the machine, each for a page destroyed under it: the machine ran on after every one. With healing off, one ends it.
 <!-- heal/verify: end -->
 
-**Then we destroyed an eighth of its memory at one instant.** On [a physical server](#on-a-physical-server) we wiped 32 MiB of a working 256 MiB machine in one go, 100 times in a row. It ran on all 100 times: 676,011 pages were rebuilt, and what the machine kept in its memory was right after every loss.
+**Then we destroyed an eighth of its memory at one instant.** On [a physical server](#on-a-physical-server) we wiped 32 MiB of a working 256 MiB machine in one go, 100 times in a row. It ran on all 100 times: 677,555 pages were rebuilt, and what the machine kept in its memory was right after every loss.
 
-**Then we did it to a database at work.** PostgreSQL ran in the machine, and 16 clients outside it moved money between its accounts. We wiped an eighth of the machine's memory 62 times in 61 seconds. No connection broke. It confirmed some 6,300 transfers in that minute and 76,982 in the whole run; every one is in its books, and the books balance.
+**Then we did it to a database at work.** PostgreSQL ran in the machine, and 16 clients outside it moved money between its accounts. We wiped an eighth of the machine's memory 61 times in 60 seconds. No connection broke. It confirmed some 6,800 transfers in that minute and 77,786 in the whole run; every one is in its books, and the books balance.
 
-A machine of four processors also went back 1,000 times out of 1,000 there, and healing took 4% of its computing. The code that decides what may leave the machine was taken through 2,094,884 orders of events, and it held in every one; of 19 mistakes planted in it, that walk found all 19.
+A machine of four processors also went back 1,000 times out of 1,000 there, and healing took 3% of its computing. The code that decides what may leave the machine was taken through 2,094,884 orders of events, and it held in every one; of 19 mistakes planted in it, that walk found all 19.
 
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
 
@@ -41,7 +41,7 @@ We installed a whole virtax cluster on the physical server, with this build's wo
 | 50 pages at rest destroyed, all over the memory | **50 of 50 rebuilt from parity**, each within 8.9 ms. The machine was taken back 0 times for them: it never noticed |
 | A page destroyed in a step in which the machine wrote a file and synced it | **5 of 5 such writes never reached the disk**, and the machine has no such file: the step never was |
 | 1,000 steps under load, nothing destroyed | all made safe in 101 s; the machine was never held longer than 8.5 ms |
-| 30 machine checks taken by the processor that ran the machine, each for a page destroyed from outside the server | **the machine ran on after all 30**: 20 of 20 pages it was writing took it back, held for 6.6 ms at the median, and 10 of 10 at rest were rebuilt. The kernel logged 30 of 30 at their address, and 119,320 numbered frames reached the host, each once and in order. Not counted: 7 that never reached the server's kernel, by its own count, so that nothing told it of the loss; another machine was booted each time |
+| 30 machine checks taken by the processor that ran the machine, each for a page destroyed from outside the server | **the machine ran on after all 30**: 20 of 20 pages it was writing took it back, held for 7.1 ms at the median, and 10 of 10 at rest were rebuilt. The kernel logged 30 of 30 at their address, and 144,994 numbered frames reached the host, each once and in order. Not counted: 7 that never reached the server's kernel, by its own count, so that nothing told it of the loss; another machine was booted each time |
 | The same machine check, healing off | the monitor ended with a bus error (SIGBUS), and the machine with it |
 | Every real-machine test | **25 of 25 passed** |
 | The unit tests | 457 of 457 passed |
@@ -77,7 +77,7 @@ Parity takes one page for every eight of the machine's memory, and the checksums
 
 A machine that goes back loses the time since its safe step. Across the 1,000 step backs, with a step every 100 ms, its longest sleep of 1 ms took 352 ms.
 
-Across the 30 machine checks, with a step every 500 ms, the longest sleep of 1 ms took the machine 0.6 s, and 0.1 s the test server's own processor beside it, which is stopped to be given a check and at times wakes late from it.
+Across the 30 machine checks, with a step every 500 ms, the longest sleep of 1 ms took the machine 0.7 s, and 0.7 s the test server's own processor beside it, which is stopped to be given a check and at times wakes late from it.
 <!-- heal/verify: end -->
 
 These are from machines two hypervisors deep, where each change of a page table is followed by both hypervisors; [steps.md](heal/docs/steps.md#what-it-costs) has the pauses and the work done at each step length. The step length is the dial: longer steps carry more and go back further.
@@ -89,33 +89,40 @@ The same tests on a server with no hypervisor under it: an Intel Xeon E3-1240 v3
 <!-- heal/verify: physical -->
 | Machine | Went back and ran on | Held for, median / p99 / most | Frames heard | Longest sleep of 1 ms | Every real-machine test |
 |---|---|---|---|---|---|
-| one processor | **1,000 of 1,000**, in 240 s | 5.2 / 17.6 / 18.2 ms | 479,038, each once | 404 ms | 24 of 24 passed |
-| four processors | **1,000 of 1,000**, in 206 s | 7.1 / 18.8 / 19.2 ms | 512,304, each once | 244 ms | 24 of 24 passed |
+| one processor | **1,000 of 1,000**, in 226 s | 5.4 / 17.7 / 18.1 ms | 426,964, each once | 419 ms | 26 of 26 passed |
+| four processors | **1,000 of 1,000**, in 222 s | 7.2 / 18.7 / 19.1 ms | 574,794, each once | 233 ms | 26 of 26 passed |
 
 | | Sums done, one processor | Sums done, four | TCP to the host | the same, its send buffer 16 MiB | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |
 |---|---|---|---|---|---|---|
-| healing off | 100% | 100% | 389 to 400 MB/s | 392 to 415 MB/s | 116 to 129 MB/s | 11,341 to 11,428 a second |
-| **healing on, as it is unless told** | 96% | 96% | **110 to 130 MB/s** | not measured | 97.7 to 108.0 MB/s | 10,956 to 11,943 a second |
-| a step every 100 ms | 96% | 97% | 2.0 to 19.1 MB/s | 4.5 to 4.6 MB/s | 104 to 108 MB/s | 11,418 to 12,007 a second |
-| a step every 50 ms | not measured | not measured | 17 to 30 MB/s | 25 MB/s | 101 to 113 MB/s | 9,577 to 10,885 a second |
-| a step every 20 ms | 77% | 88% | 85 to 98 MB/s | 178 to 191 MB/s | 87.2 to 98.5 MB/s | 8,927 to 9,909 a second |
-| a step every 10 ms | 67% | 78% | 115 to 135 MB/s | 187 to 201 MB/s | 82.2 to 89.0 MB/s | 8,660 to 10,424 a second |
+| healing off | 100% | 100% | 370 to 404 MB/s | 417 to 422 MB/s | 116 to 136 MB/s | 9,825 to 11,610 a second |
+| **healing on, as it is unless told** | 94% | 97% | **114 to 123 MB/s** | not measured | 107 to 111 MB/s | 10,156 to 11,984 a second |
+| a step every 100 ms | 95% | 97% | 2.0 to 7.7 MB/s | 4.5 to 5.9 MB/s | 75.7 to 107.3 MB/s | 10,661 to 11,189 a second |
+| a step every 50 ms | not measured | not measured | 15 to 19 MB/s | 24 to 60 MB/s | 99.8 to 104.0 MB/s | 10,443 to 11,039 a second |
+| a step every 20 ms | 76% | 87% | 57 to 61 MB/s | 184 to 190 MB/s | 80.4 to 92.3 MB/s | 8,972 to 10,158 a second |
+| a step every 10 ms | 57% | 75% | 104 to 113 MB/s | 194 to 199 MB/s | 77.5 to 87.4 MB/s | 7,180 to 9,035 a second |
 
 An eighth of the machine's memory lost at one instant, again and again while it works:
 
 | Machine | Ran on | Lost at once | Pages the host lost, in all | Rebuilt from parity | Went back as well | Until the last was rebuilt, median / most | Frames heard |
 |---|---|---|---|---|---|---|---|
-| one processor | **100 of 100** | 32 of 256 MiB | 680,894 (2.6 GiB) | 674,760 | 60 times | 190 / 227 ms | 141,508, each once |
-| four processors | **100 of 100** | 32 of 256 MiB | 682,891 (2.6 GiB) | 676,011 | 68 times | 203 / 272 ms | 164,084, each once |
+| one processor | **100 of 100** | 32 of 256 MiB | 660,521 (2.5 GiB) | 653,959 | 56 times | 189 / 242 ms | 154,852, each once |
+| four processors | **100 of 100** | 32 of 256 MiB | 685,520 (2.6 GiB) | 677,555 | 59 times | 200 / 264 ms | 166,736, each once |
 
 A database under load, losing as much:
 
 | PostgreSQL 18 in the machine, pgbench on the host | |
 |---|---|
-| 32 of its 256 MiB lost at once, again and again | **62 times in 61 s, and it ran on every time** |
+| 32 of its 256 MiB lost at once, again and again | **61 times in 60 s, and it ran on every time** |
 | Connections that held from the first transfer to the last | 16 of 16 |
-| Transfers answered before, between and during the losses, and in its books | 76,982, and **76,982**; all four sums of its books are the same |
-| Transfers a second | 3,330 unhealed, 222 healed, 103 healed with the losses |
+| Transfers answered before, between and during the losses, and in its books | 77,786, and **77,786**; all four sums of its books are the same |
+| Transfers a second | 3,353 unhealed, 217 healed, 113 healed with the losses |
+
+Larger machines of a whole virtax cluster on that server, healed with `vx machine heal` and then captured, paused and resumed:
+
+| Machine | Ran on, its memory right | Lost at once | Pages lost that had to be made again | Rebuilt, as the worker's log says | Went back | `vx machine exec` cut and asked again |
+|---|---|---|---|---|---|---|
+| 2 GiB | **5 of 5** | 256 MiB | 47,070 | 47,070 | 4 | 4 |
+| 6 GiB | **3 of 3** | 768 MiB | 126,787 | 126,787 | 1 | 1 |
 <!-- heal/verify: end -->
 
 The eighth is one stretch of the machine's memory, at a new place each time. The hook destroys every page of it the machine could still come to use, of the safe step, the frozen one and the open one, before healing can see the first. The pages of a group lie an eighth of the memory apart, so a stretch takes one page of each group, and each is rebuilt from the other seven and the parity. What the machine had written there since its safe step it does again. Before each next loss it sums 100 MiB of random bytes it holds in memory, and the sum has to be the first one.

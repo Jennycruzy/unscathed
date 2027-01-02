@@ -20,3 +20,4 @@ planted: the machine runs before its memory is back: found: the machine runs
 planted: the machine that stops is not parked: found: a machine that stops runs
 planted: healing is turned off with no last step: found: a device is at work
 19 of 19 planted mistakes found
+EXIT 0

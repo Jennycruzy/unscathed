@@ -6,17 +6,17 @@
 |---|---|
 | `real-guests.log` | What `heal/run guests` printed on 31 December 2026, from 12:39 to 13:15 UTC, at commit `2de8f57da`: all 23 tests of real machines healed, one after another |
 | `real-guests-again.log` | `heal/run guests a_hit_on_a_page_being` at commit `8a750a64f`, the same day |
-| `machine-checks.log` | `worker/vmm/try/heal` with `VIRTAX_TRY_MACHINE_CHECKS=1` and `VIRTAX_TRY_CHECKS=30`, the same day from 19:27 to 19:35 UTC, the tests at commit `68c1b9ce9`, under QEMU 10.2.1: the two tests with machine checks from outside the server |
-| `units.log` | The monitor's unit tests run as root, those that need root too, at commit `7efc2f6ae`, on the physical server below |
+| `machine-checks.log` | `worker/vmm/try/heal` with `VIRTAX_TRY_MACHINE_CHECKS=1` and `VIRTAX_TRY_CHECKS=30`, on 2 January 2027 on the physical server below, the kernel under test in a virtual machine there, at commit `aa1e1f8b3`: the two tests with machine checks from outside the server |
+| `units.log` | The monitor's unit tests run as root, those that need root too, at commit `7a43db4c3`, on the physical server below |
 | `orders.log` | `heal/orders --planted` there, at the same commit |
-| `physical/one.log` | Every real-machine test, one after another, the machines of one processor, on a physical server on 2 January 2027, at commit `7efc2f6ae` |
+| `physical/one.log` | Every real-machine test, one after another, the machines of one processor, on a physical server on 2 January 2027, at commit `7a43db4c3` |
 | `physical/four.log` | The same with machines of four processors |
-| `physical/eighth-one.log`, `physical/eighth-four.log` | `an_eighth_of_the_memory_lost_at_once_is_made_again` there with `VIRTAX_TRY_STRETCHES=100`, the machines of one and of four processors, at the commit that added the test |
-| `physical/database.log` | `a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer` there with `VIRTAX_TRY_SECONDS=60`, a machine of four processors, at commit `7efc2f6ae` |
+| `physical/eighth-one.log`, `physical/eighth-four.log` | `an_eighth_of_the_memory_lost_at_once_is_made_again` there with `VIRTAX_TRY_STRETCHES=100`, the machines of one and of four processors, at commit `aa1e1f8b3` |
+| `physical/database.log` | `a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer` there with `VIRTAX_TRY_SECONDS=60`, a machine of four processors, at commit `7a43db4c3` |
 | `physical/speeds.log` | `what_a_healed_machine_carries_is_told` there, with steps of 100, 50, 20 and 10 ms |
 | `physical/speeds-large-buffer.log` | The same, the machine given a TCP send buffer of 16 MiB |
 | `physical/cost-one.log`, `physical/cost-four.log` | `what_the_steps_cost_is_told` there, with steps of 100, 20 and 10 ms, of one and of four processors |
-| `physical/speeds-own.log`, `physical/cost-own-one.log`, `physical/cost-own-four.log` | The same two tests at commit `7efc2f6ae`, the length of the steps left to the monitor, and 100 ms beside it |
+| `physical/speeds-own.log`, `physical/cost-own-one.log`, `physical/cost-own-four.log` | The same two tests at commit `7a43db4c3`, the length of the steps left to the monitor, and 100 ms beside it |
 
 In the first run `a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on` stopped on a limit of the test program's own: `unbroken.c` took a sleep that ends more than a second late for broken, and a machine that goes back over steps of 2 s loses more than that. The test now tells the program how much its machine may lose (`8a750a64f`), and its run is the second file. `heal/verify` takes each test's last run.
 

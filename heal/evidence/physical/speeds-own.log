@@ -1,21 +1,21 @@
 virtax-try: on this host's own 6.17.0-42-generic
 
 running 1 test
-[2m2027-01-01T23:48:48.676059Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-first [3mlayer[0m[2m=[0mvolume-first-live
-[2m2027-01-01T23:48:48.678145Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-second [3mlayer[0m[2m=[0mvolume-second-live
-virtax-try: carried, turn 0, a step every None ms: 405.1 MB/s over TCP, 94.1 MB/s to the disk, 11299 writes of 4 KiB one by one a second
-virtax-try: carried, turn 0, a step every Some(0) ms: 129.9 MB/s over TCP, 97.7 MB/s to the disk, 11722 writes of 4 KiB one by one a second
-virtax-try: carried, turn 0, a step every Some(100) ms: 18.0 MB/s over TCP, 105.3 MB/s to the disk, 12147 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every None ms: 412.8 MB/s over TCP, 87.9 MB/s to the disk, 10365 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every Some(0) ms: 109.9 MB/s over TCP, 107.2 MB/s to the disk, 11943 writes of 4 KiB one by one a second
-virtax-try: carried, turn 1, a step every Some(100) ms: 9.9 MB/s over TCP, 107.4 MB/s to the disk, 10611 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every None ms: 388.0 MB/s over TCP, 119.1 MB/s to the disk, 11134 writes of 4 KiB one by one a second
-virtax-try: carried, turn 2, a step every Some(0) ms: 119.9 MB/s over TCP, 108.0 MB/s to the disk, 10956 writes of 4 KiB one by one a second
+[2m2027-01-02T02:14:21.619336Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-first [3mlayer[0m[2m=[0mvolume-first-live
+[2m2027-01-02T02:14:21.621021Z[0m [33m WARN[0m [2mvirtax_storage::engine::engine[0m[2m:[0m a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost [3mvolume[0m[2m=[0mvolume-second [3mlayer[0m[2m=[0mvolume-second-live
+virtax-try: carried, turn 0, a step every None ms: 366.8 MB/s over TCP, 127.6 MB/s to the disk, 11250 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every Some(0) ms: 123.3 MB/s over TCP, 108.8 MB/s to the disk, 11984 writes of 4 KiB one by one a second
+virtax-try: carried, turn 0, a step every Some(100) ms: 14.0 MB/s over TCP, 108.6 MB/s to the disk, 11487 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every None ms: 401.0 MB/s over TCP, 125.1 MB/s to the disk, 10129 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every Some(0) ms: 115.3 MB/s over TCP, 111.3 MB/s to the disk, 10156 writes of 4 KiB one by one a second
+virtax-try: carried, turn 1, a step every Some(100) ms: 12.0 MB/s over TCP, 105.8 MB/s to the disk, 9911 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every None ms: 384.9 MB/s over TCP, 125.2 MB/s to the disk, 10473 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every Some(0) ms: 114.0 MB/s over TCP, 107.3 MB/s to the disk, 11012 writes of 4 KiB one by one a second
 test what_a_healed_machine_carries_is_told has been running for over 60 seconds
-virtax-try: carried, turn 2, a step every Some(100) ms: 16.6 MB/s over TCP, 101.1 MB/s to the disk, 11550 writes of 4 KiB one by one a second
+virtax-try: carried, turn 2, a step every Some(100) ms: 19.2 MB/s over TCP, 107.9 MB/s to the disk, 11143 writes of 4 KiB one by one a second
 test what_a_healed_machine_carries_is_told ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 65.43s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 64.83s
 
 virtax-try: every test passed
 EXIT 0
