@@ -213,6 +213,7 @@ Each of these is a fact of the code that decided a part of the design.
 | A database under load loses an eighth of its memory again and again, and no transfer it answered | `a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer` | [real machines](worker/vmm/tests/heal.rs) |
 | In every order of events nothing of a step that was lost is seen outside | `in_every_order_of_events_nothing_of_a_step_that_was_lost_is_seen_outside` | [monitor](worker/vmm/src/vm/heal_orders_tests.rs) |
 | What a machine was sent since its safe step is given to it again, in order | `what_came_since_the_safe_step_is_given_again_in_its_order_and_nothing_else` | [monitor](worker/vmm/src/vm/virtio/net_again_tests.rs) |
+| No processor runs on over memory of two different steps | `an_eighth_of_the_memory_lost_at_once_is_made_again` | [machines](worker/vmm/tests/heal.rs) |
 | A machine wanted healed is captured, paused, hibernated and given disks, and heals again after | `a_healed_machine_is_captured_and_heals_again` and those beside it | [worker](worker/bin/src/work/tests/healed.rs) |
 | What cannot be rebuilt stops the machine, with the reason | `a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason` | [real machines](worker/vmm/tests/heal.rs) |
 | A lost frame is never given out again | `a_bad_frame_is_never_given_out_again` | [module](worker/kernel/tests/memory/heal/losses.rs) |

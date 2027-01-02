@@ -59,6 +59,22 @@ each, and captures, pauses and resumes it to see it healed again. What it makes 
 $ MEMORY=2G heal/through-vx 5
 ```
 
+### What the first runs on a cluster found
+
+They found a fault that no test before had. A page lost while the machine is writing it has to
+take the machine back. The monitor first made everything else again, 0.3 s for 64 MiB, and until
+it went back the machine ran on, with that page as it was at the safe step. Going back undid
+whatever came of it, and so the tests saw nothing. But virtax's own guest powers the machine off
+when its command dies, and its init tells the worker over vsock, which is not kept back: the
+worker then ended a machine that was about to go back. Losing one certain 64 MiB of a 512 MiB
+machine ended it each time.
+
+A processor is now stopped at the touch and held until the machine has gone back, and going back
+comes before anything else is made again ([healing.md](healing.md#lost-pages)). The same loss was
+then survived 25 times of 25. `an_eighth_of_the_memory_lost_at_once_is_made_again` holds it: a
+thread in the machine writes its pages and reads them back at once, and says so on the console,
+which going back does not undo, if one reads as it was before.
+
 ## When it cannot
 
 What the monitor refuses is said on the machine, as what it waits for, and asked again every

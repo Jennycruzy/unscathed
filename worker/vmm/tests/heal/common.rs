@@ -692,7 +692,7 @@ impl Try {
     /// Has the module destroy the bytes of a page that is in `place`, the first
     /// there from `index` on, and answers which.
     pub fn hit(&self, place: &str, index: u64) -> u64 {
-        self.hits(place, index..memory() / 4096)
+        self.hits(place, index..memory_size() / 4096)
             .unwrap_or_else(|| panic!("no {place} page from {index} on"))
     }
 
@@ -703,7 +703,7 @@ impl Try {
     /// the step is made safe with, and is made again from it without a step
     /// back.
     pub fn hit_last(&self, place: &str) -> u64 {
-        self.hits(place, (0..memory() / 4096).rev())
+        self.hits(place, (0..memory_size() / 4096).rev())
             .unwrap_or_else(|| panic!("no {place} page"))
     }
 

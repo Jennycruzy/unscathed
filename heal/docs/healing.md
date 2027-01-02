@@ -160,7 +160,13 @@ its bytes are not what its sum is of. What is done depends on where it lies:
   taken out of its layer, so that the machine sees the safe step's page there,
   and the memory must go back to the safe step: `HEAL_STEP`, `HEAL_SAFE`,
   `HEAL_PATROL` and `HEAL_OFF` answer `back`, and do nothing; `HEAL_NOW` answers
-  so once it has healed what it can. `HEAL_BACK` ends that.
+  so at once, and leaves what else is lost to the call after `HEAL_BACK`, which
+  ends that. Until then a processor of the machine's that touches memory it has
+  not mapped gets a bus error (`BUS_MCEERR_AR`) and does not run on: it would see
+  a page as it was before it last wrote it. Which thread runs a processor is told
+  by KVM's having asked to hear of its preemption. Anything else that reads the
+  memory, as a device does, gets what the chain has: what it makes of that is
+  forgotten with the step.
 - **A parity page** is made again from its group.
 
 Healing stops, for good, when a page cannot be made again: two of a group are
@@ -199,7 +205,8 @@ place. A frame that is nowhere in it is counted (`not_ours`) and left alone.
 Where the kernel told of none, or of more than were kept, the call looks at the
 frame of every page and parity page instead, for the kernel's mark. It answers
 how many lost frames it found, pages it rebuilt and parity pages it made; with
-`stopped`, `found` is all that were found since healing was turned on.
+`stopped`, `found` is all that were found since healing was turned on. It ends as
+soon as the memory must go back, and the next call goes on with what it left.
 
 A page of the frozen step's new parity that is lost is dropped, and `HEAL_SAFE`
 goes through its group again before it switches the step in.

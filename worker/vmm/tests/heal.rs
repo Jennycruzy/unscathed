@@ -239,7 +239,24 @@ async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
         spread(&mut took)
     );
     assert_eq!((healing.stopped, healing.silent), (0, 0), "{healing:?}");
+    never_of_two_steps(&tried);
     tried.end().await;
+}
+
+/// No processor of the machine ran on over memory of two steps, with a page it
+/// had written as it was before. Going back undoes what came of that in the
+/// machine, and not what the machine said of it on its console meanwhile.
+fn never_of_two_steps(tried: &Try) {
+    let said = tried.vmm.console.seen();
+    let wrong: Vec<_> = said
+        .lines()
+        .filter(|line| {
+            ["BROKEN:", "Oops:", "BUG:"]
+                .iter()
+                .any(|word| line.contains(word))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "before it went back: {wrong:#?}");
 }
 
 /// What `command`, run on the host, says; it has to end well.
@@ -826,6 +843,7 @@ async fn goes_back(mut tried: Try, cpus: u32, rounds: u64) {
     asking.sound(Some(last), &tried.vmm.console);
     let heard = numbered.number();
     numbered.beyond(heard + 100).await;
+    never_of_two_steps(&tried);
     let wrong = kernel_wrongs(&tried).await;
     assert!(
         wrong <= wrong_before,

@@ -118,7 +118,7 @@ the machine then.
 | What | What becomes of the machine |
 |---|---|
 | A page of a safe step is lost | it is made again; the machine does not notice |
-| A page written since the last safe step is lost | it goes back to that step and runs on |
+| A page written since the last safe step is lost | a processor that touches it is held there, the machine goes back to that step and runs on, and what else was lost is made again after |
 | The storage server went away with writes pending, or the link of a disk broke | it goes back, once the disk is joined again |
 | Two pages of one group, or a page and its parity, are lost at once | it stops |
 | The storage server went away in a commit | it stops |

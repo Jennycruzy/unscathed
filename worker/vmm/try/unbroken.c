@@ -1,8 +1,8 @@
 // Run inside a machine that is set back to states it had: does work whose
-// result it knows, and says when any of it comes out otherwise. Six threads:
-// sums over integers and floating point, the clocks, short sleeps, writes to
-// the disk read back past the page cache, and answers to the host by UDP. Given
-// an address and a port, a seventh sends the host numbered datagrams there.
+// result it knows, and says when any of it comes out otherwise. Seven threads:
+// sums over integers and floating point, the clocks, short sleeps, pages written
+// and read back at once, writes to the disk read back past the page cache, and answers to the host by UDP. Given
+// an address and a port, an eighth sends the host numbered datagrams there.
 // Usage: unbroken DIRECTORY [ADDRESS PORT], the directory on the disk to write to.
 // UNBROKEN_LATE_MS is how late a sleep may end, 1000 unless given: a machine set
 // back loses the time since the state it is set back to.
@@ -241,6 +241,36 @@ static void *writing(void *directory)
 	return NULL;
 }
 
+#define RE_READ 64
+
+/* Writes one number over pages of its own and reads each back, again and again.
+ * A machine that ran on with a page as it was before it last wrote it would read
+ * an older one. Said on the console at once: what is counted in memory is
+ * forgotten as the machine goes back, and what the console was given is not. */
+static void *rereading(void *nothing)
+{
+	volatile uint64_t *pages = NULL;
+
+	(void)nothing;
+	if (posix_memalign((void **)&pages, 4096, RE_READ * 4096))
+		abort();
+	for (register uint64_t round = 1;; round++) {
+		struct timespec apart = { .tv_nsec = 200000 };
+
+		for (int i = 0; i < RE_READ; i++)
+			pages[i * 512] = round;
+		for (int i = 0; i < RE_READ; i++) {
+			uint64_t read = pages[i * 512];
+
+			if (read != round)
+				wrong("a page reads %llu just after %llu was written to it",
+				      (unsigned long long)read, (unsigned long long)round);
+		}
+		nanosleep(&apart, NULL);
+	}
+	return NULL;
+}
+
 /* What a numbered datagram starts with, each a little-endian u64; the rest of
  * it, whose length is of its number, is filled from the number. The number is
  * counted here, in the machine's memory: a machine set back sends again the
@@ -326,6 +356,7 @@ int main(int count, char **arguments)
 		apart = strtoul(getenv("UNBROKEN_APART_US"), NULL, 10);
 	if (pthread_create(&thread, NULL, summing, NULL) || pthread_create(&thread, NULL, watching, NULL) ||
 	    pthread_create(&thread, NULL, sleeping, NULL) ||
+	    pthread_create(&thread, NULL, rereading, NULL) ||
 	    pthread_create(&thread, NULL, writing, arguments[1]) ||
 	    (count == 4 && pthread_create(&thread, NULL, numbering, &to))) {
 		perror("a thread");
