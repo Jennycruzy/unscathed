@@ -47,7 +47,8 @@ if [ -z "${VIRTAX_TRY_KEPT:-}" ]; then
     modinfo -F parm "$module" | grep -q '^heal_hit:'
     cp "$module" "$bin/virtax_host.ko"
     cp "$(cargo build --release --package virtax-vmm --bin virtax-vmm --message-format=json | built)" "$bin/vmm"
-    cp "$(cargo test --release --package virtax-vmm --test heal --no-run --message-format=json | built)" "$bin/tests"
+    # Cargo tells of the vmm beside the tests, and last of it if it was built before.
+    cp "$(cargo test --release --package virtax-vmm --test heal --no-run --message-format=json | grep '"kind":\["test"\]' | built)" "$bin/tests"
 fi
 
 # Only what stands outside the machine can give it a machine check.
