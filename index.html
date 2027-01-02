@@ -44,7 +44,7 @@ small{font-size:14px}
 <div class="sky"><div class="in hero"><div>
 <h1>Destroy a server's memory. The machine on it runs on.</h1>
 <p>Unscathed teaches <a href="https://github.com/boxd-sh/virtax">virtax</a> to keep a running machine alive when a piece of the server's memory is lost. Lost memory is rebuilt. If the machine was just writing it, the machine goes back a fraction of a second and carries on, and nothing wrong gets out.</p>
-<p>It needs no second server and no change inside the machine.</p>
+<p>It needs no second server and no change inside the machine. One command turns it on: <code style="white-space:nowrap">vx machine heal web-1</code></p>
 <div class="go"><a href="https://github.com/Jennycruzy/unscathed">See the code</a><a href="#result">What we measured</a></div>
 </div><div>
 <div class="heads"><span>A machine's memory: press any page to destroy it</span><span>Parity</span></div>
@@ -53,33 +53,36 @@ small{font-size:14px}
 <div class="foot"><button id="two">Destroy two in one row</button><span>A small model in your browser with real parity sums. The real one works on 4 KiB pages in the host's kernel.</span></div>
 </div></div></div>
 
-<section id="result"><div class="in"><h2>We destroyed an eighth of its memory in one instant, 100 times. It ran on every time.</h2>
-<p>On a rented physical server (Intel Xeon E3-1240 v3, Ubuntu's own 6.17 kernel), with machines of one and of four processors, under load throughout. The figures here are of four.</p>
-<div class="big"><div><b>676,011</b>pages rebuilt in those 100 losses, and what the machine kept in memory was right after each</div><div><b>1,000 of 1,000</b>times it went back and ran on when a page it was writing was destroyed</div><div><b>7.1 ms</b>it was held for each of those, at the median</div><div><b>512,304</b>numbered network frames heard from it meanwhile, each exactly once</div></div>
+<section id="result"><div class="in"><h2>We destroyed an eighth of a machine's memory, 61 times in 60 seconds. The database in it lost no transfer.</h2>
+<p>On a rented physical server (Intel Xeon E3-1240 v3, Ubuntu's own 6.17 kernel), with machines of one and of four processors, under load throughout. The figures here are of four. The database is PostgreSQL 18, with 16 clients outside the machine moving money between its accounts.</p>
+<div class="big"><div><b>77,786</b>transfers the database confirmed in the whole run, some 6,800 of them while it was losing memory. All are in its books, and the books balance</div><div><b>16 of 16</b>connections to it held throughout</div><div><b>1,000 of 1,000</b>times it went back and ran on when a page it was writing was destroyed</div><div><b>7.2 ms</b>it was held for each of those, at the median</div></div>
 <table><thead><tr><th>What we did to a running machine</th><th>What happened</th></tr></thead><tbody>
-<tr><td>32 MiB of its 256 MiB destroyed at once, 100 times with one processor and 100 with four</td><td>It ran on after all 200</td></tr>
+<tr><td>32 MiB of its 256 MiB destroyed at once, 100 times with one processor and 100 with four</td><td>It ran on after all 200, with 1,331,514 pages rebuilt</td></tr>
+<tr><td>A 6 GiB machine of two processors, in a whole virtax cluster on that server, healed with one <code>vx</code> command: 768 MiB destroyed at once, 4 times</td><td>It ran on every time with its memory right, and was healed again after a capture and a pause</td></tr>
 <tr><td>50 pages at rest destroyed</td><td>50 rebuilt; the machine never noticed</td></tr>
 <tr><td>30 machine checks given to the processor from outside the server</td><td>The machine ran on after all 30</td></tr>
 <tr><td>The same check with healing off</td><td>The machine is gone</td></tr>
 <tr><td>A file written and synced in a step that was lost</td><td>5 of 5 never reached the disk, as if never written</td></tr></tbody></table>
-<p><small>The damage is made on purpose: by a hook that wipes the page and tells Linux it is lost, or by QEMU giving the processor a machine check. No memory chip was harmed. The two rows about machine checks are from a server that is itself a virtual machine. Every log is in the repository, and one command recounts the numbers from them.</small></p>
+<p><small>The damage is made on purpose: by a hook that wipes the page and tells Linux it is lost, or by QEMU giving the processor a machine check. No memory chip was harmed. The two rows about machine checks are from a virtual machine on that server, as the check has to come from outside it. Every log is in the repository, and one command recounts the numbers from them.</small></p>
 </div></section>
 
 <div class="sky"><section><div class="in"><h2>How it works</h2><div class="steps">
-<div><h3>Take a step</h3><p>Ten times a second the machine is held for about half a millisecond, and virtax freezes its memory. The machine runs on while the step is made safe.</p></div>
+<div><h3>Take a step</h3><p>Ten times a second or more, the machine is held for about a millisecond, and virtax freezes its memory. The machine runs on while the step is made safe.</p></div>
 <div><h3>Keep the parity</h3><p>For every eight pages there is one of parity, updated from only the pages that changed. Any one lost page of a group can be made again from the others.</p></div>
-<div><h3>Hold what it says</h3><p>Network frames and disk writes wait until their step is safe. So when a machine goes back, nobody outside has heard of what is undone.</p></div>
+<div><h3>Hold what it says</h3><p>Network frames and disk writes wait until their step is safe. So when a machine goes back, nobody outside has heard of what is undone. What it was sent meanwhile, it is given again.</p></div>
 </div></div></section></div>
 
 <section><div class="in"><h2>What it costs</h2><div class="two"><div><h3>Computing kept, four processors</h3><div id="sums"></div></div><div><h3>One TCP connection, MB/s</h3><div id="tcp"></div></div></div>
-<p>Shorter steps carry more over the network and cost more computing. A step every 20 ms suits a machine that sends much. Parity takes one page for every eight.</p>
-<p><small>TCP with a 16 MiB send buffer in the machine, the middle of three runs. With the usual buffer a step every 100 ms carried 2 to 19 MB/s, and one every 20 ms 85 to 98.</small></p></div></section>
+<p>Answers wait until they are safe to send, so a busy connection is slower. Unless told a length, a step ends early when the machine has much to send or is mostly waiting. The database did 3,353 transfers a second with healing off, 217 with it on, and 113 while it kept losing its memory. Parity takes one page for every eight.</p>
+<p><small>TCP is the middle of three runs.</small></p></div></section>
 
 <section style="padding-top:0"><div class="in two" style="margin-top:0"><div><h2>Check it yourself</h2>
 <pre>git clone https://github.com/Jennycruzy/unscathed
 cd unscathed
 heal/verify --readme   # recount our numbers
-./setup &amp;&amp; heal/run     # destroy memory yourself</pre></div>
+./setup
+heal/orders --planted  # find planted mistakes
+heal/run               # destroy memory yourself</pre></div>
 <div><h2>What it does not cover</h2><p>Two pages lost in one group at the same moment: the machine stops and says why. The pages of a group lie an eighth of the memory apart, so one lost stretch takes only one of each. What the host's own kernel keeps in memory is not protected, and neither are vsock and the serial console. Healing is for x86-64 machines whose disks virtax's storage server serves.</p>
 <p><a href="https://github.com/Jennycruzy/unscathed">Read the whole story in the repository</a></p></div></div></section>
 <script>{
@@ -101,7 +104,7 @@ $('mem').onclick=e=>{const b=e.target.closest('button');if(!b||busy)return;busy=
  else{const o=safe[r].filter((_,i)=>i!==c);say(`Page lost. Its row's other safe pages and the parity still hold it.`);after(1500,()=>{draw();b.classList.add('made');say(`${hex(par(safe,r))} ⊕ ${o.map(hex).join(' ⊕ ')} = ${hex(safe[r][c])}. Rebuilt, and the machine noticed nothing.`);end(3600)})}};
 $('two').onclick=()=>{if(busy)return;busy=true;clearInterval(timer);now=safe.map(x=>[...x]);draw();const r=rnd(R),a=rnd(C),b=(a+1+rnd(C-1))%C;gone(cell(r,a));gone(cell(r,b));say('Two pages of one row at once: one parity page cannot give back both. The machine stops and says why, rather than run on with wrong memory.');end(5200)};
 const bars=(id,d,max,u)=>$(id).innerHTML=d.map(([n,v,p])=>`<div class="bar${p?' pick':''}"><span>${n}</span><i style="width:${v/max*100}%"></i><span>${v}${u}</span></div>`).join('');
-bars('sums',[['Healing off',100],['100 ms',97],['20 ms',88,1],['10 ms',78]],100,'%');
-bars('tcp',[['Healing off',414],['100 ms',4.5],['20 ms',180,1],['10 ms',199]],414,' MB/s');
+bars('sums',[['Healing off',100],['Healing on',97,1],['Fixed 100 ms',96]],100,'%');
+bars('tcp',[['Healing off',385],['Healing on',115,1],['Fixed 100 ms',14]],385,' MB/s');
 write();draw();run();
 }</script></body></html>
