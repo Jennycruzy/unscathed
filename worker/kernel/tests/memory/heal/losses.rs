@@ -581,8 +581,9 @@ fn a_new_parity_page_lost_before_the_switch_is_built_again() {
     removed(&control, vec![(region, mapping)]);
 }
 
-/// One call finds a page of the open step lost, and the next one that the
-/// memory must go back still.
+/// A call that finds a page above the safe step lost says at once that the
+/// memory must go back, as the next does, and leaves what else is lost until it
+/// has: a page of the open step, gone with that, and a safe one, made again.
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_call_to_heal_takes_out_what_is_lost_above_the_safe_step() {
@@ -596,11 +597,19 @@ fn a_call_to_heal_takes_out_what_is_lost_above_the_safe_step() {
     mapping.write(8, 0x76);
     hit(&name, "frozen", 7);
     hit(&name, "own", 8);
-    assert_eq!(goes_back(mapping.memory.heal_now()).found, 2);
-    assert_eq!(goes_back(mapping.memory.heal_now()).found, 0);
-    assert_eq!(mapping.page(7)[100], 7, "the safe step's page");
-    let counts = mapping.memory.heal_counts().unwrap();
-    assert_eq!((counts.hits_found, counts.rebuilt), (2, 0));
+    hit(&name, "safe", 20);
+    let healing = &mapping.memory;
+    assert_eq!(goes_back(healing.heal_now()).found, 1);
+    assert_eq!(goes_back(healing.heal_now()).found, 0);
+    assert_eq!(healing.heal_counts().unwrap().rebuilt, 0, "not before");
+    let safe = healing.heal_counts().unwrap().safe_step;
+    healed(healing.heal_back(safe));
+    assert_eq!(healed(healing.heal_now()).rebuilt, 1);
+    for index in [7, 8, 20] {
+        assert_eq!(mapping.page(index)[100], index as u8 | 1, "the safe step's");
+    }
+    let counts = healing.heal_counts().unwrap();
+    assert_eq!((counts.hits_found, counts.rebuilt), (3, 1));
     assert_eq!(wrong_group(&name), None);
     removed(&control, vec![(region, mapping)]);
 }
