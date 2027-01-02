@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Recounts the README's numbers from the logs of the runs they come from.
+"""Recounts the numbers of the README and of heal/docs/measured.md from the logs
+of the runs they come from.
 
     heal/verify                 prints the numbers of heal/evidence
     heal/verify DIRECTORY       prints those of another run (heal/run writes one)
-    heal/verify --readme        fails if the README says anything else
-    heal/verify --write         puts them into the README, between its marks
+    heal/verify --readme        fails if either page says anything else
+    heal/verify --write         puts them into both, between their marks
 
 Reads only what the tests printed: every line it uses begins "virtax-try:" or
 "test ". Needs Python 3 and nothing else.
@@ -15,7 +16,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-README = HERE.parent / "README.md"
+PAGES = [HERE.parent / "README.md", HERE / "docs" / "measured.md"]
 END = "<!-- heal/verify: end -->"
 
 
@@ -246,20 +247,20 @@ def physical(directory):
     one, four = (worked(lines(directory / "physical", f"{name}.log")) for name in ("cost-one", "cost-four"))
     # Measured after the others, beside an unhealed machine of its own.
     own, own_one, own_four = (lines(directory / "physical", f"{name}.log") for name in ("speeds-own", "cost-own-one", "cost-own-four"))
+    speeds = []
     if usual and large and one and four:
-        table += [
-            "",
+        speeds += [
             "| | Sums done, one processor | Sums done, four | TCP to the host | the same, its send buffer 16 MiB | Disk, 64 KiB writes | Disk, 4 KiB writes one by one |",
             "|---|---|---|---|---|---|---|",
         ]
         wider = {each[0]: each[1] for each in large}
         for what, tcp, disk, small in usual:
             shares = [f"{done[what] / done['healing off']:.0%}" if what in done else "not measured" for done in (one, four)]
-            table.append(f"| {what} | {' | '.join(shares)} | {tcp} | {wider[what]} | {disk} | {small} |")
+            speeds.append(f"| {what} | {' | '.join(shares)} | {tcp} | {wider[what]} | {disk} | {small} |")
             if what == length(0) and own and own_one and own_four:
                 _, tcp, disk, small = next(each for each in carried(own) if each[0] == length(OWN))
                 shares = [f"{done[length(OWN)] / done[length(0)]:.0%}" for done in (worked(own_one), worked(own_four))]
-                table.append(f"| {length(OWN)} | {' | '.join(shares)} | **{tcp}** | not measured | {disk} | {small} |")
+                speeds.append(f"| {length(OWN)} | {' | '.join(shares)} | **{tcp}** | not measured | {disk} | {small} |")
     lost = eighths(directory)
     if lost:
         table += ["", "An eighth of the machine's memory lost at one instant, again and again while it works:", "", *lost]
@@ -269,7 +270,73 @@ def physical(directory):
     machines = cluster(directory)
     if machines:
         table += ["", "Larger machines of a whole virtax cluster on that server, healed with `vx machine heal` and then captured, paused and resumed:", "", *machines]
-    return "\n".join(table) if rows else None, failed
+    return "\n".join(table) if rows else None, "\n".join(speeds), failed
+
+
+def proof(directory, checked):
+    """The README's two tables: what was done to a machine, and what healing takes."""
+    there = directory / "physical"
+    lost = [first(lines(there, f"eighth-{name}.log"), EIGHTH) for name in ("one", "four")]
+    books = first(lines(there, "database.log"), DATABASE)
+    backs = []
+    for name, asked in (("one", "guest_time_never_goes_back"), ("four", "a_machine_of_four_processors_goes_back")):
+        log = lines(there, f"{name}.log")
+        ends = [at for at, line in enumerate(log) if line.startswith(f"test {asked}")]
+        told = [at for at, line in enumerate(log) if re.search(BACK, line) and ends and at < ends[-1]]
+        if told:
+            backs.append((first(log[told[-1] :], BACK), first(log[told[-1] :], TOOK)))
+    through = []
+    for path in there.glob("through-vx-*.log"):
+        log = lines(there, path.name)
+        ran = first(log, r"through-vx: mch_\w+ runs, with (\d+)G of memory")
+        each = first(log, r"through-vx: 1: (\d+) MiB of it destroyed at once")
+        passed = first(log, r"through-vx: passed: (\d+) times")
+        if ran and each and passed:
+            through.append((int(ran[1]), int(each[1]), int(passed[1])))
+    given = first(checked, r"(\d+) machine checks in .* of (\d+) pages being written (\d+) took the machine back, of (\d+) at rest (\d+) were made again")
+    ended = first(checked, r"a machine check with healing off: its vmm ended with signal: 7")
+    own, one, four = (lines(there, f"{name}.log") for name in ("speeds-own", "cost-own-one", "cost-own-four"))
+    if not (all(lost) and books and len(backs) == 2 and through and given and ended and own and one and four):
+        return None
+    times = sum(int(each[1]) for each in lost)
+    survived = sum(int(each[1]) - int(each[9]) for each in lost)
+    part, whole, hits, seconds, held, answered, booked, *_ = (int(value) for value in books.groups())
+    went, asked = (sum(int(back[at]) for back, _ in backs) for at in (6, 1))
+    frames = sum(int(back[4]) for back, _ in backs)
+    median = max(int(took[1]) for _, took in backs) / 1000
+    clusters = "; ".join(f"{memory} GiB, {lose} MiB at once, {count} times" for memory, lose, count in sorted(through))
+    rows = [
+        "| What we did to a running machine | What it did |",
+        "|---|---|",
+        f"| Destroyed {part} of its {whole} MiB at one instant, again and again, while PostgreSQL in it served {held} clients | Ran on all **{hits} times in {seconds} seconds**. All {held} connections held, and all **{answered:,}** transfers it confirmed in the whole run are in its books |"
+        if answered == booked
+        else "| ITS BOOKS DO NOT HOLD WHAT IT ANSWERED | |",
+        f"| Destroyed an eighth of its memory at one instant, {times} times, half with one processor and half with four | Ran on **{survived} of {times}** times, and its memory was right after each |",
+        f"| The same on a virtax cluster, healed with `vx machine heal`: {clusters} | Ran on **every time**, and was healed again after a capture, a pause and a resume |",
+        f"| Destroyed a page it was writing, {asked:,} times | Went back and ran on **{went:,} of {asked:,}** times, held for {median:.1f} ms at the median. The host heard {frames:,} numbered datagrams, each once |",
+        f"| Gave its processor {given[1]} machine checks, the signal it gets when memory fails | Ran on after **all {int(given[3]) + int(given[5])}**. With healing off, the first one ends the machine |",
+    ]
+    def middle(log, every, at):
+        values = sorted(
+            float(found[at])
+            for line in log
+            if (found := re.search(r"carried, turn \d+, a step every (None|Some\((\d+)\)) ms: ([0-9.]+) MB/s over TCP, ([0-9.]+) MB/s to the disk, (\d+) writes", line))
+            and (found[2] or "off") == every
+        )
+        return values[len(values) // 2]
+    off, on = ([middle(own, every, at) for at in (3, 4, 5)] for every in ("off", "0"))
+    kept = [f"{done[length(OWN)] / done[length(0)]:.0%}" for done in (worked(one), worked(four))]
+    price = [
+        "| | Healing off | Healing on |",
+        "|---|---|---|",
+        f"| Computing done, one processor | 100% | {kept[0]} |",
+        f"| Computing done, four processors | 100% | {kept[1]} |",
+        f"| Disk, 64 KiB writes | {off[1]:.0f} MB/s | {on[1]:.0f} MB/s |",
+        f"| Disk, 4 KiB writes one by one | {off[2]:,.0f} a second | {on[2]:,.0f} a second |",
+        f"| One TCP connection to the host | {off[0]:.0f} MB/s | {on[0]:.0f} MB/s |",
+        f"| PostgreSQL, {held} clients that each wait for their answer | {int(books[12]):,} transfers a second | {int(books[13]):,} |",
+    ]
+    return "\n".join(rows), "\n".join(price)
 
 
 def counted(directory):
@@ -430,9 +497,13 @@ def counted(directory):
     cost += [f"| {' | '.join(each)} |" for each in costs]
     cost += [""] + ["\n\n".join(notes)]
     blocks = {"lead": " ".join(lead), "result": "\n".join(result), "cost": "\n".join(cost)}
-    table, otherwise = physical(directory)
+    table, speeds, otherwise = physical(directory)
     if table:
         blocks["physical"] = table
+        blocks["speeds"] = speeds
+        short = proof(directory, checked)
+        if short:
+            blocks["proof"], blocks["price"] = short
     return blocks, failed + otherwise
 
 
@@ -445,20 +516,21 @@ def main():
     blocks, failed = counted(directory)
     print("\n\n".join(blocks.values()))
     if "--write" in flags or "--readme" in flags:
-        readme, otherwise = README.read_text(), []
+        pages, otherwise = {page: page.read_text() for page in PAGES}, []
         for name, text in blocks.items():
-            try:
-                before, rest = readme.split(begin(name), 1)
-                said, after = rest.split(END, 1)
-            except ValueError:
-                sys.exit(f"heal/verify: {README} has no place for {name}")
+            page = next((page for page, whole in pages.items() if begin(name) in whole), None)
+            if page is None:
+                sys.exit(f"heal/verify: no page has a place for {name}")
+            before, rest = pages[page].split(begin(name), 1)
+            said, after = rest.split(END, 1)
             if said.strip() != text.strip():
-                otherwise.append(name)
-            readme = f"{before}{begin(name)}\n{text}\n{END}{after}"
+                otherwise.append(f"{name} in {page.name}")
+            pages[page] = f"{before}{begin(name)}\n{text}\n{END}{after}"
         if "--write" in flags:
-            README.write_text(readme)
+            for page, whole in pages.items():
+                page.write_text(whole)
         elif otherwise:
-            sys.exit("heal/verify: the README says otherwise than the logs in: " + ", ".join(otherwise))
+            sys.exit("heal/verify: the logs say otherwise than: " + ", ".join(otherwise))
     if failed:
         sys.exit("heal/verify: failed in this run: " + ", ".join(failed))
 

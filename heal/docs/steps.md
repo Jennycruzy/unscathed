@@ -59,8 +59,8 @@ vmm's process, from one cut to the first that comes 100 ms or more later. A mach
 as before.
 
 A machine is idle once it leaves half of its processors' time unused, and until it leaves less
-than a quarter. Steps that end early take processor time themselves. With one bound for both, a
-database was cut early four or five times, looked busy for it, and waited out a whole step.
+than a quarter. Steps that end early take processor time themselves, so with one bound for both a
+machine would look busy from being cut early, and wait out a whole step for it.
 
 ## Every order of events
 
@@ -258,7 +258,7 @@ disks in its memory) the same tests, for 12 s each, say so:
 | 20 ms | 330 / 635 / 926 of 583 | 3371 | 471 / 609 / 659 of 585 | 8734 |
 | 10 ms | 325 / 599 / 826 of 1137 | 2526 | 457 / 542 / 616 of 1133 | 7544 |
 
-What is carried there, by the length of a step, is in the [README](../../README.md#on-a-physical-server).
+What is carried there, by the length of a step, is in [measured.md](measured.md#what-healing-takes).
 
 ## Trying it
 

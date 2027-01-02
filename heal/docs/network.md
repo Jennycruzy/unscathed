@@ -169,6 +169,6 @@ most:
 |---|---|
 | 119 / 124 / 135 | 119 / 121 / 127 |
 
-The machine makes the bytes with `dd` and sends them with `nc`, on its one processor. The two
-being so near says that this machine is held up by neither, not that neither ever costs more:
-in one run before these, of nearly the same code, it was 188 straight to the tap and 122 kept.
+The machine makes the bytes with `dd` and sends them with `nc`, on its one processor, and that
+is what bounds both here. On a physical server the two differ
+([measured.md](measured.md#what-healing-takes)).

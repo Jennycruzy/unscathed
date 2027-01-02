@@ -1,6 +1,6 @@
-# The runs the README's numbers come from
+# The runs the numbers come from
 
-`heal/verify` reads these files and nothing else.
+`heal/verify` reads these files and nothing else, for the [README](../../README.md) and for [measured.md](../docs/measured.md).
 
 | File | What it is |
 |---|---|
@@ -20,7 +20,7 @@
 
 In the first run `a_hit_on_a_page_being_written_steps_the_machine_back_and_it_runs_on` stopped on a limit of the test program's own: `unbroken.c` took a sleep that ends more than a second late for broken, and a machine that goes back over steps of 2 s loses more than that. The test now tells the program how much its machine may lose (`8a750a64f`), and its run is the second file. `heal/verify` takes each test's last run.
 
-Runs of the machine checks before this one found faults in the test itself, each mended before the next: machine checks that QEMU and KVM lost on their way, after which the machine read a destroyed page that nothing had reported, and a test server whose own timers were late. The test now counts the checks its kernel took and measures how late the server was. In a run of 48 that stopped after 21 checks taken, on what a machine said after a lost one, all 21 had been survived.
+The machine checks: QEMU and KVM lose some on their way, and a machine may then read a destroyed page that nothing reported. So the test counts the checks its own kernel took, gives a machine up after one that was lost and boots another, and measures how late the test server's own timers are.
 
 The server: 4 processors of an AMD EPYC and 16 GiB, itself a virtual machine (Linux 6.18). The tests boot a stock Ubuntu 6.17.0-42 kernel in a virtual machine on it and heal machines of one processor and 256 MiB inside that.
 
@@ -28,8 +28,6 @@ The physical server: an Intel Xeon E3-1240 v3 (4 cores) with 16 GiB, rented by t
 
 `through-vx-2g.log` and `through-vx-6g.log` are of `heal/through-vx` on the same server, with a whole virtax cluster on it: release 0.1.28 as `virtax-install` puts it on one server, and in it this build's worker, monitor and `vx`, and its host module with the test hooks that destroy the memory. The control and ingress nodes are the release's own. A third of each machine's memory holds random bytes, and their sum is taken inside the machine after each loss.
 
-The database first answered 24 transfers a second while it lost its memory again and again, and 189 with nothing lost. Two causes were in our code. What its clients had sent in a step that was undone was gone, and TCP waited longer before each time it sent it again; the machine is now given it once more ([network.md](../docs/network.md#what-a-machine-is-sent)). And steps that ended early made the machine look busy, so that they stopped ending early ([steps.md](../docs/steps.md#how-long-a-step-is)).
+The numbers of `physical/database.log` depend on two things worth knowing when reading it. What the clients sent in a step that was undone is given to the machine again ([network.md](../docs/network.md#what-a-machine-is-sent)), so TCP does not wait to send it a second time. And a step ends early while the machine is half idle ([steps.md](../docs/steps.md#how-long-a-step-is)), so an answer seldom waits out a whole one.
 
-Runs there before these stopped on faults of the tests, each mended before the next. A full pool had the machine wait for room. In three runs some datagrams were missing at the host: the machine's kernel had dropped them itself, having lost the host's address ([network.md](../docs/network.md#what-is-not-covered)); the long test now gives the address for good. And the first four datagrams of a machine of four processors, overtaken before healing was turned on, were taken for repeated ones. A machine of four processors that never heals has datagrams overtaken too: 2 of 147,020 in one run, none in others.
-
-An earlier run on that cluster found a fault in our code. A machine whose freshly written page was lost ran on for a moment before it went back, with the page as it was in the step before, and its kernel could stop on what it read there. The module now holds a processor that touches memory until the machine has gone back, and going back comes before anything else is rebuilt ([healing.md](../docs/healing.md)). `an_eighth_of_the_memory_lost_at_once_is_made_again` fails on a module without that.
+What the tests need on a physical server: room in the pool for every step back, as it gives no space back; the host's address set for good in the long test, as a machine's kernel drops datagrams of its own while it asks for an address again ([network.md](../docs/network.md#what-is-not-covered)); and, for a machine of several processors, datagrams counted once each and not held to one order, as its queues may overtake each other with healing off too.
