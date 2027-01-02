@@ -316,6 +316,11 @@ def proof(directory, checked):
         f"| Destroyed a page it was writing, {asked:,} times | Went back and ran on **{went:,} of {asked:,}** times, held for {median:.1f} ms at the median. The host heard {frames:,} numbered datagrams, each once |",
         f"| Gave its processor {given[1]} machine checks, the signal it gets when memory fails | Ran on after **all {int(given[3]) + int(given[5])}**. With healing off, the first one ends the machine |",
     ]
+    walked, suites = orders(directory), [tests(lines(there, f"{name}.log")) for name in ("one", "four")]
+    if walked:
+        rows.append(f"| Took the step code it runs through every order in which things can happen, then planted mistakes in that code | {walked[0].upper()}{walked[1:]} |")
+    if all(suites) and all(result == "ok" for suite in suites for result in suite.values()):
+        rows.append(f"| Ran every real-machine test, with one processor and with four | **{len(suites[0])} of {len(suites[0])}** and **{len(suites[1])} of {len(suites[1])}** passed |")
     def middle(log, every, at):
         values = sorted(
             float(found[at])

@@ -24,32 +24,21 @@ On a physical server (Intel Xeon E3-1240 v3, Ubuntu's own 6.17 kernel), every ma
 | The same on a virtax cluster, healed with `vx machine heal`: 2 GiB, 256 MiB at once, 20 times; 6 GiB, 768 MiB at once, 4 times | Ran on **every time**, and was healed again after a capture, a pause and a resume |
 | Destroyed a page it was writing, 2,000 times | Went back and ran on **2,000 of 2,000** times, held for 7.2 ms at the median. The host heard 1,001,758 numbered datagrams, each once |
 | Gave its processor 30 machine checks, the signal it gets when memory fails | Ran on after **all 30**. With healing off, the first one ends the machine |
+| Took the step code it runs through every order in which things can happen, then planted mistakes in that code | 2,094,884 orders of events, and it held in every one; 19 of 19 planted mistakes found |
+| Ran every real-machine test, with one processor and with four | **26 of 26** and **26 of 26** passed |
 <!-- heal/verify: end -->
 
 Every number on this page comes from a raw log in [`heal/evidence`](heal/evidence), and `heal/verify --readme` recounts them. The full tables are in [measured.md](heal/docs/measured.md).
 
 **How the memory is destroyed.** A hook in the host module overwrites the page with random bytes and hands its frame to Linux's own `memory_failure()`, the function the kernel runs when memory really fails ([`heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The machine checks go one step further. They run in a virtual machine on that server, where a [tool outside it](worker/vmm/try/machine-check) overwrites the page and has QEMU raise the processor's own trap, so Ubuntu's unmodified handler does all the rest.
 
-## Why it matters
+## How it is tested
 
-Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory.
+- **Every order of events.** The step code the monitor runs is taken through 2,094,884 orders in which a machine, a device or a loss can come between any two actions. Nothing of a lost step is seen outside in any of them. Of 19 mistakes planted in the code, the walk finds all 19 ([steps.md](heal/docs/steps.md#every-order-of-events)).
+- **Real machines.** A program in each machine does work whose results it knows: sums, clocks that may not go back, 1 ms sleeps, disk writes read back past the page cache, and numbered datagrams to the host ([`unbroken.c`](worker/vmm/try/unbroken.c)).
+- **The module.** Every allocation of a step, of going back and of turning healing on is made to fail in turn, and each is held at the points where a second caller could slip in.
 
-In Google's fleet, [1.3% of servers a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error that the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009). The usual answers are a second server kept in step, or mirrored memory that costs half of what you bought. Unscathed needs no second server and uses one page in nine.
-
-## What it costs
-
-<!-- heal/verify: price -->
-| | Healing off | Healing on |
-|---|---|---|
-| Computing done, one processor | 100% | 94% |
-| Computing done, four processors | 100% | 97% |
-| Disk, 64 KiB writes | 125 MB/s | 109 MB/s |
-| Disk, 4 KiB writes one by one | 10,473 a second | 11,012 a second |
-| One TCP connection to the host | 385 MB/s | 115 MB/s |
-| PostgreSQL, 16 clients that each wait for their answer | 3,353 transfers a second | 217 |
-<!-- heal/verify: end -->
-
-An answer leaves the machine only once the memory behind it can be rebuilt, so work that waits for each answer slows the most, and work that computes hardly slows at all. Healing is turned on machine by machine, while they run. [measured.md](heal/docs/measured.md#what-healing-takes) has every step length.
+[properties.md](heal/docs/properties.md) names the test behind each thing we claim.
 
 ## Judges: start here
 
@@ -60,6 +49,12 @@ An answer leaves the machine only once the memory behind it can be rebuilt, so w
 | Read the code | [`losses.zig`](worker/kernel/zig/losses.zig) rebuilds a page, [`steps.zig`](worker/kernel/zig/steps.zig) makes a step safe and goes back, [`vm/heal.rs`](worker/vmm/src/vm/heal.rs) runs the machine through its steps | nothing | 10 minutes |
 | Break the logic | `heal/orders --planted` runs the real step code through every order of events, then plants 19 mistakes in it, one at a time, and finds all 19 | Linux, after `./setup` | 15 minutes |
 | Destroy memory yourself | `heal/run` heals real machines on your server and prints the result table of your own run | x86-64 Linux with KVM, see [Run it](#run-it) | about an hour |
+
+## Why it matters
+
+Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory.
+
+In Google's fleet, [1.3% of servers a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error that the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009). The usual answers are a second server kept in step, or mirrored memory that costs half of what you bought. Unscathed needs no second server and uses one page in nine.
 
 ## How it works
 
@@ -121,6 +116,21 @@ Healing is built out of virtax's own parts, and each does work here that nothing
 - **The worker may restart at any time.** Healing's layers are private to the module. A worker that lists the region sees it as it knew it, and gets its chain back when healing is turned off or the monitor is killed.
 - **A processor must not run on over memory of two steps.** When a page being written is lost, the older copy below it shows through. A processor that touches memory then is held until the machine has gone back, and going back comes before any other repair.
 
+## What it costs
+
+<!-- heal/verify: price -->
+| | Healing off | Healing on |
+|---|---|---|
+| Computing done, one processor | 100% | 94% |
+| Computing done, four processors | 100% | 97% |
+| Disk, 64 KiB writes | 125 MB/s | 109 MB/s |
+| Disk, 4 KiB writes one by one | 10,473 a second | 11,012 a second |
+| One TCP connection to the host | 385 MB/s | 115 MB/s |
+| PostgreSQL, 16 clients that each wait for their answer | 3,353 transfers a second | 217 |
+<!-- heal/verify: end -->
+
+An answer leaves the machine only once the memory behind it can be rebuilt, so work that waits for each answer slows the most, and work that computes hardly slows at all. Healing is turned on machine by machine, while they run. [measured.md](heal/docs/measured.md#what-healing-takes) has every step length.
+
 ## What it covers
 
 | Memory destroyed in | Healing off | Healing on |
@@ -133,14 +143,6 @@ Healing is built out of virtax's own parts, and each does work here that nothing
 The pages of a group lie an eighth of the memory apart, so one damaged stretch, up to an eighth of the machine, takes only one page from each group.
 
 Healing takes x86-64 machines with any number of processors, whose disks virtax's storage server serves, and refuses any other with the reason. It protects the machine's memory; the host kernel's own memory is outside it. A `vx machine exec` under way at the moment the machine goes back is cut, and the next one is answered ([vx.md](heal/docs/vx.md#when-memory-is-lost)).
-
-## How it is tested
-
-- **Every order of events.** The step code the monitor runs is taken through 2,094,884 orders in which a machine, a device or a loss can come between any two actions. Nothing of a lost step is seen outside in any of them. Of 19 mistakes planted in the code, the walk finds all 19 ([steps.md](heal/docs/steps.md#every-order-of-events)).
-- **Real machines.** A program in each machine does work whose results it knows: sums, clocks that may not go back, 1 ms sleeps, disk writes read back past the page cache, and numbered datagrams to the host ([`unbroken.c`](worker/vmm/try/unbroken.c)).
-- **The module.** Every allocation of a step, of going back and of turning healing on is made to fail in turn, and each is held at the points where a second caller could slip in.
-
-[properties.md](heal/docs/properties.md) names the test behind each thing we claim.
 
 ## What was built during the hackathon
 
