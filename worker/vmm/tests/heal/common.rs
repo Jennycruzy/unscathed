@@ -350,12 +350,16 @@ impl Console {
     }
 
     /// Types `command`, and answers what the machine writes until it is done.
+    /// A machine that went back may say the end of the command before once more:
+    /// each command has an end of its own.
     pub async fn runs(&self, command: &str) -> String {
+        static RUN: AtomicU64 = AtomicU64::new(100_000);
+        let run = RUN.fetch_add(1, Ordering::Relaxed);
         let from = self.seen().len();
         // What is typed is echoed: the word waited for is not in it.
-        self.type_line(&format!("{command}; echo done-$((40+2))"))
+        self.type_line(&format!("{command}; echo done-$(({run}+1))"))
             .await;
-        self.wait_since("done-42", from).await;
+        self.wait_since(&format!("done-{}", run + 1), from).await;
         self.seen()[from..].to_owned()
     }
 }

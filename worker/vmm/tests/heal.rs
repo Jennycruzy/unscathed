@@ -184,8 +184,9 @@ async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
     tried.vmm.console.runs(&filled).await;
     let sum = async |tried: &Try| {
         let said = tried.vmm.console.runs("md5sum /filled/it").await;
+        // The last of them: one before it may be of the command before.
         said.split_whitespace()
-            .find(|word| word.len() == 32 && word.chars().all(|each| each.is_ascii_hexdigit()))
+            .rfind(|word| word.len() == 32 && word.chars().all(|each| each.is_ascii_hexdigit()))
             .map(str::to_owned)
             .unwrap_or_else(|| panic!("no sum: {said}"))
     };
@@ -1096,28 +1097,34 @@ async fn machine_checks_on_one(checks: &mut Checks, given: &mut Given, rounds: u
 async fn machine_check_with_healing_off_ends_the_machine() {
     use std::os::unix::process::ExitStatusExt;
     let mut checks = Checks::new();
-    let mut tried = Try::boot().await;
-    tried.vmm.stays();
-    let mut asking = tried.works(None).await;
-    asking.sound(None, &tried.vmm.console);
-    let frames = tried.vmm.frames();
     let started = Instant::now();
-    loop {
-        assert!(
-            started.elapsed() < common::PATIENCE,
-            "no machine check is ever taken"
-        );
-        // The kernel lies there, and its pages are no other's.
-        let now = frames.now();
-        let frame = now[0x1000..]
-            .iter()
-            .find(|frame| **frame != 0 && now.iter().filter(|other| other == frame).count() == 1);
-        match checks.hit(*frame.expect("a page of the machine's")) {
-            Hit::Late => {}
-            Hit::Lost => panic!("the server's host lost the machine check: run it again"),
-            Hit::Taken(_) => break,
+    let mut given_up = 0;
+    // A check that the server's host loses proves nothing: another machine.
+    let mut tried = 'machines: loop {
+        let mut tried = Try::boot().await;
+        tried.vmm.stays();
+        let mut asking = tried.works(None).await;
+        asking.sound(None, &tried.vmm.console);
+        let frames = tried.vmm.frames();
+        loop {
+            assert!(
+                started.elapsed() < common::PATIENCE * 10,
+                "no machine check is ever taken, {given_up} lost by the server's host"
+            );
+            // The kernel lies there, and its pages are no other's.
+            let now = frames.now();
+            let frame = now[0x1000..].iter().find(|frame| {
+                **frame != 0 && now.iter().filter(|other| other == frame).count() == 1
+            });
+            match checks.hit(*frame.expect("a page of the machine's")) {
+                Hit::Late => {}
+                Hit::Lost => break,
+                Hit::Taken(_) => break 'machines tried,
+            }
         }
-    }
+        given_up += 1;
+        tried.end().await;
+    };
     let ended = tried
         .vmm
         .exited(common::PATIENCE)
