@@ -1,0 +1,21 @@
+through-vx: mch_21a0d3975f6ed1ddd694 runs, with 2G of memory
+$ vx machine heal mch_21a0d3975f6ed1ddd694
+The memory of the machine mch_21a0d3975f6ed1ddd694 is healed while it runs. vx machine get mch_21a0d3975f6ed1ddd694 says so when it cannot be.
+Memory healed: yes
+through-vx: a command in the machine was cut as it went back, and is asked again: error: the machine's worker, or init in the machine, does not answer
+through-vx: 1: 256 MiB of it destroyed at once, 7247 pages to make again: it runs on, and its memory is right
+through-vx: 2: 256 MiB of it destroyed at once, 0 pages to make again: it runs on, and its memory is right
+through-vx: a command in the machine was cut as it went back, and is asked again: error: the machine's worker, or init in the machine, does not answer
+through-vx: 3: 256 MiB of it destroyed at once, 13312 pages to make again: it runs on, and its memory is right
+through-vx: a command in the machine was cut as it went back, and is asked again: error: the machine's worker, or init in the machine, does not answer
+through-vx: 4: 256 MiB of it destroyed at once, 13312 pages to make again: it runs on, and its memory is right
+through-vx: a command in the machine was cut as it went back, and is asked again: error: the machine's worker, or init in the machine, does not answer
+through-vx: 5: 256 MiB of it destroyed at once, 13199 pages to make again: it runs on, and its memory is right
+through-vx: captured, and healed again after
+through-vx: paused and resumed, and healed again after
+The memory of the machine mch_21a0d3975f6ed1ddd694 is healed no longer.
+2027-01-02T01:30:57.474863Z  WARN virtax_worker::work::healed: memory of this server was lost under the machine, and it is healed: the kernel's log names the frames id=mch_21a0d3975f6ed1ddd694 rebuilt=7247 went_back=1 rebuilt_in_all=7247 went_back_in_all=1
+2027-01-02T01:31:02.474888Z  WARN virtax_worker::work::healed: memory of this server was lost under the machine, and it is healed: the kernel's log names the frames id=mch_21a0d3975f6ed1ddd694 rebuilt=13312 went_back=1 rebuilt_in_all=20559 went_back_in_all=2
+2027-01-02T01:31:07.330353Z  WARN virtax.machine.capture{otel.name="virtax.machine.capture" virtax.machine.id=mch_21a0d3975f6ed1ddd694 virtax.point.id=pnt_0a175222ca0f4c9f6403 virtax.raft.position=494}: virtax_worker::work::healed: memory of this server was lost under the machine, and it is healed: the kernel's log names the frames id=mch_21a0d3975f6ed1ddd694 rebuilt=26511 went_back=2 rebuilt_in_all=47070 went_back_in_all=4
+through-vx: passed: 5 times an eighth of its memory, 47070 pages in all; 4 commands cut and asked again
+EXIT 0

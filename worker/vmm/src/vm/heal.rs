@@ -542,9 +542,7 @@ impl Shared {
     fn change<T>(&self, change: impl FnOnce(&mut Turn) -> T) -> T {
         let changed = change(&mut lock(&self.turn));
         self.changed.notify_all();
-        if let Err(error) = self.wake.write(1) {
-            tracing::error!(%error, "cannot wake the thread of the machine's steps");
-        }
+        self.look();
         changed
     }
 
@@ -643,6 +641,13 @@ impl Shared {
         // SAFETY: the event owns the descriptor, and is borrowed as long as
         // what this answers.
         unsafe { BorrowedFd::borrow_raw(self.wake.as_raw_fd()) }
+    }
+
+    /// Has the thread of the steps look for what is lost.
+    fn look(&self) {
+        if let Err(error) = self.wake.write(1) {
+            tracing::error!(%error, "cannot wake the thread of the machine's steps");
+        }
     }
 
     fn done(&self) {
@@ -765,6 +770,8 @@ fn serve<P: Parts>(steps: &mut Steps<P>, shared: &Shared) {
             parked = vcpu::Paused::Whole;
             due = Instant::now() + shared.interval;
             shared.went_back();
+            // Going back came before what else was lost is made again.
+            shared.look();
         }
         shared.done();
     }

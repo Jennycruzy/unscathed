@@ -97,6 +97,14 @@ bool virtax_watch_missed(struct frame_watch *watch)
 	return missed;
 }
 
+/* Every page is to be looked at again: who was looking gave up. */
+void virtax_watch_miss(struct frame_watch *watch)
+{
+	spin_lock(&virtax_watching);
+	watch->missed = true;
+	spin_unlock(&virtax_watching);
+}
+
 /* Has every memory that heals look at the frame. Takes none of the module's locks but the watches' own. */
 void virtax_frame_lost(u64 frame)
 {

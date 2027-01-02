@@ -73,18 +73,34 @@ machine=$("$vx" --json machine create "$disk" --name through-vx --cpus 2 --memor
 "$vx" machine wait "$machine" running >/dev/null 2>&1
 say "$machine runs, with $memory of memory"
 
+# Its memory is filled before, so that whatever is destroyed held something: a
+# third with what can be told to be right, by a sum, and what is left with what
+# its kernel keeps of a file.
+pages=$(($(numfmt --from=iec "$memory") / 4096))
+inside "dd if=/dev/urandom of=/dev/shm/held bs=1M count=$((pages / 256 / 3)) 2>/dev/null"
+sum() { inside 'md5sum /dev/shm/held' | cut -d' ' -f1; }
+inside "dd if=/dev/zero of=/filled bs=1M count=$((pages / 256 * 2 / 3)) 2>/dev/null"
+first=$(sum)
+# How far the machine has counted: its file is empty while it is written anew.
+counted() { inside 'n=; while [ -z "$n" ]; do n=$(cat /dev/shm/count); done; echo $n'; }
+
 echo "\$ vx machine heal $machine"
 "$vx" machine heal "$machine"
 healed 1
 "$vx" machine get "$machine" | grep 'healed'
 
-# A third of its memory holds what can be told to be right, by a sum.
-pages=$(($(numfmt --from=iec "$memory") / 4096))
-inside "dd if=/dev/urandom of=/dev/shm/held bs=1M count=$((pages / 256 / 3)) 2>/dev/null"
-sum() { inside 'md5sum /dev/shm/held' | cut -d' ' -f1; }
-first=$(sum)
-# How far the machine has counted: its file is empty while it is written anew.
-counted() { inside 'n=; while [ -z "$n" ]; do n=$(cat /dev/shm/count); done; echo $n'; }
+# Waits until all that was lost is made again, as the worker's log says, which
+# looks every five seconds. Until then two pages of one group could be lost, one
+# by the loss before and one by the next, and that stops a machine.
+rebuilt() {
+    local all
+    for _ in $(seq 120); do
+        all=$(told | sed -n 's/.*rebuilt_in_all=\([0-9]*\).*/\1/p' | tail -n 1)
+        [ "${all:-0}" -lt "$lost" ] || return 0
+        sleep 0.5
+    done
+    return 1
+}
 
 # The name the host module has its memory by.
 own=virtax-$machine
@@ -99,6 +115,7 @@ for round in $(seq "$times"); do
     now=$(sum)
     [ "$now" = "$first" ] || { say "round $round: what its memory holds has changed"; exit 1; }
     [ "$(counted)" -gt "$count" ] || { say "round $round: what it runs stands still"; exit 1; }
+    rebuilt || { say "round $round: not all of it is made again within a minute"; exit 1; }
     say "$round: $((eighth / 256)) MiB of it destroyed at once, $safe pages to make again: it runs on, and its memory is right"
 done
 

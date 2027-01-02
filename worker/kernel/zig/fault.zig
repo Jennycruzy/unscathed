@@ -158,6 +158,17 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
     }
     while (true) {
         if (settled(region, index, bucket, fault, current)) |instead| return instead;
+        // What the region has is of two steps until the memory has gone back:
+        // a processor that ran on would see a page as it was before it last
+        // wrote it. It is stopped here instead, as by memory the hardware says
+        // is lost, and runs again once the machine is at its safe step.
+        // Anything else that reads the memory goes on: what it makes of it is
+        // forgotten with the step, and who takes the memory back waits for it.
+        if (Heal.mustGoBack(region) and kernel.fault.ofProcessor()) {
+            region.zap(index, 1);
+            kernel.lock.releaseBucket(region.table, bucket);
+            return Layer.errno(error.Lost);
+        }
         const brought = bringing(region, index);
         if (served(region, index, fault, write, current)) |answer| {
             if (brought) around(memory, region, offset, index, fault);

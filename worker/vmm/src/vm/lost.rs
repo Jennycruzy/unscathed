@@ -193,7 +193,7 @@ extern "C" fn bus_error(_: libc::c_int, said: *mut libc::siginfo_t, _: *mut libc
 /// thread was stopped: a page was found lost that it did not know of yet, by it
 /// or by another meanwhile, or none is left to be touched again. A thread
 /// stopped twice for the same is told no, so that it never goes round for
-/// ever. `said` is the signal's, none where KVM's run of a processor failed.
+/// ever, unless the machine is to go back, which it is held for. `said` is the signal's, none where KVM's run of a processor failed.
 ///
 /// The machine is said to be held if it is not to run on.
 pub fn dealt_with(said: Option<&libc::siginfo_t>) -> bool {
@@ -212,9 +212,11 @@ pub fn dealt_with(said: Option<&libc::siginfo_t>) -> bool {
     let new = KNOWN.replace(healed.found) != healed.found;
     match healed.answer {
         HealAnswer::Done | HealAnswer::CalledOff => new,
+        // Held until it has gone back, and only then does a processor touch
+        // the memory again: every touch of one is answered so until then.
         HealAnswer::Back => {
             hold();
-            new
+            true
         }
         HealAnswer::Stopped => {
             hold();

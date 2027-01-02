@@ -49,6 +49,19 @@ u32 virtax_fault_nopage(void)
 }
 
 /*
+ * Whether this thread is running a processor of a machine's: KVM alone asks to
+ * be told of a thread's preemption, and only for as long as it runs one.
+ */
+bool virtax_fault_of_processor(void)
+{
+#ifdef CONFIG_PREEMPT_NOTIFIERS
+	return !hlist_empty(&current->preempt_notifiers);
+#else
+	return false;
+#endif
+}
+
+/*
  * Every PTE of a region's mapping is made by served() itself, under the
  * page's bucket lock, with vmf_insert_page_mkwrite: a writable one only right
  * after markWritten, so that `written` and freeze, which take and protect

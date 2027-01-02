@@ -285,18 +285,26 @@ pub fn healNow(memory: *Memory, call: *abi.Heal) c_int {
 
 const Finding = Layer.Error || error{Interrupted};
 
+/// Ends as soon as the memory must go back: that comes first, since the machine
+/// is held until it has. What is not healed by then is kept for the next call.
 fn findAndHeal(memory: *Memory, call: *abi.Heal) Finding!void {
     var told = false;
-    while (nextTold(memory)) |frame| {
+    while (!mustGoBack(memory)) {
+        const frame = nextTold(memory) orelse break;
         told = true;
         try healFrame(memory, frame, call);
-    }
+    } else return;
     if (told and !missed(memory)) return;
     const from = kernel.watch.now();
     try walk(memory, call);
     memory.holdHeal();
     defer memory.releaseHeal();
+    if (Heal.standing(memory) == .back) return kernel.watch.miss(memory.together.watch.?);
     memory.together.walk_us_last = kernel.watch.now() - from;
+}
+
+fn mustGoBack(memory: *const Memory) bool {
+    return @atomicLoad(bool, &memory.together.must_back, .acquire);
 }
 
 /// The next frame said to be lost, once parity is built: before, there is
@@ -464,8 +472,8 @@ fn walkSome(memory: *Memory, region: *Region, at: u64, lost: *u64, call: *abi.He
     memory.holdHeal();
     defer memory.releaseHeal();
     switch (Heal.standing(memory)) {
-        .off, .building, .stopped => return .ended,
-        .built, .on, .back => {},
+        .off, .building, .back, .stopped => return .ended,
+        .built, .on => {},
     }
     const heal = Heal.of(region).?;
     if (kernel.heal.bad(kernel.page.zero())) {

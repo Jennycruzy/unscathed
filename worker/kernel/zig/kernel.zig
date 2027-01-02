@@ -223,6 +223,7 @@ pub const watch = struct {
     extern fn virtax_watch_signal(which: *Watch) void;
     extern fn virtax_watch_next(which: *Watch, frame: *u64) bool;
     extern fn virtax_watch_missed(which: *Watch) bool;
+    extern fn virtax_watch_miss(which: *Watch) void;
     extern fn virtax_frame_lost(frame: u64) void;
     extern fn virtax_frame_page(frame: u64) ?*Page;
     extern fn virtax_now_us() u64;
@@ -236,6 +237,8 @@ pub const watch = struct {
     /// Whether some were said to be that there was no room for, since last
     /// asked.
     pub const missed = virtax_watch_missed;
+    /// Has `missed` say so the next time.
+    pub const miss = virtax_watch_miss;
     /// Says to every memory that heals that the frame is lost.
     pub const frameLost = virtax_frame_lost;
     /// The page of a frame, or null where there is no memory.
@@ -299,6 +302,7 @@ pub const fault = struct {
     extern fn virtax_fault_release(fault: *VmFault) void;
     extern fn virtax_fault_retry() u32;
     extern fn virtax_fault_nopage() u32;
+    extern fn virtax_fault_of_processor() bool;
     pub const Waiting = enum(u32) { in_place = 0, after_release = 1, not_at_all = 2 };
     pub fn waiting(of: *VmFault) Waiting {
         return @fromBackingInt(@intCast(virtax_fault_waiting(of)));
@@ -306,6 +310,8 @@ pub const fault = struct {
     pub const release = virtax_fault_release;
     pub const retry = virtax_fault_retry;
     pub const nopage = virtax_fault_nopage;
+    /// Whether the thread is running a processor of a machine's.
+    pub const ofProcessor = virtax_fault_of_processor;
 };
 
 /// The module's test hooks (VIRTAX_MODULE_TEST_HOOKS): each answers as a
