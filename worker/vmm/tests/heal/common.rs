@@ -1189,7 +1189,9 @@ impl Heard {
             self.missing
                 .extend((self.number + 1..number).map(|number| (number, since)));
         }
-        if !overtaken && now <= self.now {
+        // Two readings of a clock that never goes back may be the same, of two
+        // processors more so: each datagram's number tells it from the others.
+        if !overtaken && now < self.now {
             self.wrong
                 .push(format!("number {number}, sent at {now} after {}", self.now));
         }
