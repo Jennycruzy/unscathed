@@ -66,6 +66,10 @@ pub enum Machine {
     Plug(Plug),
     #[command(about = "Take a disk or a net away from a machine; the disk stays")]
     Unplug(Unplug),
+    #[command(
+        about = "Heal a machine's memory while it runs: it runs on when its worker loses some of it"
+    )]
+    Heal(Heal),
     #[command(about = "Say what a machine may send to the outside through one of its nets")]
     Egress(Egress),
     #[command(
@@ -125,6 +129,7 @@ impl Machine {
             Self::Resize(command) => command.run(cx).await,
             Self::Plug(command) => command.run(cx).await,
             Self::Unplug(command) => command.run(cx).await,
+            Self::Heal(command) => command.run(cx).await,
             Self::Egress(command) => command.run(cx).await,
             Self::Names(command) => command.run(cx).await,
             Self::Console(id) => console(id, cx).await,
@@ -389,6 +394,10 @@ pub fn machine_item(machine: &Placed) -> View {
                     })
                     .unwrap_or_default()
                     .into(),
+            ),
+            (
+                "Memory healed",
+                healed(machine).then(|| String::from("yes")).into(),
             ),
             ("Labels", shown::labelled(&machine.labels).into()),
             ("Tags", machine.tags.clone().into()),
@@ -717,8 +726,22 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let update = cx.client().await?.machine(self.machine).update();
-        let machine = redescribed!(update, &self.redescribe).await?;
+        let handle = cx.client().await?.machine(self.machine);
+        let relabels = self.redescribe.no_labels || !self.redescribe.describe.label.is_empty();
+        let healed = relabels && healed(&handle.get().await?);
+        let mut update = redescribed!(handle.update(), &self.redescribe);
+        // Labels given replace those it had, and healing is not one of them.
+        if healed
+            && !self
+                .redescribe
+                .describe
+                .label
+                .iter()
+                .any(|(key, _)| key == virtax::HEAL_LABEL)
+        {
+            update = update.label(virtax::HEAL_LABEL, virtax_machine::HEALED);
+        }
+        let machine = update.await?;
         placed_answer(cx, &machine, machine_item(&machine))
     }
 }
@@ -1129,6 +1152,40 @@ impl Unplug {
             .unplug(&self.name)
             .await?;
         placed_answer(cx, &machine, has_devices(&machine))
+    }
+}
+
+#[derive(Args)]
+pub struct Heal {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(long, help = "heal it no longer")]
+    pub off: bool,
+}
+
+/// Whether the machine is to be healed.
+fn healed(machine: &virtax::Machine) -> bool {
+    machine
+        .labels
+        .get(virtax::HEAL_LABEL)
+        .is_some_and(|said| said == virtax_machine::HEALED)
+}
+
+impl Heal {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let handle = cx.client().await?.machine(self.machine);
+        let machine = handle.heal(!self.off).await?;
+        let view = View::Text(match self.off {
+            true => format!(
+                "The memory of the machine {} is healed no longer.",
+                machine.id
+            ),
+            false => format!(
+                "The memory of the machine {} is healed while it runs. vx machine get {} says so when it cannot be.",
+                machine.id, machine.id
+            ),
+        });
+        placed_answer(cx, &machine, view)
     }
 }
 

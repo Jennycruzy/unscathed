@@ -274,6 +274,9 @@ pub struct Machine {
     /// gic-v3 for an x86-64 machine, whose vmm takes no other.
     #[serde(default)]
     pub interrupt_controller: InterruptController,
+    /// Whether its memory is healed while it runs (`work::healed`).
+    #[serde(default)]
+    pub healed: bool,
 }
 
 /// An arm64 machine's interrupt controller, fixed for its life.
@@ -2445,6 +2448,7 @@ mod tests {
     fn machine(disks: Vec<Disk>) -> Machine {
         Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            healed: false,
             most: None,
             shape: Shape {
                 cpus: 1,

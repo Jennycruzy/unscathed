@@ -32,6 +32,8 @@ pub enum Source {
     Reset,
     /// A guest service of the machine cannot be started.
     GuestServices,
+    /// The machine is wanted healed and its vmm does not heal it.
+    Healing,
     /// A net or a disk cannot be given to the running machine or taken from it.
     Devices,
     /// A disk the state takes away is still in use inside the machine.

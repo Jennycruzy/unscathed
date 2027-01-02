@@ -911,6 +911,7 @@ fn the_group_lists_its_commands() {
         "resize",
         "plug",
         "unplug",
+        "heal",
         "egress",
         "names",
         "console",

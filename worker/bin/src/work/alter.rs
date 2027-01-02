@@ -168,7 +168,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.triggered.as_ref(),
             );
             let started = std::time::Instant::now();
-            let res = self.change(state, id, wanted).instrument(span).await;
+            let res = async {
+                self.not_healed(id).await?;
+                self.change(state, id, wanted).await
+            }
+            .instrument(span)
+            .await;
             crate::metered::operation(
                 crate::metered::Operation::Alter,
                 started,
@@ -973,6 +978,7 @@ mod moving_tests {
     fn a_machine_that_moves_is_not_resized_until_its_move_is_over() {
         let mut machine = Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            healed: false,
             most: None,
             shape: crate::state::Shape {
                 cpus: 2,

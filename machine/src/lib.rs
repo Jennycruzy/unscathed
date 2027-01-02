@@ -9,6 +9,19 @@ pub mod refused {
     include!(concat!(env!("OUT_DIR"), "/virtax.rs"));
 }
 
+/// The label of a machine whose memory is healed while it runs: `on`, and
+/// anything else is off. A label, so that it goes where the machine goes and
+/// every cluster keeps it, whatever rules its nodes agreed to.
+pub const HEAL_LABEL: &str = "virtax.heal";
+
+/// What [`HEAL_LABEL`] says for a healed machine.
+pub const HEALED: &str = "on";
+
+/// Whether a machine of these labels is to be healed.
+pub fn is_healed(labels: &std::collections::HashMap<String, String>) -> bool {
+    labels.get(HEAL_LABEL).is_some_and(|said| said == HEALED)
+}
+
 /// The most rules a net may have, counted as [`rules_counted`] counts them.
 pub const MOST_RULES: usize = 32;
 

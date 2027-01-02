@@ -802,6 +802,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
         machine,
         Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            healed: false,
             most: None,
             shape: Shape {
                 cpus: 1,
@@ -872,6 +873,7 @@ fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
     assert_ne!(one, other, "the bytes differ");
     let machine = |begin: Vec<u8>| Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
+        healed: false,
         most: None,
         shape: Shape {
             cpus: 1,

@@ -16,7 +16,11 @@ fn did_of(processes: &FakeProcesses, id: &str) -> Vec<Did> {
         .unwrap_or_default()
 }
 
-async fn until_did(processes: &FakeProcesses, id: &str, done: impl Fn(&[Did]) -> bool) -> Vec<Did> {
+pub(super) async fn until_did(
+    processes: &FakeProcesses,
+    id: &str,
+    done: impl Fn(&[Did]) -> bool,
+) -> Vec<Did> {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let did = did_of(processes, id);
@@ -60,12 +64,12 @@ fn begin_mounting(machine: &str, blocks: &[&str]) -> Vec<u8> {
     begin.encode_to_vec()
 }
 
-struct Trial {
+pub(super) struct Trial {
     directory: tempfile::TempDir,
-    local: Arc<Local>,
+    pub(super) local: Arc<Local>,
     stop: CancellationToken,
     here: Arc<Mutex<Here>>,
-    processes: Arc<FakeProcesses>,
+    pub(super) processes: Arc<FakeProcesses>,
     serving: tokio::task::JoinHandle<Result<(), virtax_program::Error>>,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -75,7 +79,7 @@ fn change_machine(local: &Local, change: &dyn Fn(&mut Machine)) {
 }
 
 /// Changes machine `name` in the state, as the cluster does.
-fn change_named(local: &Local, name: &str, change: &dyn Fn(&mut Machine)) {
+pub(super) fn change_named(local: &Local, name: &str, change: &dyn Fn(&mut Machine)) {
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
@@ -86,7 +90,7 @@ fn change_named(local: &Local, name: &str, change: &dyn Fn(&mut Machine)) {
 }
 
 impl Trial {
-    async fn end(self) {
+    pub(super) async fn end(self) {
         self.stop.cancel();
         self.working.await.unwrap().unwrap();
         let _ = self.serving.await;
@@ -100,7 +104,7 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
 /// A worker running machine `name` on the fake storage server: a name of
 /// its own for each test, since what holds a machine back is one map for
 /// the whole process, by machine.
-async fn running_named(name: &str, most: Option<crate::state::Most>) -> Trial {
+pub(super) async fn running_named(name: &str, most: Option<crate::state::Most>) -> Trial {
     let trial = started_named(name, most).await;
     want(&trial.local, phase_of(name, Phase::Running)).await;
     trial
@@ -913,7 +917,7 @@ fn names_its_disks(trial: &Trial, point: &str) {
 }
 
 /// `point` of `name` asked.
-async fn captured(trial: &Trial, name: &str, point: &str) {
+pub(super) async fn captured(trial: &Trial, name: &str, point: &str) {
     want(
         &trial.local,
         Want::Capture {
@@ -925,7 +929,7 @@ async fn captured(trial: &Trial, name: &str, point: &str) {
 }
 
 /// `name` given the block data in the record.
-fn data_plugged(trial: &Trial, name: &str) {
+pub(super) fn data_plugged(trial: &Trial, name: &str) {
     change_named(&trial.local, name, &|m| {
         m.disks.push(Disk {
             name: "data".into(),
@@ -1065,7 +1069,7 @@ async fn a_capture_whose_machine_has_a_disk_its_point_does_not_name_waits_and_sa
 }
 
 /// Waits until `name` is in `phase` and wanted `wanted`.
-async fn settled_in(trial: &Trial, name: &str, phase: Phase, wanted: Phase) {
+pub(super) async fn settled_in(trial: &Trial, name: &str, phase: Phase, wanted: Phase) {
     tokio::time::timeout(Duration::from_secs(9), async {
         loop {
             let state = trial.local.state();
@@ -1081,7 +1085,7 @@ async fn settled_in(trial: &Trial, name: &str, phase: Phase, wanted: Phase) {
 }
 
 /// `name` wanted in `phase`.
-async fn wanted_in(trial: &Trial, name: &str, phase: Phase) {
+pub(super) async fn wanted_in(trial: &Trial, name: &str, phase: Phase) {
     want(
         &trial.local,
         Want::Want {

@@ -91,6 +91,7 @@ impl Alone {
                     id.clone(),
                     Machine {
                         interrupt_controller: crate::state::InterruptController::GicV3,
+                        healed: false,
                         most: None,
                         shape: Shape {
                             cpus: 1,

@@ -176,9 +176,12 @@ async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
     let shape = Shape::default();
     let mut tried = Try::shaped(shape).await;
     tells_the_address(&tried).await;
-    // Most of the memory holds something the machine can tell is right.
-    let filled = "mkdir -p /filled && mount -t tmpfs none /filled && dd if=/dev/urandom of=/filled/it bs=1M count=100 2>/dev/null";
-    tried.vmm.console.runs(filled).await;
+    // Much of the memory holds something the machine can tell is right.
+    let most = (common::memory() >> 20) * 2 / 5;
+    let filled = format!(
+        "mkdir -p /filled && mount -t tmpfs -o size={most}m none /filled && dd if=/dev/urandom of=/filled/it bs=1M count={most} 2>/dev/null"
+    );
+    tried.vmm.console.runs(&filled).await;
     let sum = async |tried: &Try| {
         let said = tried.vmm.console.runs("md5sum /filled/it").await;
         said.split_whitespace()
@@ -197,7 +200,7 @@ async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
     for round in 1..=rounds {
         seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(round);
         let before = tried.vmm.healing().await;
-        let at = (seed >> 20) % (common::MEMORY / 4096 - pages);
+        let at = (seed >> 20) % (common::memory() / 4096 - pages);
         tried.loses_stretch(at, pages);
         let began = Instant::now();
         let safe: u64 = std::fs::read_to_string(hook("heal_hit_stretch"))
@@ -226,7 +229,7 @@ async fn an_eighth_of_the_memory_lost_at_once_is_made_again() {
     println!(
         "\nvirtax-try: {rounds} times {} MiB of {} MiB lost at once, {lost} pages made again, the machine went back {} times, {} frames heard, its longest sleep of 1 ms {} us: {healing:?}",
         (pages * 4096) >> 20,
-        common::MEMORY >> 20,
+        common::memory() >> 20,
         healing.stepped_back,
         numbered.number(),
         told.late / 1000,
@@ -336,7 +339,7 @@ async fn a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer() {
             .wrapping_mul(0x5851_f42d_4c95_7f2d)
             .wrapping_add(rounds);
         let before = tried.vmm.healing().await.rebuilt;
-        tried.loses_stretch((seed >> 20) % (common::MEMORY / 4096 - pages), pages);
+        tried.loses_stretch((seed >> 20) % (common::memory() / 4096 - pages), pages);
         rounds += 1;
         let safe: u64 = std::fs::read_to_string(hook("heal_hit_stretch"))
             .expect("how many were lost")
@@ -368,7 +371,7 @@ async fn a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer() {
     println!(
         "\nvirtax-try: a database lost {} MiB of {} MiB at once {rounds} times in {:.0} s and {clients} connections held for {clients_took:.0} s: {answered} transfers answered, {} in its books, sums {} {} {} {}; transfers a second {plain:.0} unhealed, {healed:.0} healed, {lossy:.0} healed with the losses; {healing:?}",
         (pages * 4096) >> 20,
-        common::MEMORY >> 20,
+        common::memory() >> 20,
         last.as_secs_f64(),
         books[0],
         books[1],
@@ -1297,7 +1300,7 @@ async fn a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason() {
     // before the page needs it. Page i of a region of n is in group i modulo
     // n / 8 (heal/docs/healing.md).
     let page = 4096;
-    let group = page % (common::MEMORY / 4096 / 8);
+    let group = page % (common::memory() / 4096 / 8);
     tried.destroys("heal_change", "parity", group);
     tried.destroys("heal_hit", "safe", page);
     let why = tried.vmm.ended().await;

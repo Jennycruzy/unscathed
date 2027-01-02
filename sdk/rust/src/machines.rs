@@ -421,6 +421,23 @@ impl MachineHandle {
         }
     }
 
+    /// Has the machine's memory healed while it runs, or not: what is lost of its worker's memory is made again,
+    /// or the machine goes back a fraction of a second, and it runs on. Its worker turns it on, and says on the
+    /// machine, as what it waits for, when it cannot. The machine keeps it wherever it goes, as its label
+    /// [`HEAL_LABEL`](crate::HEAL_LABEL); [`UpdateMachine::labels`] without that label ends it.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine) when there is none of this id.
+    pub async fn heal(&self, on: bool) -> Result<Machine, Error> {
+        let mut labels = self.get().await?.labels;
+        match on {
+            true => labels.insert(crate::HEAL_LABEL.into(), virtax_machine::HEALED.into()),
+            false => labels.remove(crate::HEAL_LABEL),
+        };
+        self.update().labels(labels).await
+    }
+
     /// Removes a stopped or a hibernated machine: [`RemoveMachine`]. Its disks stay, the boot disk too, and the
     /// answer names them, unless [`RemoveMachine::disks`] removes them after it.
     pub fn remove(&self) -> RemoveMachine {

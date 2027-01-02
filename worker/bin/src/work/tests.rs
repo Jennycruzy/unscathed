@@ -478,6 +478,7 @@ mod forgotten;
 mod giving_up;
 mod gone;
 mod handover;
+mod healed;
 mod held;
 mod hibernation;
 mod idle_disks;
@@ -1050,8 +1051,21 @@ impl Memory for FakeMemory {
     }
 }
 
+impl Held {
+    /// What a vmm refuses while it heals its machine.
+    fn not_while_healed(&self) -> Result<(), Status> {
+        match self.healed {
+            true => Err(Status::failed_precondition(
+                "the machine's memory is being healed: turn healing off first",
+            )),
+            false => Ok(()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Held {
+    healed: bool,
     holding: Option<(machine::Machine, i32)>,
     /// The memory the machine's guest keeps however little is asked, as a
     /// guest that holds what it would give up: a resize to less answers with
@@ -1109,6 +1123,7 @@ enum Did {
     Saved(Vec<String>),
     /// The machine let the device go late, its unplug answered NotGivenUp.
     LetGoLate(String),
+    Healed(bool),
     Resized {
         cpus: u32,
         memory: u64,
@@ -1387,6 +1402,45 @@ impl FakeVmm {
 
 #[tonic::async_trait]
 impl Vmm for FakeVmm {
+    async fn heal(
+        &self,
+        request: Request<vmm::HealRequest>,
+    ) -> Result<Response<vmm::HealAnswer>, Status> {
+        let on = request.into_inner().on;
+        let mut held = self.0.lock().unwrap();
+        let (machine, phase) = held
+            .holding
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+        if *phase != i32::from(machine::Phase::Running) {
+            return Err(Status::failed_precondition("the machine does not run"));
+        }
+        if on && machine.id.contains("cannot-heal") {
+            return Err(Status::failed_precondition("this host cannot heal memory"));
+        }
+        if held.healed == on {
+            return Err(Status::failed_precondition("it is so already"));
+        }
+        held.healed = on;
+        held.did.push(Did::Healed(on));
+        Ok(Response::new(vmm::HealAnswer {}))
+    }
+
+    async fn healing(
+        &self,
+        _: Request<vmm::HealingRequest>,
+    ) -> Result<Response<vmm::HealingAnswer>, Status> {
+        use vmm::healing_answer::State;
+        let state = match self.0.lock().unwrap().healed {
+            true => State::On,
+            false => State::Off,
+        };
+        Ok(Response::new(vmm::HealingAnswer {
+            state: state.into(),
+            ..vmm::HealingAnswer::default()
+        }))
+    }
+
     async fn throttle(
         &self,
         request: Request<vmm::ThrottleRequest>,
@@ -1836,6 +1890,7 @@ impl Vmm for FakeVmm {
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            held.not_while_healed()?;
             held.saves += 1;
             let devices = held.holding.as_ref().map(|(machine, _)| {
                 machine
@@ -1905,6 +1960,7 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            held.not_while_healed()?;
             let refuses = held.refuses_plugs;
             let (machine, phase) = held
                 .holding
@@ -1976,6 +2032,7 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            held.not_while_healed()?;
             let refuses = held.refuses_plugs;
             let lets_go_late = held.lets_go_late;
             let (machine, phase) = held
@@ -4625,6 +4682,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                 "n".into(),
                 Machine {
                     interrupt_controller: crate::state::InterruptController::GicV3,
+                    healed: false,
                     most: None,
                     shape: Shape {
                         nets: eth0("10.64.0.4"),
@@ -4877,6 +4935,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
     let mut state = State::new(64 * MIB, Vec::new());
     let machine = |on: Option<&str>, wanted: Phase| Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
+        healed: false,
         most: None,
         shape: Shape {
             cpus: 1,
@@ -8189,6 +8248,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
     };
     let machine = Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
+        healed: false,
         most: None,
         shape: Shape {
             cpus: 1,
@@ -9138,6 +9198,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
         "m".into(),
         Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            healed: false,
             most: None,
             shape: Shape {
                 cpus: 1,

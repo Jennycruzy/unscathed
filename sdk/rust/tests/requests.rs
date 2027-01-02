@@ -636,3 +636,28 @@ async fn an_egress_set_on_the_field_is_sent_as_it_is() {
         ]
     );
 }
+
+/// Healing is a label of the machine's, and the others stay as they were.
+#[tokio::test]
+async fn a_machine_is_healed_and_keeps_its_labels() {
+    let (fake, client) = Fake::start().await;
+    let mut kept = placed("mch_1", model::Phase::Running);
+    kept.labels = [("tier".to_owned(), "web".to_owned())].into();
+    fake.state.put(kept.clone());
+    client.machine("mch_1").heal(true).await.unwrap();
+    kept.labels
+        .insert("virtax.heal".to_owned(), "on".to_owned());
+    fake.state.put(kept.clone());
+    client.machine("mch_1").heal(false).await.unwrap();
+    let asked: Vec<_> = fake
+        .asked::<m::UpdateRequest>("Machine.Update")
+        .into_iter()
+        .map(|asked| {
+            let described = asked.described.unwrap();
+            assert_eq!((described.name, described.tags), (None, None));
+            described.labels.unwrap().labels
+        })
+        .collect();
+    let unhealed = [("tier".to_owned(), "web".to_owned())].into();
+    assert_eq!(asked, [kept.labels, unhealed]);
+}

@@ -109,6 +109,7 @@ pub use units::Bytes;
 pub use usage_reports::{
     Because, NodeKind, NodeSize, ReportLicense, Reporting, UsageReport, UsageReports,
 };
+pub use virtax_machine::HEAL_LABEL;
 pub use wait::{Arrival, Arriving, Watch};
 pub use words::UnknownWord;
 pub use zones::{

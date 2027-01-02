@@ -799,6 +799,7 @@ struct Running {
     /// was made. A start or a wake whose resume has not gone through holds
     /// nothing of a run.
     outlived: bool,
+    healed: healed::Healed,
 }
 
 /// The asks of how an oci machine's command ended, made of its init while
@@ -2626,6 +2627,7 @@ fn found_running(
         after: After::default(),
         library_checked: Arc::default(),
         outlived: true,
+        healed: healed::Healed::default(),
         ends: None,
         told_begin: Arc::default(),
         replaced: Arc::default(),
@@ -10386,6 +10388,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
+                    self.not_healed(id).await?;
                     self.order(id, Steer::Pause).await?;
                     self.report(id, Phase::Paused);
                     Ok::<_, anyhow::Error>(())
@@ -10470,7 +10473,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.report(id, phase);
                 }
                 if wanted.phase == phase {
-                    self.keep_short(state, id).await;
+                    self.keep_healed(id, wanted).await;
+                    // The layers of a healed machine are the module's own.
+                    if !self.is_healed() {
+                        self.keep_short(state, id).await;
+                    }
                 }
             }
         }
@@ -12190,6 +12197,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             after: After::default(),
             library_checked: Arc::default(),
             outlived: false,
+            healed: healed::Healed::not(),
             ends: None,
             told_begin: Arc::default(),
             replaced: Arc::default(),
@@ -12330,6 +12338,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 after: After::default(),
                 library_checked: Arc::default(),
                 outlived: false,
+                healed: healed::Healed::not(),
                 ends: None,
                 told_begin: Arc::default(),
                 replaced: Arc::default(),
@@ -12418,6 +12427,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(why) = waits_for_room(id) {
             return Err(anyhow::Error::new(WaitsForRoom(why)));
         }
+        self.not_healed(id).await?;
         // The disks this hold takes: a capture's, those its point names as
         // its vmm holds them, so that a disk plugged since the ask is not in
         // it and one gone since is missing from its word; the machine's, as
@@ -13452,6 +13462,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
         {
             tracing::info!(%id, %to, within_ms = REPORTS_SETTLING.as_millis(), "this worker's reports before the move are not all agreed in time: the move goes on from the position it has");
+        }
+        // Off for all of the move: the rounds read the memory as it stands.
+        // On again where it lands, or here if it stays.
+        if let Err(error) = self.not_healed(id).await {
+            let why = format!("the machine's healing cannot be turned off for the move: {error:#}");
+            tracing::warn!(%id, %to, "the move is called off: {why}");
+            self.stay(id, wanted, to, &why, None).await;
+            return Ok(());
         }
         let seen_at = self.parts.cluster.position();
         self.progress(id, to, crate::progress::Step::Preparing);
@@ -15506,6 +15524,7 @@ mod disks;
 pub(crate) mod durable;
 mod forgotten;
 mod guard;
+mod healed;
 mod laying;
 mod left_over;
 mod module_calls;

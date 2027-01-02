@@ -27,7 +27,12 @@ use virtax_vmm::vmm_client::VmmClient;
 use virtax_vmm::*;
 
 pub const PATIENCE: Duration = Duration::from_secs(60);
-pub const MEMORY: u64 = 256 << 20;
+/// A machine's memory: 256 MiB, or as many MiB as VIRTAX_TRY_GUEST_MEMORY says.
+pub fn memory() -> u64 {
+    std::env::var("VIRTAX_TRY_GUEST_MEMORY").map_or(256, |said| {
+        said.parse().expect("VIRTAX_TRY_GUEST_MEMORY is in MiB")
+    }) << 20
+}
 /// The machine's address, and the host's on its tap.
 pub const ADDRESS: &str = "10.99.0.2";
 pub const HOST: &str = "10.99.0.1";
@@ -451,7 +456,7 @@ impl Vmm {
             .find_map(|line| {
                 let (from, to) = line.split_whitespace().next()?.split_once('-')?;
                 let from = u64::from_str_radix(from, 16).ok()?;
-                (u64::from_str_radix(to, 16).ok()? - from == MEMORY).then_some(from / 4096)
+                (u64::from_str_radix(to, 16).ok()? - from == memory()).then_some(from / 4096)
             })
             .unwrap_or_else(|| panic!("the machine's memory is not one mapping:\n{maps}"));
         let pages = std::fs::File::open(format!("/proc/{id}/pagemap")).expect("the vmm's pages");
@@ -629,7 +634,7 @@ impl Try {
         let name = format!("virtax-heal-{}", std::process::id());
         let own = MemoryLayerName::try_from(format!("{name}-own")).expect("a layer's name");
         let region = control
-            .create(virtax_machine::Bytes(MEMORY), &[], &own)
+            .create(virtax_machine::Bytes(memory()), &[], &own)
             .expect("the module answers")
             .expect("a region is made");
         let memory = MemoryName::try_from(name).expect("a memory's name");
@@ -687,7 +692,7 @@ impl Try {
     /// Has the module destroy the bytes of a page that is in `place`, the first
     /// there from `index` on, and answers which.
     pub fn hit(&self, place: &str, index: u64) -> u64 {
-        self.hits(place, index..MEMORY / 4096)
+        self.hits(place, index..memory() / 4096)
             .unwrap_or_else(|| panic!("no {place} page from {index} on"))
     }
 
@@ -698,7 +703,7 @@ impl Try {
     /// the step is made safe with, and is made again from it without a step
     /// back.
     pub fn hit_last(&self, place: &str) -> u64 {
-        self.hits(place, (0..MEMORY / 4096).rev())
+        self.hits(place, (0..memory() / 4096).rev())
             .unwrap_or_else(|| panic!("no {place} page"))
     }
 
@@ -728,7 +733,7 @@ impl Try {
     pub async fn hits_what_is_written(&self, index: u64) -> u64 {
         let started = Instant::now();
         loop {
-            let end = MEMORY / 4096;
+            let end = memory() / 4096;
             if let Some(page) = self
                 .hits("own", index..end)
                 .or_else(|| self.hits("own", 0..index))
@@ -856,10 +861,10 @@ impl Vmm {
                 machine: Some(machine::Machine {
                     id: "virtax-heal".into(),
                     cpus,
-                    memory: MEMORY,
+                    memory: memory(),
                     most: Some(machine::Most {
                         cpus,
-                        memory: MEMORY,
+                        memory: memory(),
                     }),
                     blocks: disks
                         .iter()
@@ -1207,7 +1212,7 @@ impl Frames {
     /// The frame of each page as it is mapped now, 0 of one that is not.
     pub fn now(&self) -> Vec<u64> {
         use std::os::unix::fs::FileExt;
-        let mut entries = vec![0; MEMORY as usize / 4096 * 8];
+        let mut entries = vec![0; memory() as usize / 4096 * 8];
         self.pages
             .read_exact_at(&mut entries, self.first * 8)
             .expect("the vmm's pages are read");

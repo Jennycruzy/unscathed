@@ -3605,6 +3605,7 @@ fn machine_of(
             .map(memory_region)
             .collect(),
         interrupt_controller: interrupt_controller(placed),
+        healed: virtax_machine::is_healed(&placed.labels),
     };
     (machine, unfilled)
 }

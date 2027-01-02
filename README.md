@@ -14,7 +14,11 @@ A machine of four processors also went back 1,000 times out of 1,000 there, and 
 
 Picture a shop's checkout on a Friday evening, in one machine on one server. A memory chip under it fails in the middle of a payment. Linux answers the next touch of that memory with a bus error, the monitor ends, and the machine is gone with everything it held in memory. In Google's fleet, [1.3% of machines a year](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/) had a memory error the hardware could not correct (Schroeder, Pinheiro and Weber, SIGMETRICS 2009).
 
-With healing on, the same machine goes back a fraction of a second, takes the payment again and runs on. The operator reads in the counters which frame failed, and that frame is kept out of use. Healing is turned on per machine, while it runs, with one order to its monitor.
+With healing on, the same machine goes back a fraction of a second, takes the payment again and runs on. The operator reads in the counters which frame failed, and that frame is kept out of use. Healing is turned on per machine, while it runs, and stays with the machine wherever it goes:
+
+```sh
+vx machine heal web-1
+```
 
 ## Judges: start here
 
@@ -207,6 +211,7 @@ Each of these is a fact of the code that decided a part of the design.
 | A database under load loses an eighth of its memory again and again, and no transfer it answered | `a_database_under_load_loses_an_eighth_of_its_memory_and_no_transfer` | [real machines](worker/vmm/tests/heal.rs) |
 | In every order of events nothing of a step that was lost is seen outside | `in_every_order_of_events_nothing_of_a_step_that_was_lost_is_seen_outside` | [monitor](worker/vmm/src/vm/heal_orders_tests.rs) |
 | What a machine was sent since its safe step is given to it again, in order | `what_came_since_the_safe_step_is_given_again_in_its_order_and_nothing_else` | [monitor](worker/vmm/src/vm/virtio/net_again_tests.rs) |
+| A machine wanted healed is captured, paused, hibernated and given disks, and heals again after | `a_healed_machine_is_captured_and_heals_again` and those beside it | [worker](worker/bin/src/work/tests/healed.rs) |
 | What cannot be rebuilt stops the machine, with the reason | `a_page_and_its_parity_lost_at_once_stop_the_machine_with_the_reason` | [real machines](worker/vmm/tests/heal.rs) |
 | A lost frame is never given out again | `a_bad_frame_is_never_given_out_again` | [module](worker/kernel/tests/memory/heal/losses.rs) |
 | A step is safe in every region of a memory or in none | `a_step_of_two_regions_is_safe_in_both_or_in_neither` | [module](worker/kernel/tests/memory/heal/steps.rs) |
@@ -237,6 +242,7 @@ All of it: more than 28,000 lines on top of virtax `e03ca43`, none of them writt
 | Pending network frames | [`net_pending.rs`](worker/vmm/src/vm/virtio/net_pending.rs), [`net.rs`](worker/vmm/src/vm/virtio/net.rs) | The transmit queue served in the monitor while frames are kept |
 | What a machine was sent | [`net_again.rs`](worker/vmm/src/vm/virtio/net_again.rs) | A copy of what came since the safe step, given again to a machine that goes back |
 | Orders | [`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto), [`orders.rs`](worker/vmm/src/orders.rs) | `Heal` turns it on and off, `Healing` answers how it stands, with every counter |
+| `vx machine heal` | [`work/healed.rs`](worker/bin/src/work/healed.rs), [`cli/src/machine.rs`](cli/src/machine.rs), [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs) | The command and the SDK's call; the worker keeps the machine healed as it is wanted, off while it is saved, moved or changed and on again after ([vx.md](heal/docs/vx.md)) |
 | Tests | [`worker/kernel/tests/memory/heal`](worker/kernel/tests/memory/heal), [`tests/heal.rs`](worker/vmm/tests/heal.rs), [`tests/step_back.rs`](worker/vmm/tests/step_back.rs), and beside each part | 95 of the module's healing, 26 of real machines healed, 6 of machines set back, and unit tests of the monitor and the storage server |
 | Test rigs | [`worker/vmm/try/heal`](worker/vmm/try/heal), [`step-back-here`](worker/vmm/try/step-back-here), [`unbroken.c`](worker/vmm/try/unbroken.c), [`heal/run`](heal/run), [`heal/verify`](heal/verify) | Real machines healed in a kernel that can mark a lost page; the recount of this page's numbers |
 
@@ -261,7 +267,7 @@ heal/verify --readme    # fails if this page says anything else
 
 `heal/run` fetches a stock 6.17 kernel from Ubuntu's archive, boots it in a virtual machine of its own, loads the host module there and heals machines inside it. It keeps what the tests print in `target/heal-run` and prints the result table from your run. `VIRTAX_TRY_BACKS`, `VIRTAX_TRY_HITS` and `VIRTAX_TRY_STEPS` set how many times.
 
-To heal a machine of your own, send its monitor the order `Heal` with a step length from 10 to 2,000 ms ([`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto)); `Healing` answers the counters.
+To heal a machine of your own on a cluster that runs this build: `vx machine heal <machine>` ([vx.md](heal/docs/vx.md)). Its monitor takes the order `Heal` by itself too, with a step length from 10 to 2,000 ms if you want one ([`vmm.proto`](worker/vmm/proto/virtax/vmm/vmm.proto)), and `Healing` answers the counters.
 
 ## License
 

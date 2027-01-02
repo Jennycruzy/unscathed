@@ -186,6 +186,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                     machine.clone(),
                     Machine {
                         interrupt_controller: crate::state::InterruptController::GicV3,
+                        healed: false,
                         most: None,
                         shape,
                         boot,
@@ -423,6 +424,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                     machine.clone(),
                     Machine {
                         interrupt_controller: crate::state::InterruptController::GicV3,
+                        healed: false,
                         most: None,
                         shape: found.shape,
                         boot: found.boot,
