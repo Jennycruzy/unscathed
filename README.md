@@ -20,6 +20,8 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 vx machine heal web-1
 ```
 
+We installed a whole virtax cluster on the physical server, with this build's worker, and did it there with `vx` alone: a machine of 6 GiB lost 768 MiB at one instant, three times, and one of 2 GiB lost 256 MiB, five times. Each ran on every time with its memory right, was then captured, paused and resumed, and was healed again after each without being told.
+
 ## Judges: start here
 
 | Path | What you get | Needs | Time |
@@ -124,7 +126,7 @@ Unless it is told a length, a step is 100 ms and ends early where that gains muc
 
 The machines' disks are kept in the server's memory there, as its SSD takes 50 ms for each synced write. Their disk speeds are therefore of the path and not of a disk.
 
-Healing takes a machine on x86-64, of any number of processors and with a queue for each, whose disks are served by virtax's storage server. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back. The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
+Healing takes a machine on x86-64, of any number of processors and with a queue for each, whose disks are served by virtax's storage server. It refuses any other machine with the reason. Connections over vsock and the serial console are not kept back: a command that `vx machine exec` runs at the moment the machine goes back is cut, and the next one is answered ([vx.md](heal/docs/vx.md#when-memory-is-lost)). The host kernel's own memory and the module's own bookkeeping are outside what parity covers.
 
 ## Why it only works on virtax
 
@@ -261,6 +263,7 @@ heal/run guests thousand_step_backs    # one test by part of its name
 heal/run checks         # machine checks from outside the server; on AMD, VIRTAX_TRY_QEMU=a QEMU of 9.1 or later
 VIRTAX_TRY_HERE=1 worker/vmm/try/heal   # on this server itself, if it runs Ubuntu's 6.17 kernel: loads the module into it
 heal/orders --planted   # every order of events through the steps, and with mistakes planted in them; neither KVM nor root
+MEMORY=6G heal/through-vx 3   # on a cluster that runs this build: the same through vx alone
 heal/verify             # the numbers of heal/evidence
 heal/verify --readme    # fails if this page says anything else
 ```

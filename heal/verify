@@ -179,6 +179,31 @@ def database(directory):
     ]
 
 
+def cluster(directory):
+    """The rows of heal/through-vx: machines of a whole cluster, healed by vx."""
+    rows = []
+    for path in sorted((directory / "physical").glob("through-vx-*.log")):
+        log = lines(directory / "physical", path.name)
+        ran = first(log, r"through-vx: mch_\w+ runs, with (\d+)G of memory")
+        passed = first(log, r"through-vx: passed: (\d+) times an eighth of its memory, (\d+) pages in all; (\d+) commands cut")
+        each = [re.search(r"through-vx: \d+: (\d+) MiB of it destroyed at once, (\d+) pages to make again: it runs on, and its memory is right", line) for line in log]
+        each = [(int(found[1]), int(found[2])) for found in each if found]
+        said = [re.search(r"rebuilt_in_all=(\d+) went_back_in_all=(\d+)", line) for line in log]
+        said = [(int(found[1]), int(found[2])) for found in said if found]
+        again = all(first(log, f"through-vx: {word}, and healed again after") for word in ("captured", "paused and resumed"))
+        if not ran or not passed or len(each) != int(passed[1]) or sum(pages for _, pages in each) != int(passed[2]) or not said or not again:
+            sys.exit(f"heal/verify: physical/{path.name} is of no run that passed")
+        rebuilt, back = said[-1]
+        rows.append((int(ran[1]), f"| {ran[1]} GiB | **{len(each)} of {len(each)}** | {each[0][0]} MiB | {int(passed[2]):,} | {rebuilt:,} | {back} | {passed[3]} |"))
+    if not rows:
+        return []
+    return [
+        "| Machine | Ran on, its memory right | Lost at once | Pages lost that had to be made again | Rebuilt, as the worker's log says | Went back | `vx machine exec` cut and asked again |",
+        "|---|---|---|---|---|---|---|",
+        *(row for _, row in sorted(rows)),
+    ]
+
+
 def orders(directory):
     """The walk over the steps, and the mistakes planted in them."""
     log = lines(directory, "orders.log")
@@ -241,6 +266,9 @@ def physical(directory):
     books = database(directory)
     if books:
         table += ["", "A database under load, losing as much:", "", *books]
+    machines = cluster(directory)
+    if machines:
+        table += ["", "Larger machines of a whole virtax cluster on that server, healed with `vx machine heal` and then captured, paused and resumed:", "", *machines]
     return "\n".join(table) if rows else None, failed
 
 
