@@ -20,7 +20,7 @@ With healing on, the same machine goes back a fraction of a second, takes the pa
 vx machine heal web-1
 ```
 
-We installed a whole virtax cluster on the physical server, with this build's worker, and did it there with `vx` alone: a machine of 6 GiB lost 768 MiB at one instant, three times, and one of 2 GiB lost 256 MiB, five times. Each ran on every time with its memory right, was then captured, paused and resumed, and was healed again after each without being told.
+We installed a whole virtax cluster on the physical server, with this build's worker, and did it there with `vx` alone: a machine of 2 GiB lost 256 MiB at one instant, 20 times, and one of 6 GiB lost 768 MiB, four times. Each ran on every time with its memory right, was then captured, paused and resumed, and was healed again after each without being told.
 
 ## Judges: start here
 
@@ -121,8 +121,8 @@ Larger machines of a whole virtax cluster on that server, healed with `vx machin
 
 | Machine | Ran on, its memory right | Lost at once | Pages lost that had to be made again | Rebuilt, as the worker's log says | Went back | `vx machine exec` cut and asked again |
 |---|---|---|---|---|---|---|
-| 2 GiB | **5 of 5** | 256 MiB | 47,070 | 47,070 | 4 | 4 |
-| 6 GiB | **3 of 3** | 768 MiB | 126,787 | 126,787 | 1 | 1 |
+| 2 GiB | **20 of 20** | 256 MiB | 1,310,720 | 1,310,720 | 12 | 2 |
+| 6 GiB | **4 of 4** | 768 MiB | 785,808 | 785,808 | 3 | 1 |
 <!-- heal/verify: end -->
 
 The eighth is one stretch of the machine's memory, at a new place each time. The hook destroys every page of it the machine could still come to use, of the safe step, the frozen one and the open one, before healing can see the first. The pages of a group lie an eighth of the memory apart, so a stretch takes one page of each group, and each is rebuilt from the other seven and the parity. What the machine had written there since its safe step it does again. Before each next loss it sums 100 MiB of random bytes it holds in memory, and the sum has to be the first one.
