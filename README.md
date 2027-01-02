@@ -28,7 +28,7 @@ On a physical server (Intel Xeon E3-1240 v3, Ubuntu's own 6.17 kernel), every ma
 
 Every number on this page comes from a raw log in [`heal/evidence`](heal/evidence), and `heal/verify --readme` recounts them. The full tables are in [measured.md](heal/docs/measured.md).
 
-**How the memory is destroyed.** A hook in the host module overwrites the page with random bytes and hands its frame to Linux's own `memory_failure()`, the function the kernel runs when memory really fails ([`heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The machine checks go one step further: a [tool outside the kernel under test](worker/vmm/try/machine-check) overwrites the page and has QEMU raise the processor's own trap, so Ubuntu's unmodified handler does all the rest.
+**How the memory is destroyed.** A hook in the host module overwrites the page with random bytes and hands its frame to Linux's own `memory_failure()`, the function the kernel runs when memory really fails ([`heal.c`](worker/kernel/c/heal.c), `virtax_heal_destroy`). The machine checks go one step further. They run in a virtual machine on that server, where a [tool outside it](worker/vmm/try/machine-check) overwrites the page and has QEMU raise the processor's own trap, so Ubuntu's unmodified handler does all the rest.
 
 ## Why it matters
 
